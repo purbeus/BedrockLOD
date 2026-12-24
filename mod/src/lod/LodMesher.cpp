@@ -1,0 +1,230 @@
+#include "lod/LodMesher.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace bedrocklod::lod {
+namespace {
+
+inline LodQuad PackQuad(
+    uint32_t x,
+    uint32_t z,
+    int32_t  yWorld,
+    uint32_t spanW,   // 1..64
+    uint32_t spanH,   // 1..1024 (lenZ for top/bot, height for side)
+    uint32_t faceDir, // 0..5
+    uint8_t  skyLight,
+    uint8_t  blockLight,
+    uint8_t  flags,
+    uint8_t  meta,
+    uint8_t  r,
+    uint8_t  g,
+    uint8_t  b,
+    uint8_t  ao
+) noexcept {
+    const uint32_t yBiased = static_cast<uint32_t>(std::clamp(yWorld - kWorldMinY, 0, 1023));
+    const uint32_t wEnc    = std::clamp(spanW, 1u, 64u) - 1u;
+    const uint32_t hEnc    = std::clamp(spanH, 1u, 1024u) - 1u;
+    const uint32_t isWat   = ((flags & kSpanFlagWater) != 0u) ? 1u : 0u;
+
+    LodQuad q{};
+    q.word0 = (x & 63u) |
+              ((z & 63u) << 6u) |
+              ((yBiased & 1023u) << 12u) |
+              ((wEnc & 63u) << 22u) |
+              ((faceDir & 7u) << 28u) |
+              (isWat << 31u);
+    q.word1 = (hEnc & 1023u) |
+              ((static_cast<uint32_t>(skyLight) & 15u) << 10u) |
+              ((static_cast<uint32_t>(blockLight) & 15u) << 14u) |
+              ((static_cast<uint32_t>(flags) & 15u) << 18u) |
+              ((static_cast<uint32_t>(meta) & 255u) << 22u);
+    q.word2 = static_cast<uint32_t>(r) |
+              (static_cast<uint32_t>(g) << 8u) |
+              (static_cast<uint32_t>(b) << 16u) |
+              (static_cast<uint32_t>(ao) << 24u);
+    return q;
+}
+
+// Checks whether a neighbor column occludes the vertical interval [yBot, yTop] for a solid/water span
+bool ColumnOccludes(const LodSection& sec, int nx, int nz, int32_t yTop, int32_t yBot, bool isWater) noexcept {
+    if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) || nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
+        return false; // Always emit section skirt faces on borders to avoid cracks across LOD rings
+    }
+    const uint32_t col = static_cast<uint32_t>(nz) * kSectionGridDim + static_cast<uint32_t>(nx);
+    const uint32_t beg = sec.colOffsets[col];
+    const uint32_t end = sec.colOffsets[col + 1u];
+    for (uint32_t i = beg; i < end; ++i) {
+        const ColumnSpan ns = sec.spans[i];
+        const bool nWater = (ns.Flags() & kSpanFlagWater) != 0u;
+        if (!isWater && nWater) continue; // Water does not occlude solid sides
+        if (ns.YTopWorld() >= yTop && ns.YBottomWorld() <= yBot) return true;
+    }
+    return false;
+}
+
+struct TopCell {
+    bool    valid = false;
+    int32_t y     = 0;
+    uint8_t r = 0, g = 0, b = 0, sky = 0, blk = 0, flags = 0, meta = 0, ao = 255;
+
+    bool SameMergeKey(const TopCell& o) const noexcept {
+        return valid && o.valid &&
+               y == o.y && flags == o.flags && sky == o.sky && blk == o.blk &&
+               r == o.r && g == o.g && b == o.b && ao == o.ao;
+    }
+};
+
+} // namespace
+
+void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) {
+    out.key = sec.key;
+    out.opaqueQuads.clear();
+    out.waterQuads.clear();
+    std::memcpy(out.maxHeightMap, sec.maxHeightMap, sizeof(out.maxHeightMap));
+    if (sec.Empty()) return;
+
+    out.opaqueQuads.reserve(sec.spans.size() * 2u);
+    out.waterQuads.reserve(sec.spans.size() / 4u + 64u);
+
+    // 1. Greedy 2D meshing for topmost surface layer (massive quad reduction on plains, oceans, roofs)
+    TopCell topGrid[kSectionColumns]{};
+    TopCell watGrid[kSectionColumns]{};
+
+    for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+        for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+            const uint32_t col = z * kSectionGridDim + x;
+            const uint32_t beg = sec.colOffsets[col];
+            const uint32_t end = sec.colOffsets[col + 1u];
+            if (beg >= end) continue;
+
+            // Compute subtle 4-neighbor macro-AO on topmost solid/water surface
+            const uint16_t hCenter = sec.maxHeightMap[col];
+            uint32_t higherNeighbors = 0u;
+            if (x > 0u  && sec.maxHeightMap[col - 1u] > hCenter + 1u) ++higherNeighbors;
+            if (x < 63u && sec.maxHeightMap[col + 1u] > hCenter + 1u) ++higherNeighbors;
+            if (z > 0u  && sec.maxHeightMap[col - 64u] > hCenter + 1u) ++higherNeighbors;
+            if (z < 63u && sec.maxHeightMap[col + 64u] > hCenter + 1u) ++higherNeighbors;
+            const uint8_t macroAo = static_cast<uint8_t>(255u - higherNeighbors * 24u);
+
+            bool placedTopSolid = false;
+            bool placedTopWater = false;
+
+            for (uint32_t si = beg; si < end; ++si) {
+                const ColumnSpan sp = sec.spans[si];
+                const bool isWater  = (sp.Flags() & kSpanFlagWater) != 0u;
+                const int32_t yTop  = sp.YTopWorld();
+                const int32_t yBot  = sp.YBottomWorld();
+                const uint32_t h    = static_cast<uint32_t>(std::max(1, sp.Height()));
+
+                if (isWater && !placedTopWater) {
+                    placedTopWater = true;
+                    watGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 255u };
+                } else if (!isWater && !placedTopSolid) {
+                    placedTopSolid = true;
+                    topGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), macroAo };
+                } else {
+                    // Secondary overhang / cavern ceiling / seafloor span top face
+                    auto& dst = isWater ? out.waterQuads : out.opaqueQuads;
+                    dst.push_back(PackQuad(x, z, yTop + 1, 1u, 1u, kFacePosY,
+                                           sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
+                                           sp.R(), sp.G(), sp.B(), macroAo));
+                }
+
+                // Emit underside (-Y) only for overhangs / floating End islands (gap below)
+                if (si + 1u < end && !isWater) {
+                    const ColumnSpan below = sec.spans[si + 1u];
+                    if (below.YTopWorld() < yBot - 1) {
+                        out.opaqueQuads.push_back(PackQuad(
+                            x, z, yBot, 1u, 1u, kFaceNegY,
+                            static_cast<uint8_t>(sp.SkyLight() / 2u), sp.BlockLight(), sp.Flags(), sp.Meta(),
+                            sp.R(), sp.G(), sp.B(), 180u
+                        ));
+                    }
+                }
+
+                // Side faces (+X, -X, +Z, -Z) with neighbor-column culling
+                uint8_t sideR = sp.R(), sideG = sp.G(), sideB = sp.B();
+                if (sp.Meta() == 1u && !isWater) {
+                    // Grass-block side blends gently toward earthy dirt-brown
+                    sideR = static_cast<uint8_t>((int(sideR) + 134 * 2) / 3);
+                    sideG = static_cast<uint8_t>((int(sideG) + 96 * 2) / 3);
+                    sideB = static_cast<uint8_t>((int(sideB) + 67 * 2) / 3);
+                }
+                auto& sideDst = isWater ? out.waterQuads : out.opaqueQuads;
+                static constexpr int kDx[4] = { 1, -1, 0, 0 };
+                static constexpr int kDz[4] = { 0, 0, 1, -1 };
+                static constexpr uint32_t kFace[4] = { kFacePosX, kFaceNegX, kFacePosZ, kFaceNegZ };
+
+                for (int d = 0; d < 4; ++d) {
+                    if (!ColumnOccludes(sec, static_cast<int>(x) + kDx[d], static_cast<int>(z) + kDz[d], yTop, yBot, isWater)) {
+                        // Trim bottom of occluded side face if neighbor has a shorter solid column
+                        int32_t emitBot = yBot;
+                        const int nx = static_cast<int>(x) + kDx[d];
+                        const int nz = static_cast<int>(z) + kDz[d];
+                        if (nx >= 0 && nx < 64 && nz >= 0 && nz < 64) {
+                            const uint32_t nCol = static_cast<uint32_t>(nz * 64 + nx);
+                            const uint32_t nb = sec.colOffsets[nCol];
+                            const uint32_t ne = sec.colOffsets[nCol + 1u];
+                            for (uint32_t ni = nb; ni < ne; ++ni) {
+                                const ColumnSpan ns = sec.spans[ni];
+                                if (!isWater && (ns.Flags() & kSpanFlagWater) != 0u) continue;
+                                if (ns.YTopWorld() >= emitBot && ns.YBottomWorld() <= emitBot) {
+                                    emitBot = std::min(yTop, ns.YTopWorld() + 1);
+                                }
+                            }
+                        }
+                        const uint32_t emitH = static_cast<uint32_t>(std::max(1, yTop - emitBot + 1));
+                        sideDst.push_back(PackQuad(
+                            x, z, yTop + 1, 1u, std::min(emitH, h), kFace[d],
+                            sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
+                            sideR, sideG, sideB, 235u
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Run greedy 2D rectangle merger on topGrid & watGrid
+    auto greedyMergeTop = [](TopCell grid[kSectionColumns], std::vector<LodQuad>& dst) {
+        uint8_t visited[kSectionColumns]{};
+        for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+            for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+                const uint32_t idx = z * kSectionGridDim + x;
+                if (visited[idx] || !grid[idx].valid) continue;
+                const TopCell& base = grid[idx];
+
+                uint32_t w = 1u;
+                while (x + w < kSectionGridDim && !visited[idx + w] && base.SameMergeKey(grid[idx + w])) {
+                    ++w;
+                }
+                uint32_t d = 1u;
+                while (z + d < kSectionGridDim) {
+                    bool rowOk = true;
+                    for (uint32_t k = 0u; k < w; ++k) {
+                        const uint32_t rIdx = (z + d) * kSectionGridDim + (x + k);
+                        if (visited[rIdx] || !base.SameMergeKey(grid[rIdx])) { rowOk = false; break; }
+                    }
+                    if (!rowOk) break;
+                    ++d;
+                }
+                for (uint32_t dz = 0u; dz < d; ++dz) {
+                    for (uint32_t dx = 0u; dx < w; ++dx) {
+                        visited[(z + dz) * kSectionGridDim + (x + dx)] = 1u;
+                    }
+                }
+                dst.push_back(PackQuad(
+                    x, z, base.y + 1, w, d, kFacePosY,
+                    base.sky, base.blk, base.flags, base.meta,
+                    base.r, base.g, base.b, base.ao
+                ));
+            }
+        }
+    };
+
+    greedyMergeTop(topGrid, out.opaqueQuads);
+    greedyMergeTop(watGrid, out.waterQuads);
+}
+
+} // namespace bedrocklod::lod

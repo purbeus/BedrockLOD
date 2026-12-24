@@ -1,0 +1,103 @@
+#pragma once
+
+#include "bedrock/WorldKeyResolver.h"
+#include "core/Settings.h"
+#include "lod/BedrockLevelDbReader.h"
+#include "lod/ColumnBuilder.h"
+#include "lod/LodDatabase.h"
+#include "lod/LodMesher.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace bedrocklod::lod {
+
+struct ReadySectionUpload {
+    SectionKey           key{};
+    std::vector<LodQuad> quads;
+    uint16_t             maxHeightMap[kSectionColumns]{};
+};
+
+// Orchestrates quadtree ring selection (variable R_native & R_lod), SQLite WAL section loading,
+// live-safe background LevelDB seeding, worker-pool greedy meshing (min(4, cores/2) @ BELOW_NORMAL),
+// and RAM-budgeted LRU section eviction.
+class LodManager {
+public:
+    static LodManager& Instance() noexcept;
+
+    void Start(bool lowVramTier) noexcept;
+    void Stop() noexcept;
+
+    void OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept;
+    void UpdateCameraAndBudget(
+        const float camPos[3],
+        float       nativeRenderDistBlocks,
+        float       targetLodDistBlocks,
+        bool        lowVramTier
+    ) noexcept;
+
+    void NotifyLiveChunkBuilt(int32_t cx, int32_t cy, int32_t cz) noexcept;
+    void NotifyLiveBlockChanged(int32_t bx, int32_t by, int32_t bz) noexcept;
+
+    // Drains ready greedy-meshed sections to upload on the GPU render thread (bounded per frame).
+    void DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept;
+
+    // Returns current visible section keys desired for this frame's quadtree rings.
+    void CopyDesiredSections(std::vector<SectionKey>& outKeys) const noexcept;
+
+    [[nodiscard]] uint32_t SeederQueueDepth() const noexcept { return mSeederQueueDepth.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t SeededChunksTotal() const noexcept { return mSeededChunksTotal.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t CachedSectionCount() const noexcept { return mCachedSectionCount.load(std::memory_order_relaxed); }
+    [[nodiscard]] int32_t  ActiveDimensionId() const noexcept { return mActiveDimId.load(std::memory_order_relaxed); }
+
+private:
+    LodManager() = default;
+    ~LodManager() { Stop(); }
+
+    void WorkerLoop();
+    void SeederLoop();
+    void RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks);
+    bool EnsureDatabaseOpenForDim(int32_t dimId);
+
+    std::atomic<bool>     mRunning{ false };
+    std::atomic<bool>     mLowVramTier{ false };
+    std::atomic<int32_t>  mActiveDimId{ 0 };
+    std::atomic<uint32_t> mWorldEpoch{ 1u };
+
+    mutable std::mutex    mStateMutex;
+    float                 mCamPos[3]{ 0.0f, 80.0f, 0.0f };
+    float                 mNativeBlocks = 256.0f;
+    float                 mTargetLodBlocks = 4096.0f;
+    int32_t               mLastRingCx = 0x7FFFFFFF;
+    int32_t               mLastRingCz = 0x7FFFFFFF;
+    float                 mLastRingNative = 0.0f;
+    float                 mLastRingTarget = 0.0f;
+
+    bedrock::ActiveWorldInfo                         mActiveWorld{};
+    LodDatabase                                      mDatabase;
+    int32_t                                          mDbOpenDim = -999;
+
+    std::vector<SectionKey>                          mDesiredSections;
+    std::unordered_set<SectionKey, SectionKeyHash>   mLoadedOrQueued;
+    std::deque<SectionKey>                           mLoadQueue;
+    std::deque<ReadySectionUpload>                   mReadyUploads;
+
+    std::mutex                                       mWorkerMutex;
+    std::condition_variable                          mWorkerCv;
+    std::vector<std::thread>                         mWorkers;
+    std::thread                                      mSeederThread;
+
+    std::atomic<uint32_t> mSeederQueueDepth{ 0u };
+    std::atomic<uint32_t> mSeededChunksTotal{ 0u };
+    std::atomic<uint32_t> mCachedSectionCount{ 0u };
+};
+
+} // namespace bedrocklod::lod
