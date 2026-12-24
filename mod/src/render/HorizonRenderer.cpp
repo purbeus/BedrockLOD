@@ -630,14 +630,13 @@ bool HorizonRenderer::RecordLodPasses(
     // 1. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (< 0.5 ms budget)
     mArena.BeginFrame(mFrameCounter);
     lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, isLowTier ? 6u : 12u);
-    bool anyShadowSectionUploaded = false;
     for (const auto& up : mPendingUploadsScratch) {
         if (mArena.UploadSection(cmdList, up.key, up.quads, mFrameCounter)) {
             SplatSectionHeightmap(up.key, up.maxHeightMap);
             const float ox = static_cast<float>(up.key.secX * (64 << up.key.detailLevel));
             const float oz = static_cast<float>(up.key.secZ * (64 << up.key.detailLevel));
             if (std::hypot(ox - mFrameIn.cameraPos[0], oz - mFrameIn.cameraPos[2]) < mShadowRadius + 256.0f) {
-                anyShadowSectionUploaded = true;
+                ++mShadowPendingUploads;
             }
         }
     }
@@ -658,17 +657,25 @@ bool HorizonRenderer::RecordLodPasses(
         }
     }
 
-    // 3. Smart Amortized Tier-1 Distant Sun Shadow Map check (0.00 ms on steady frames!)
+    // 3. Smart Amortized Tier-1 Distant Sun Shadow Map check (0.00 ms on steady frames;
+    //    NEVER re-rasterize on every individual section upload!)
+    const uint64_t nowMs = ::GetTickCount64();
+    const uint64_t sinceShadowMs = (mLastShadowRefreshMs == 0ull) ? 10000ull : (nowMs - mLastShadowRefreshMs);
     const float camMove = std::hypot(mFrameIn.cameraPos[0] - mLastShadowCam[0], mFrameIn.cameraPos[2] - mLastShadowCam[2]);
     const float sunDot  = mFrameIn.sunDir[0] * mLastShadowSun[0] + mFrameIn.sunDir[1] * mLastShadowSun[1] + mFrameIn.sunDir[2] * mLastShadowSun[2];
+    const bool uploadCooldownReady =
+        (mShadowPendingUploads >= 16u && sinceShadowMs >= 500ull) ||
+        (mShadowPendingUploads > 0u && sinceShadowMs >= 1000ull);
     const bool needShadowUpdate = cfg.enableDistantShadows && (mFrameIn.dimensionId == 0) && !drawList.empty() &&
-        (mShadowDirty || anyShadowSectionUploaded || camMove > 32.0f || sunDot < 0.99998f); // > ~0.35 deg
+        (mShadowDirty || camMove > 48.0f || sunDot < 0.99996f || uploadCooldownReady); // > ~0.5 deg
 
     if (needShadowUpdate) {
         BuildTexelSnappedSunVP(mFrameIn.cameraPos, mFrameIn.sunDir, mShadowRadius, mShadowMapRes, mCachedSunVP);
         mLastShadowCam[0] = mFrameIn.cameraPos[0]; mLastShadowCam[1] = mFrameIn.cameraPos[1]; mLastShadowCam[2] = mFrameIn.cameraPos[2];
         mLastShadowSun[0] = mFrameIn.sunDir[0];    mLastShadowSun[1] = mFrameIn.sunDir[1];    mLastShadowSun[2] = mFrameIn.sunDir[2];
-        mShadowDirty      = false;
+        mShadowDirty          = false;
+        mShadowPendingUploads = 0u;
+        mLastShadowRefreshMs  = nowMs;
     }
 
     // 4. Populate LodFrameCB (256 B)
@@ -772,8 +779,11 @@ bool HorizonRenderer::RecordLodPasses(
         cmdList->ResourceBarrier(1u, &bToSrv);
         QueryPerformanceCounter(&sT1);
         if (qpcFreq.QuadPart > 0) shadowCpuMs = static_cast<double>(sT1.QuadPart - sT0.QuadPart) * 1000.0 / static_cast<double>(qpcFreq.QuadPart);
-        core::LogFormat("INFO", "[HorizonShadow] Tier-1 shadow map refreshed: shadowDraws=%u shadowMs=%.2f res=%ux%u radius=%.0fm",
-                        shadowDraws, shadowCpuMs, mShadowMapRes, mShadowMapRes, mShadowRadius);
+        if (mLastShadowLogMs == 0ull || (nowMs - mLastShadowLogMs) >= 10000ull) {
+            mLastShadowLogMs = nowMs;
+            core::LogFormat("INFO", "[HorizonShadow] Tier-1 shadow map refreshed: shadowDraws=%u shadowMs=%.2f res=%ux%u radius=%.0fm",
+                            shadowDraws, shadowCpuMs, mShadowMapRes, mShadowMapRes, mShadowRadius);
+        }
     }
 
     // 6. Main Reverse-Z Terrain + Water Pass (2 MRTs: Color + R32F Linear Distance)
@@ -873,7 +883,6 @@ bool HorizonRenderer::RecordLodPasses(
     tel.swapH                 = mSwapH.load(std::memory_order_relaxed);
     core::SettingsManager::Instance().SetTelemetry(tel);
 
-    const uint64_t nowMs = ::GetTickCount64();
     if (mLastStatsLogMs == 0ull || (nowMs - mLastStatsLogMs) >= 5000ull) {
         mLastStatsLogMs = nowMs;
         const double vramMbF = static_cast<double>(mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024.0 * 1024.0);

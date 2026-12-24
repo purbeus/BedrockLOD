@@ -91,6 +91,15 @@ typedef struct BedrockHostApiV1 {
     // without installing competing camera hooks in BedrockInjector.dll.
     void (*NotifyActiveDimension)(void* dimPtr, void* levelPtr, int32_t dimId);
     void (*NotifyWorldReset)(int32_t newDimId);
+
+    // Unified thread-safe logging into BedrockRuntime\logs\bedrockinjector.log
+    // Format: [HH:MM:SS.mmm] [modTag] [level] message
+    void (*LogMessage)(const char* modTag, const char* level, const char* message);
+
+    // Shared thread-local SEH probe depth counters across all 3 DLLs to suppress
+    // intentional SEH-caught probes in the unified VEH crash handler.
+    void (*BeginSehProbe)(void);
+    void (*EndSehProbe)(void);
 } BedrockHostApiV1;
 
 typedef const BedrockHostApiV1* (*PFN_BedrockInjector_QueryHostApiV1)(uint32_t abiVersion);

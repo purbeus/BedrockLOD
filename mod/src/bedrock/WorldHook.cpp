@@ -65,7 +65,7 @@ inline bool IsFinite3(const float* p) noexcept {
 bool TryReadMatrixStackTop(const uint8_t* stackBase, float out16[16]) noexcept {
     if (stackBase == nullptr) return false;
     __try {
-        ++g_BedrockLodSehProbeDepth;
+        core::BeginSehProbe();
         const auto* const* map     = *reinterpret_cast<const uint8_t* const* const*>(stackBase + 8u);
         const size_t       mapSize = *reinterpret_cast<const size_t*>(stackBase + 16u);
         const size_t       myOff   = *reinterpret_cast<const size_t*>(stackBase + 24u);
@@ -79,10 +79,10 @@ bool TryReadMatrixStackTop(const uint8_t* stackBase, float out16[16]) noexcept {
                 ok = true;
             }
         }
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return ok;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return false;
     }
 }
@@ -97,7 +97,7 @@ bool TryExtractCamera(
     if (diag != nullptr) { *diag = {}; diag->wsCam = mceCam; }
     if (mceCam == nullptr) { if (diag) diag->reason = 1; return false; }
     __try {
-        ++g_BedrockLodSehProbeDepth;
+        core::BeginSehProbe();
         const auto* cam = static_cast<const uint8_t*>(mceCam);
         if (diag != nullptr) {
             std::memcpy(diag->viewQ, cam + st.camViewMatrixStack, 40u);
@@ -105,12 +105,12 @@ bool TryExtractCamera(
         }
         if (!TryReadMatrixStackTop(cam + st.camViewMatrixStack, out.view)) {
             if (diag) diag->reason = 2;
-            --g_BedrockLodSehProbeDepth;
+            core::EndSehProbe();
             return false;
         }
         if (!TryReadMatrixStackTop(cam + st.camProjMatrixStack, out.proj)) {
             if (diag) diag->reason = 3;
-            --g_BedrockLodSehProbeDepth;
+            core::EndSehProbe();
             return false;
         }
         if (diag != nullptr) {
@@ -120,7 +120,7 @@ bool TryExtractCamera(
         if (std::fabs(out.proj[15]) > 1e-4f || std::fabs(out.proj[11]) < 0.5f ||
             std::fabs(out.proj[0]) < 1e-4f || std::fabs(out.proj[5]) < 1e-4f) {
             if (diag) diag->reason = 4;
-            --g_BedrockLodSehProbeDepth;
+            core::EndSehProbe();
             return false;
         }
 
@@ -138,7 +138,7 @@ bool TryExtractCamera(
             out.pos[2] = -(out.view[8] * out.view[12] + out.view[9] * out.view[13] + out.view[10] * out.view[14]);
             if (!IsFinite3(out.pos)) {
                 if (diag) diag->reason = 5;
-                --g_BedrockLodSehProbeDepth;
+                core::EndSehProbe();
                 return false;
             }
         } else {
@@ -150,7 +150,7 @@ bool TryExtractCamera(
                 std::memcpy(out.pos, fpos, 12u);
             } else {
                 if (diag) diag->reason = 6;
-                --g_BedrockLodSehProbeDepth;
+                core::EndSehProbe();
                 return false;
             }
             out.view[12] = -(out.pos[0] * out.view[0] + out.pos[1] * out.view[4] + out.pos[2] * out.view[8]);
@@ -183,11 +183,11 @@ bool TryExtractCamera(
             out.nearP = n;
             out.farP  = f;
         }
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (diag) diag->reason = 9;
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return false;
     }
 }
@@ -206,7 +206,7 @@ bool TryReadEnvironment(
     outTimeOfDay = 0.25f;
     if (lrcSelf == nullptr) return false;
     __try {
-        ++g_BedrockLodSehProbeDepth;
+        core::BeginSehProbe();
         const auto* dim = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(lrcSelf) + st.lrcDimension);
         if (dim != nullptr) {
             // Verified 1.26.7101.0 Dimension::vtbl[3]: void(__fastcall*)(const void* dim, int* outDimId)
@@ -259,10 +259,10 @@ bool TryReadEnvironment(
                 if (std::isfinite(l)) outThunder = std::clamp(l, 0.0f, 1.0f);
             }
         }
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return false;
     }
 }
@@ -271,15 +271,15 @@ bool TryReadViewRenderDataSafe(const void* renderObj, const BedrockStructOffsets
     outShadow = false;
     if (renderObj == nullptr) return false;
     __try {
-        ++g_BedrockLodSehProbeDepth;
+        core::BeginSehProbe();
         const auto* vd = static_cast<const uint8_t*>(renderObj);
         outShadow = (*reinterpret_cast<const uint8_t*>(vd + st.vrdIsShadowPass)) != 0u;
         std::memcpy(outPos, vd + st.vrdCameraPos, 12u);
         const bool ok = IsFinite3(outPos);
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return ok;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
         return false;
     }
 }
@@ -433,7 +433,7 @@ void __fastcall DetourChunkBuild(void* self, void* rcg, bool a3, int a4, bool a5
     g_OrigChunkBld(self, rcg, a3, a4, a5, a6);
     if (!core::IsReadableUserMemory(rcg, g_St.rcgPosition + 12u)) return;
     __try {
-        ++g_BedrockLodSehProbeDepth;
+        core::BeginSehProbe();
         const auto* pos = reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(rcg) + g_St.rcgPosition);
         const int32_t cx = pos[0] >> 4;
         const int32_t cy = pos[1] >> 4;
@@ -447,9 +447,9 @@ void __fastcall DetourChunkBuild(void* self, void* rcg, bool a3, int a4, bool a5
             g_SmoothedNativeChunks.store(next, std::memory_order_relaxed);
         }
         lod::LodManager::Instance().NotifyLiveChunkBuilt(cx, cy, cz);
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
     }
 }
 
@@ -460,11 +460,11 @@ void __fastcall DetourBlockChanged(
     g_OrigBlkChg(self, src, pos, layer, blk, oldBlk, flags, syncMsg, evtTarget, changeSrc);
     if (!core::IsReadableUserMemory(pos, 12u, 3u)) return;
     __try {
-        ++g_BedrockLodSehProbeDepth;
+        core::BeginSehProbe();
         lod::LodManager::Instance().NotifyLiveBlockChanged(pos[0], pos[1], pos[2]);
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        --g_BedrockLodSehProbeDepth;
+        core::EndSehProbe();
     }
 }
 

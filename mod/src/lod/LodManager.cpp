@@ -222,6 +222,7 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
                 mInFlightKeys.clear();
                 mMissingDbKeys.clear();
                 mKnownRealSections.clear();
+                mDirtyLiveDl0Sections.clear();
                 mLoadQueue.clear();
                 mReadyUploads.clear();
                 mLastRingCx     = 0x7FFFFFFF;
@@ -314,10 +315,13 @@ void LodManager::WorldPollerLoop() {
                     ApplyDetectedWorld(detected);
                 }
             } else {
-                // On main menu: only update if an OS lock is actively held; otherwise keep empty (no stale latching).
-                const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false);
-                if (detected.isLocked) {
-                    ApplyDetectedWorld(detected);
+                // On main menu (or within 2.5s cooldown after menu_exit): NEVER latch a closing save's WAL!
+                if (nowMs >= mMenuExitCooldownUntilMs.load(std::memory_order_acquire) &&
+                    haveHostMeta && hostMeta.isLocalServer != 0u) {
+                    const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false);
+                    if (detected.isLocked) {
+                        ApplyDetectedWorld(detected);
+                    }
                 }
             }
         }
@@ -330,7 +334,9 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
     // camera frames resume so menu_exit never latches a closed save, and let WorldPollerLoop re-detect!
     mInWorldActive.store(false, std::memory_order_release);
     mMenuBaselineNeeded.store(true, std::memory_order_release);
-    if (newDimensionId >= 0) {
+    if (newDimensionId < 0) {
+        mMenuExitCooldownUntilMs.store(::GetTickCount64() + 2500ull, std::memory_order_release);
+    } else {
         mActiveDimId.store(newDimensionId, std::memory_order_release);
     }
     mWorldEpoch.fetch_add(1u, std::memory_order_acq_rel);
@@ -346,6 +352,7 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         mInFlightKeys.clear();
         mMissingDbKeys.clear();
         mKnownRealSections.clear();
+        mDirtyLiveDl0Sections.clear();
         mLoadQueue.clear();
         mReadyUploads.clear();
         mLastRingCx     = 0x7FFFFFFF;
@@ -454,12 +461,15 @@ void LodManager::UpdateCameraAndBudget(
 }
 
 void LodManager::NotifyLiveChunkBuilt(int32_t cx, int32_t /*cy*/, int32_t cz) noexcept {
-    // Track newly built DL0 section coords; trigger debounced incremental LevelDB re-scan if absent from real SQLite.
+    // Track newly built DL0 section coords; trigger targeted incremental LevelDB update ONLY for dirty DL0 keys.
     const SectionKey k{ 0u, FloorDiv4(cx), FloorDiv4(cz) };
     bool needWake = false;
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
         if (mKnownRealSections.find(k) == mKnownRealSections.end()) {
+            if (mDirtyLiveDl0Sections.size() < 256u) {
+                mDirtyLiveDl0Sections.insert(k);
+            }
             mIncrementalSeedNeeded.store(true, std::memory_order_release);
         }
         if (mInFlightKeys.find(k) == mInFlightKeys.end() &&
@@ -479,6 +489,9 @@ void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t /*by*/, int32_t bz) 
         std::lock_guard<std::mutex> lk(mStateMutex);
         mKnownRealSections.erase(k);
         mMissingDbKeys.erase(k);
+        if (mDirtyLiveDl0Sections.size() < 256u) {
+            mDirtyLiveDl0Sections.insert(k);
+        }
     }
     mIncrementalSeedNeeded.store(true, std::memory_order_release);
     NotifyLiveChunkBuilt(bx >> 4, 0, bz >> 4);
@@ -551,31 +564,53 @@ void LodManager::WorkerLoop() {
             if (allowHostGen) {
                 if (mDatabase.GetGenSection(key, sec) && !sec.Empty()) {
                     haveSection = true;
-                } else if (const BedrockHostApiV1* hostApi = QueryHostApi(); hostApi != nullptr && hostApi->SampleTerrainGrid != nullptr) {
-                    const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
-                    const uint32_t maxGenThreads = lowVram ? 2u : 4u;
-                    const uint32_t prevActive = mActiveGenWorkers.fetch_add(1u, std::memory_order_acq_rel);
-                    if (prevActive < maxGenThreads) {
-                        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-                        std::vector<BedrockHostTerrainSampleV1> samples(kSectionColumns);
-                        const uint32_t stepBlocks = 1u << key.detailLevel;
-                        const int32_t  originX    = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
-                        const int32_t  originZ    = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
-                        if (hostApi->SampleTerrainGrid(dimId, originX, originZ, stepBlocks, kSectionGridDim, samples.data()) != 0) {
-                            BuildSectionFromHostSamples(key, samples.data(), sec);
-                            if (!sec.Empty()) {
-                                const uint64_t capMb = (cfg.hostGenCacheCapMb > 0)
-                                    ? static_cast<uint64_t>(cfg.hostGenCacheCapMb)
-                                    : (lowVram ? 128ull : 512ull);
-                                if (mDatabase.PutGenSection(sec, capMb * 1024ull * 1024ull)) {
-                                    mCachedGenSectionCount.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    // Avoid competing with Mojang's live chunk builders right around the player:
+                    // only generate DL0 beyond nativeBlocks + 32m (DL1..DL5 always eligible).
+                    float camX = 0.0f, camZ = 0.0f, natB = 256.0f;
+                    {
+                        std::lock_guard<std::mutex> slk(mStateMutex);
+                        camX = mCamPos[0]; camZ = mCamPos[2]; natB = mNativeBlocks;
+                    }
+                    const float secBlocksF = static_cast<float>(kSectionGridDim << key.detailLevel);
+                    const float secDist    = std::hypot((static_cast<float>(key.secX) + 0.5f) * secBlocksF - camX,
+                                                        (static_cast<float>(key.secZ) + 0.5f) * secBlocksF - camZ);
+                    const bool skipNearDl0 = (key.detailLevel == 0u && secDist < natB + 32.0f);
+
+                    if (!skipNearDl0) {
+                        if (const BedrockHostApiV1* hostApi = QueryHostApi(); hostApi != nullptr && hostApi->SampleTerrainGrid != nullptr) {
+                            // Dedicated 1-worker IDLE generator gate: NEVER starve Mojang's integrated server chunk threads!
+                            // Other workers stay non-blocking so SQLite + greedy meshing continue at full speed.
+                            if (mHostGenGateMutex.try_lock()) {
+                                ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_IDLE);
+                                std::vector<BedrockHostTerrainSampleV1> samples(kSectionColumns);
+                                const uint32_t stepBlocks = 1u << key.detailLevel;
+                                const int32_t  originX    = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+                                const int32_t  originZ    = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+                                if (hostApi->SampleTerrainGrid(dimId, originX, originZ, stepBlocks, kSectionGridDim, samples.data()) != 0) {
+                                    BuildSectionFromHostSamples(key, samples.data(), sec);
+                                    if (!sec.Empty()) {
+                                        const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
+                                        const uint64_t capMb = (cfg.hostGenCacheCapMb > 0)
+                                            ? static_cast<uint64_t>(cfg.hostGenCacheCapMb)
+                                            : (lowVram ? 128ull : 512ull);
+                                        if (mDatabase.PutGenSection(sec, capMb * 1024ull * 1024ull)) {
+                                            mCachedGenSectionCount.fetch_add(1u, std::memory_order_relaxed);
+                                        }
+                                        haveSection = true;
+                                    }
                                 }
-                                haveSection = true;
+                                ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                                mHostGenGateMutex.unlock();
+                                ::Sleep(1u); // Gentle inter-section pacing
+                            } else {
+                                // Gate busy: release in-flight so this key can be picked up once the 1 generator worker frees
+                                std::lock_guard<std::mutex> slk(mStateMutex);
+                                mInFlightKeys.erase(key);
+                                continue;
                             }
                         }
-                        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    mActiveGenWorkers.fetch_sub(1u, std::memory_order_acq_rel);
                 }
             }
         }
@@ -698,10 +733,65 @@ void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, b
     }
 }
 
+void LodManager::RebuildAncestorParents(LodDatabase& bgDb, uint32_t curEpoch, const std::vector<SectionKey>& changedDl0) {
+    if (changedDl0.empty()) return;
+    std::vector<SectionKey> curChanged = changedDl0;
+    for (uint8_t childDl = 0u; childDl <= 3u && !curChanged.empty(); ++childDl) {
+        if (!mRunning.load(std::memory_order_acquire) ||
+            mWorldEpoch.load(std::memory_order_acquire) != curEpoch) {
+            return;
+        }
+        const uint8_t parentDl = static_cast<uint8_t>(childDl + 1u);
+        std::unordered_set<SectionKey, SectionKeyHash> parentKeys;
+        for (const auto& ck : curChanged) {
+            parentKeys.insert(SectionKey{ parentDl, FloorDiv2(ck.secX), FloorDiv2(ck.secZ) });
+        }
+        std::vector<LodSection> parentBatch;
+        std::vector<SectionKey> nextChanged;
+        parentBatch.reserve(parentKeys.size());
+        for (const auto& pk : parentKeys) {
+            LodSection childSecs[4];
+            const LodSection* childPtrs[4]{};
+            for (int32_t qz = 0; qz < 2; ++qz) {
+                for (int32_t qx = 0; qx < 2; ++qx) {
+                    const SectionKey ck{ childDl, pk.secX * 2 + qx, pk.secZ * 2 + qz };
+                    const size_t qIdx = static_cast<size_t>(qz * 2 + qx);
+                    if (bgDb.GetSection(ck, childSecs[qIdx]) && !childSecs[qIdx].Empty()) {
+                        childPtrs[qIdx] = &childSecs[qIdx];
+                    }
+                }
+            }
+            LodSection pSec{};
+            ColumnBuilder::Downsample2x2(parentDl, pk.secX, pk.secZ, childPtrs, pSec);
+            if (!pSec.Empty()) {
+                nextChanged.push_back(pk);
+                parentBatch.push_back(std::move(pSec));
+            }
+        }
+        if (!parentBatch.empty()) {
+            bgDb.PutSectionsBatch(parentBatch);
+            for (const auto& s : parentBatch) bgDb.DeleteGenSection(s.key);
+            {
+                std::lock_guard<std::mutex> slk(mStateMutex);
+                for (const auto& s : parentBatch) {
+                    mMissingDbKeys.erase(s.key);
+                    mKnownRealSections.insert(s.key);
+                    if (mInFlightKeys.insert(s.key).second) {
+                        mLoadQueue.push_front(s.key);
+                    }
+                }
+            }
+            mWorkerCv.notify_all();
+        }
+        curChanged = std::move(nextChanged);
+    }
+}
+
 void LodManager::SeederLoop() {
-    // Live-safe background LevelDB seeder: reads local save read-only (zero LOCK) in outward concentric
-    // spirals around the player and fills any missing DL0..4 sections in SQLite WAL, plus debounced
-    // 4-second incremental re-scans as new chunks are generated in-game!
+    // Live-safe background LevelDB seeder:
+    //  - On world switch (epochChanged): outward spiral scan of all LevelDB chunks -> DL0..DL4.
+    //  - On incremental trigger (incDue, debounced 4s): ONLY updates dirty DL0 keys notified by
+    //    NotifyLiveChunkBuilt/BlockChanged + their ancestor parents (ZERO full-DB rescan!).
     uint32_t lastEpoch = 0u;
     while (mRunning.load(std::memory_order_acquire)) {
         const auto cfg = core::SettingsManager::Instance().Snapshot();
@@ -726,17 +816,98 @@ void LodManager::SeederLoop() {
         bedrock::ActiveWorldInfo world{};
         int32_t dimId = 0;
         float camX = 0.0f, camZ = 0.0f;
+        std::vector<SectionKey> dirtyOnly;
         {
             std::lock_guard<std::mutex> slk(mStateMutex);
             world = mActiveWorld;
             dimId = mActiveDimId.load(std::memory_order_relaxed);
             camX  = mCamPos[0];
             camZ  = mCamPos[2];
+            if (!epochChanged) {
+                for (auto it = mDirtyLiveDl0Sections.begin(); it != mDirtyLiveDl0Sections.end() && dirtyOnly.size() < 64u; ) {
+                    dirtyOnly.push_back(*it);
+                    it = mDirtyLiveDl0Sections.erase(it);
+                }
+            } else {
+                mDirtyLiveDl0Sections.clear();
+            }
         }
         if (!world.isLocalSave || world.worldDir.empty() || world.worldKey.empty() || dimId < 0) continue;
+        if (!epochChanged && dirtyOnly.empty()) continue;
+
+        LodDatabase bgDb;
+        if (!bgDb.Open(core::GetLodCacheDir(), world.worldKey, dimId, mLowVramTier.load(std::memory_order_relaxed))) {
+            continue;
+        }
+
+        // Targeted incremental pass: only inspect dirty DL0 keys (never re-scan all 202 SSTables!)
+        if (!epochChanged) {
+            std::vector<SectionKey> pendingDirty;
+            for (const auto& dk : dirtyOnly) {
+                if (!bgDb.HasSection(dk)) pendingDirty.push_back(dk);
+            }
+            if (pendingDirty.empty()) {
+                bgDb.Close();
+                continue;
+            }
+            BedrockLevelDbReader reader;
+            if (!reader.OpenReadOnly(world.worldDir)) {
+                bgDb.Close();
+                continue;
+            }
+            std::vector<LodSection> batchWrite;
+            std::vector<SectionKey> writtenDl0;
+            for (const auto& dk : pendingDirty) {
+                if (!mRunning.load(std::memory_order_acquire) || mWorldEpoch.load(std::memory_order_acquire) != curEpoch) break;
+                ChunkColumns16x16 cols[16];
+                const ChunkColumns16x16* ptrs[16]{};
+                for (int32_t lz = 0; lz < 4; ++lz) {
+                    for (int32_t lx = 0; lx < 4; ++lx) {
+                        DecodedChunk dec{};
+                        if (reader.ReadChunk(dimId, dk.secX * 4 + lx, dk.secZ * 4 + lz, dec)) {
+                            const uint32_t slot = static_cast<uint32_t>(lz * 4 + lx);
+                            ColumnBuilder::BuildChunkColumns(dec, cols[slot]);
+                            ptrs[slot] = &cols[slot];
+                            mSeededChunksTotal.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                LodSection sec0{};
+                ColumnBuilder::AssembleSectionDL0(dk.secX, dk.secZ, ptrs, sec0);
+                if (!sec0.Empty()) {
+                    writtenDl0.push_back(dk);
+                    batchWrite.push_back(std::move(sec0));
+                }
+                ::Sleep(1u);
+            }
+            if (!batchWrite.empty()) {
+                bgDb.PutSectionsBatch(batchWrite);
+                for (const auto& s : batchWrite) bgDb.DeleteGenSection(s.key);
+                {
+                    std::lock_guard<std::mutex> slk(mStateMutex);
+                    for (const auto& s : batchWrite) {
+                        mMissingDbKeys.erase(s.key);
+                        mKnownRealSections.insert(s.key);
+                        if (mInFlightKeys.insert(s.key).second) {
+                            mLoadQueue.push_front(s.key);
+                        }
+                    }
+                }
+                mWorkerCv.notify_all();
+                RebuildAncestorParents(bgDb, curEpoch, writtenDl0);
+            }
+            mCachedSectionCount.store(static_cast<uint32_t>(bgDb.TotalSectionCount()), std::memory_order_relaxed);
+            mCachedGenSectionCount.store(static_cast<uint32_t>(bgDb.TotalGenSectionCount()), std::memory_order_relaxed);
+            mLastIncrementalSeedMs.store(::GetTickCount64(), std::memory_order_relaxed);
+            bgDb.Close();
+            continue;
+        }
 
         BedrockLevelDbReader reader;
-        if (!reader.OpenReadOnly(world.worldDir)) continue;
+        if (!reader.OpenReadOnly(world.worldDir)) {
+            bgDb.Close();
+            continue;
+        }
 
         // Find DL0 sections present in LevelDB for active dim that are not yet in SQLite
         std::map<std::pair<int32_t, int32_t>, std::vector<ChunkCoordKey>> secChunks;
@@ -754,11 +925,6 @@ void LodManager::SeederLoop() {
             spiral.push_back({ std::hypot(wx - camX, wz - camZ), sc });
         }
         std::sort(spiral.begin(), spiral.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-
-        LodDatabase bgDb;
-        if (!bgDb.Open(core::GetLodCacheDir(), world.worldKey, dimId, mLowVramTier.load(std::memory_order_relaxed))) {
-            continue;
-        }
 
         mSeederQueueDepth.store(static_cast<uint32_t>(spiral.size()), std::memory_order_relaxed);
         std::vector<LodSection> batchWrite;

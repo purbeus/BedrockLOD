@@ -130,7 +130,10 @@ private:
     float                                        mLastShadowCam[3]{ 1e9f, 0.0f, 1e9f };
     float                                        mLastShadowSun[3]{ 0.0f, 1.0f, 0.0f };
     float                                        mCachedSunVP[16]{};
-    bool                                         mShadowDirty = true;
+    bool                                         mShadowDirty          = true;
+    uint32_t                                     mShadowPendingUploads = 0u;
+    uint64_t                                     mLastShadowRefreshMs  = 0ull;
+    uint64_t                                     mLastShadowLogMs      = 0ull;
 
     // Tier 2 Horizon-Wide Macro Heightfield Clipmap (512x512 R16_UNORM = 0.5 MB)
     Microsoft::WRL::ComPtr<ID3D12Resource>       mHeightClipTex;    // State: PIXEL_SHADER_RESOURCE

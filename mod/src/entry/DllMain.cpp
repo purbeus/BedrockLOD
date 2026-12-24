@@ -146,7 +146,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReason, LPVOID lpReserved) {
     switch (ulReason) {
     case DLL_PROCESS_ATTACH: {
         ::DisableThreadLibraryCalls(hModule);
-        g_VehHandle = ::AddVectoredExceptionHandler(1u, &BedrockLodVehHandler);
+        // Skip duplicate VEH when priority-5 BedrockInjector.dll owns the unified VEH crash logger
+        if (::GetModuleHandleW(L"BedrockInjector.dll") == nullptr) {
+            g_VehHandle = ::AddVectoredExceptionHandler(1u, &BedrockLodVehHandler);
+        }
         HANDLE th = ::CreateThread(nullptr, 0u, &BedrockLodInitThread, hModule, 0u, nullptr);
         if (th != nullptr) ::CloseHandle(th);
         break;

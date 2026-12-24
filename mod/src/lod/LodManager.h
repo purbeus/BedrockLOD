@@ -82,6 +82,7 @@ private:
     void WorldPollerLoop();
     void ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) noexcept;
     void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, bool rebuildChangedParents);
+    void RebuildAncestorParents(LodDatabase& bgDb, uint32_t curEpoch, const std::vector<SectionKey>& changedDl0);
     void RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks);
     bool EnsureDatabaseOpenForDim(int32_t dimId);
 
@@ -96,8 +97,10 @@ private:
     std::atomic<bool>     mIncrementalSeedNeeded{ false };
     std::atomic<uint64_t> mLastWorldCheckMs{ 0ull };
     std::atomic<uint64_t> mLastIncrementalSeedMs{ 0ull };
+    std::atomic<uint64_t> mMenuExitCooldownUntilMs{ 0ull };
 
     mutable std::mutex    mStateMutex;
+    std::mutex            mHostGenGateMutex; // Serializes Mojang WorldGenerator calls (1 IDLE thread at a time!)
     float                 mCamPos[3]{ 0.0f, 80.0f, 0.0f };
     float                 mNativeBlocks = 256.0f;
     float                 mTargetLodBlocks = 4096.0f;
@@ -114,6 +117,7 @@ private:
     std::unordered_set<SectionKey, SectionKeyHash>   mInFlightKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mMissingDbKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mKnownRealSections;
+    std::unordered_set<SectionKey, SectionKeyHash>   mDirtyLiveDl0Sections;
     std::deque<SectionKey>                           mLoadQueue;
     std::deque<ReadySectionUpload>                   mReadyUploads;
 

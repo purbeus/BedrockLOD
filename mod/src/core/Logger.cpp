@@ -1,5 +1,6 @@
 #include "core/Logger.h"
 #include "core/LogDir.h"
+#include "interop/BedrockHostApiV1.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -15,6 +16,22 @@ namespace {
 std::mutex  g_LogMutex;
 std::string g_LogPath;
 char        g_CrashPath[MAX_PATH]{ "bedrocklod_crash.log" };
+
+const BedrockHostApiV1* QueryHostApi() noexcept {
+    static std::atomic<const BedrockHostApiV1*> sCached{ nullptr };
+    const BedrockHostApiV1* p = sCached.load(std::memory_order_acquire);
+    if (p != nullptr) return p;
+    HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll");
+    if (hHost == nullptr) return nullptr;
+    auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV1>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV1"));
+    if (fn == nullptr) return nullptr;
+    p = fn(BEDROCK_HOST_API_ABI_V1);
+    if (p != nullptr && p->abiVersion == BEDROCK_HOST_API_ABI_V1) {
+        sCached.store(p, std::memory_order_release);
+        return p;
+    }
+    return nullptr;
+}
 
 void EnsurePathsLocked() noexcept {
     if (!g_LogPath.empty()) return;
@@ -32,6 +49,10 @@ void EnsurePathsLocked() noexcept {
 }
 
 void WriteLine(const char* level, const char* msg) noexcept {
+    if (const BedrockHostApiV1* host = QueryHostApi(); host != nullptr && host->LogMessage != nullptr) {
+        host->LogMessage("LOD", level ? level : "INFO", msg ? msg : "");
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_LogMutex);
     EnsurePathsLocked();
     HANDLE hFile = ::CreateFileA(
@@ -59,6 +80,9 @@ void WriteLine(const char* level, const char* msg) noexcept {
 } // namespace
 
 void InitLogger(bool truncate) noexcept {
+    if (const BedrockHostApiV1* host = QueryHostApi(); host != nullptr && host->LogMessage != nullptr) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_LogMutex);
     EnsurePathsLocked();
     if (truncate) {
@@ -87,6 +111,25 @@ const char* CrashLogPathA() noexcept {
     std::lock_guard<std::mutex> lock(g_LogMutex);
     EnsurePathsLocked();
     return g_CrashPath;
+}
+
+void BeginSehProbe() noexcept {
+    g_BedrockLodSehProbeDepth.fetch_add(1, std::memory_order_relaxed);
+    if (const BedrockHostApiV1* host = QueryHostApi(); host != nullptr && host->BeginSehProbe != nullptr) {
+        host->BeginSehProbe();
+    }
+}
+
+void EndSehProbe() noexcept {
+    if (const BedrockHostApiV1* host = QueryHostApi(); host != nullptr && host->EndSehProbe != nullptr) {
+        host->EndSehProbe();
+    }
+    g_BedrockLodSehProbeDepth.fetch_sub(1, std::memory_order_relaxed);
+}
+
+bool HasHostLogger() noexcept {
+    const BedrockHostApiV1* host = QueryHostApi();
+    return host != nullptr && host->LogMessage != nullptr;
 }
 
 } // namespace bedrocklod::core
