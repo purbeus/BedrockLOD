@@ -7,8 +7,12 @@
 namespace bedrocklod::render {
 namespace {
 
-inline uint32_t AlignUp32(uint32_t v, uint32_t a) noexcept {
+inline uint32_t AlignUpPow2(uint32_t v, uint32_t a) noexcept {
     return (v + (a - 1u)) & ~(a - 1u);
+}
+
+inline uint32_t AlignUpMultiple32(uint32_t v, uint32_t a) noexcept {
+    return ((v + a - 1u) / a) * a;
 }
 
 } // namespace
@@ -17,10 +21,13 @@ bool LodGpuArena::Initialize(ID3D12Device* device, bool lowVramTier) noexcept {
     Shutdown();
     if (device == nullptr) return false;
 
-    // Exact Resource Budget targets:
+    // Exact Resource Budget targets (floored to exact multiple of sizeof(LodQuad)=12 and <= 24-bit quadOffset cap):
     //   LowVram4GB: 64 MB quad arena + 12 MB staging ring (4 MB/frame)
     //   Desktop:   192 MB quad arena + 24 MB staging ring (8 MB/frame)
-    mArenaBytes        = lowVramTier ? (64ull * 1024ull * 1024ull)  : (192ull * 1024ull * 1024ull);
+    constexpr uint64_t kQuadStride    = sizeof(lod::LodQuad);
+    constexpr uint64_t kMax24BitBytes = 0x00FFFFF0ull * kQuadStride;
+    const uint64_t rawArenaBytes = lowVramTier ? (64ull * 1024ull * 1024ull) : (192ull * 1024ull * 1024ull);
+    mArenaBytes        = (std::min(rawArenaBytes, kMax24BitBytes) / kQuadStride) * kQuadStride;
     mStagingSlotBytes  = lowVramTier ? (4ull * 1024ull * 1024ull)   : (8ull * 1024ull * 1024ull);
     mStagingTotalBytes = mStagingSlotBytes * kRingSlots;
 
@@ -101,8 +108,8 @@ void LodGpuArena::BeginFrame(uint64_t frameIndex) noexcept {
 }
 
 bool LodGpuArena::AllocBytes(uint32_t bytes, uint32_t& outOffset) noexcept {
-    // 12-byte alignment (multiple of sizeof(LodQuad))
-    const uint32_t req = AlignUp32(bytes, 12u);
+    // Arbitrary-multiple 12-byte alignment (exact multiple of sizeof(LodQuad))
+    const uint32_t req = AlignUpMultiple32(bytes, static_cast<uint32_t>(sizeof(lod::LodQuad)));
     for (size_t i = 0u; i < mFreeBlocks.size(); ++i) {
         if (mFreeBlocks[i].size >= req) {
             outOffset = mFreeBlocks[i].offset;
@@ -157,11 +164,12 @@ bool LodGpuArena::UploadSection(
     uint64_t                         frameIndex
 ) noexcept {
     if (!mInitialized || cmdList == nullptr || quads.empty()) return false;
-    const uint32_t rawBytes = static_cast<uint32_t>(quads.size() * sizeof(lod::LodQuad));
-    const uint32_t allocSz  = AlignUp32(rawBytes, 12u);
+    const uint32_t rawBytes    = static_cast<uint32_t>(quads.size() * sizeof(lod::LodQuad));
+    const uint32_t allocSz     = AlignUpMultiple32(rawBytes, static_cast<uint32_t>(sizeof(lod::LodQuad)));
+    const uint32_t stagedBytes = AlignUpPow2(rawBytes, 16u);
 
     // Enforce per-frame upload staging cap (< 0.5 ms budget)
-    if (mStagingCursor + rawBytes > mStagingSlotBytes) return false;
+    if (mStagingCursor + stagedBytes > mStagingSlotBytes) return false;
 
     // Retire old slice if replacing
     if (auto it = mSlices.find(key); it != mSlices.end()) {
@@ -173,6 +181,11 @@ bool LodGpuArena::UploadSection(
     uint32_t dstOff = 0u;
     while (!AllocBytes(allocSz, dstOff)) {
         if (!EvictOldestSection(frameIndex)) return false;
+    }
+    if ((dstOff % static_cast<uint32_t>(sizeof(lod::LodQuad))) != 0u) {
+        core::LogFormat("ERROR", "[LodGpuArena] Misaligned dstOff=%u (not multiple of 12)!", dstOff);
+        FreeBytes(dstOff, allocSz);
+        return false;
     }
 
     if (!mInCopyDest) {
@@ -189,7 +202,7 @@ bool LodGpuArena::UploadSection(
     const uint64_t stageOff = static_cast<uint64_t>(mCurrentSlot) * mStagingSlotBytes + mStagingCursor;
     std::memcpy(mMappedStaging + stageOff, quads.data(), rawBytes);
     cmdList->CopyBufferRegion(mArenaBuffer.Get(), dstOff, mStagingBuffer.Get(), stageOff, rawBytes);
-    mStagingCursor += AlignUp32(rawBytes, 16u);
+    mStagingCursor += stagedBytes;
 
     SectionGpuSlice sl{};
     sl.key           = key;

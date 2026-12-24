@@ -66,19 +66,64 @@ void ExtractAndPublishCamera(void* lrc) noexcept {
     if (!TryReadMatrixStackTop(mceCam + g_St.camViewMatrixStack, view)) return;
     if (!TryReadMatrixStackTop(mceCam + g_St.camProjMatrixStack, proj)) return;
 
+    // Validate perspective projection (matches VibrantPT StandaloneWorldAdapter)
+    if (std::fabs(proj[15]) > 1e-4f || std::fabs(proj[11]) < 0.5f ||
+        std::fabs(proj[0]) < 1e-4f || std::fabs(proj[5]) < 1e-4f) {
+        return;
+    }
+
+    // Remap OpenGL [-1, 1] NDC-Z -> D3D12 [0, 1] NDC-Z (exact match to VibrantPT w38)
+    proj[2]  = 0.5f * proj[2]  + 0.5f * proj[3];
+    proj[6]  = 0.5f * proj[6]  + 0.5f * proj[7];
+    proj[10] = 0.5f * proj[10] + 0.5f * proj[11];
+    proj[14] = 0.5f * proj[14] + 0.5f * proj[15];
+
     float pos[3]{};
     float aspect = 16.0f / 9.0f, fov = 1.22173f, zNear = 0.05f, zFar = 256.0f;
     int32_t dimId = 0;
     float timeNorm = 0.25f;
     float rainLvl  = 0.0f;
+    bool depthInverted = (proj[14] > 0.0f);
 
     __try {
         ++g_BedrockLodSehProbeDepth;
-        std::memcpy(pos, base + g_St.lrcCameraPos, 12u);
+        const bool hasViewTrans = (std::fabs(view[12]) > 1e-4f || std::fabs(view[13]) > 1e-4f || std::fabs(view[14]) > 1e-4f);
+        if (hasViewTrans) {
+            pos[0] = -(view[0] * view[12] + view[1] * view[13] + view[2] * view[14]);
+            pos[1] = -(view[4] * view[12] + view[5] * view[13] + view[6] * view[14]);
+            pos[2] = -(view[8] * view[12] + view[9] * view[13] + view[10] * view[14]);
+        } else {
+            std::memcpy(pos, mceCam + g_St.camPosition, 12u);
+            if (!std::isfinite(pos[0]) || (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]) < 1e-4f) {
+                std::memcpy(pos, base + g_St.lrcCameraPos, 12u);
+            }
+        }
+
         aspect = *reinterpret_cast<const float*>(mceCam + g_St.camAspectRatio);
         fov    = *reinterpret_cast<const float*>(mceCam + g_St.camFov);
         zNear  = *reinterpret_cast<const float*>(mceCam + g_St.camZNear);
         zFar   = *reinterpret_cast<const float*>(mceCam + g_St.camZFar);
+
+        if (fov > 3.2f) fov *= 0.0174532925f;
+        // mWorldSpaceCamera often leaves scalar mFov/mAspectRatio/mZNear/mZFar zeroed -> derive directly from proj!
+        if (!std::isfinite(fov) || fov <= 0.15f || fov >= 3.1f) {
+            const float df = 2.0f * std::atan(1.0f / std::max(std::fabs(proj[5]), 1e-4f));
+            fov = (std::isfinite(df) && df > 0.15f && df < 3.1f) ? df : 1.22173048f;
+        }
+        if (!std::isfinite(aspect) || aspect <= 0.1f || aspect > 10.0f) {
+            const float da = std::fabs(proj[5] / proj[0]);
+            aspect = (std::isfinite(da) && da > 0.1f && da < 10.0f) ? da : (16.0f / 9.0f);
+        }
+        if (!std::isfinite(zNear) || !std::isfinite(zFar) || zNear <= 0.001f || zFar <= zNear) {
+            float n = 0.05f, f = 512.0f;
+            if (std::fabs(proj[10]) > 1e-6f && std::fabs(proj[10] + 1.0f) > 1e-6f) {
+                const float cn = depthInverted ? (proj[14] / (proj[10] + 1.0f)) : (proj[14] / proj[10]);
+                const float cf = depthInverted ? (proj[14] / proj[10]) : (proj[14] / (proj[10] + 1.0f));
+                if (std::isfinite(cn) && std::isfinite(cf) && cn > 0.001f && cf > cn) { n = cn; f = cf; }
+            }
+            zNear = n;
+            zFar  = f;
+        }
 
         void* dimPtr = *reinterpret_cast<void* const*>(base + g_St.lrcDimension);
         if (core::IsReadableUserMemory(dimPtr, 512u)) {
@@ -118,6 +163,12 @@ void ExtractAndPublishCamera(void* lrc) noexcept {
     g_CamChunkX.store(static_cast<int32_t>(std::floor(pos[0])) >> 4, std::memory_order_relaxed);
     g_CamChunkZ.store(static_cast<int32_t>(std::floor(pos[2])) >> 4, std::memory_order_relaxed);
 
+    static std::atomic<bool> sLoggedFirstCam{ false };
+    if (!sLoggedFirstCam.exchange(true, std::memory_order_acq_rel)) {
+        core::LogFormat("INFO", "[StandaloneCam] first camera locked pos=(%.1f,%.1f,%.1f) fov=%.3f aspect=%.3f near=%.3f far=%.1f invZ=%d dim=%d",
+                        pos[0], pos[1], pos[2], fov, aspect, zNear, zFar, depthInverted ? 1 : 0, dimId);
+    }
+
     const int32_t prevDim = g_LastDimId.exchange(dimId, std::memory_order_acq_rel);
     if (prevDim != -1 && prevDim != dimId) {
         render::HorizonRenderer::Instance().OnWorldReset(dimId);
@@ -139,7 +190,7 @@ void ExtractAndPublishCamera(void* lrc) noexcept {
     in.farPlane        = std::clamp(zFar, 96.0f, 2048.0f);
     in.fovRadians      = std::clamp(fov, 0.35f, 2.2f);
     in.aspectRatio     = std::clamp(aspect, 0.3f, 4.0f);
-    in.depthInverted   = (proj[10] > 0.0f) ? 1u : 0u;
+    in.depthInverted   = depthInverted ? 1u : 0u;
     in.dimensionId     = dimId;
     in.sunDir[0]       = sunCos;
     in.sunDir[1]       = std::fabs(sunSin) > 0.05f ? std::fabs(sunSin) : 0.12f;

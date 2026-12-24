@@ -1,5 +1,5 @@
-// BedrockLOD Standalone Vibrant Visuals Composite Compute Shader (CMD[70] deferredHdr splice)
-// Used ONLY when VibrantPT is absent.
+// BedrockLOD Standalone Vibrant Visuals Fullscreen-Triangle Composite Shader (RTV blend onto deferredHdr)
+// Works directly on Mojang's R11G11B10_FLOAT deferredHdr without requiring ALLOW_UNORDERED_ACCESS!
 
 cbuffer LodCompositeCB : register(b0) {
     float4 g_CompParams;  // x=fadeStartBlocks, y=fadeEndBlocks, z=maxLodDistBlocks, w=fogDensity
@@ -7,10 +7,20 @@ cbuffer LodCompositeCB : register(b0) {
     uint4  g_Sizes;       // x=width, y=height, z=depthInverted, w=farPlaneAsUint
 };
 
-Texture2D<float4>   g_LodColor    : register(t0);
-Texture2D<float>    g_LodDepth    : register(t1);
-Texture2D<float>    g_NativeDepth : register(t2);
-RWTexture2D<float4> g_DeferredHdr : register(u0);
+Texture2D<float4> g_LodColor    : register(t0);
+Texture2D<float>  g_LodDepth    : register(t1);
+Texture2D<float>  g_NativeDepth : register(t2);
+
+struct VSOut {
+    float4 pos : SV_Position;
+};
+
+VSOut VSLodComposite(uint vid : SV_VertexID) {
+    float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+    VSOut o;
+    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
 
 float LinearizeNativeDepth(float d, float n, float f, uint invZ) {
     if (invZ != 0u) {
@@ -21,13 +31,16 @@ float LinearizeNativeDepth(float d, float n, float f, uint invZ) {
     return (n * f) / max(f - d * (f - n), 1e-4);
 }
 
-[numthreads(8, 8, 1)]
-void CSLodComposite(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= g_Sizes.x || tid.y >= g_Sizes.y) return;
-    int2 px = int2(tid.xy);
+float4 PSLodComposite(VSOut i) : SV_Target0 {
+    int2 px = int2(i.pos.xy);
+    if (px.x < 0 || px.y < 0 || px.x >= int(g_Sizes.x) || px.y >= int(g_Sizes.y)) {
+        discard;
+    }
 
     float lodDist = g_LodDepth.Load(int3(px, 0));
-    if (lodDist <= 1.0) return;
+    if (lodDist <= 1.0) {
+        discard;
+    }
 
     float fadeStart = max(g_CompParams.x, 24.0);
     float fadeEnd   = max(g_CompParams.y, fadeStart + 8.0);
@@ -48,13 +61,14 @@ void CSLodComposite(uint3 tid : SV_DispatchThreadID) {
         lodWeight   = smoothstep(0.0, 1.0, saturate(bandT + (ign - 0.5) * 0.35));
     }
 
-    if (lodWeight <= 0.001) return;
+    if (lodWeight <= 0.001) {
+        discard;
+    }
 
-    float4 dstHdr = g_DeferredHdr[px];
     float3 lodHdr = max(g_LodColor.Load(int3(px, 0)).rgb, 0.0);
     float  fogT   = 1.0 - exp(-max(lodDist - fadeStart, 0.0) * max(g_CompParams.w, 0.0001));
     float  horT   = smoothstep(maxDist * 0.72, maxDist, lodDist);
     lodHdr = lerp(lodHdr, g_FogColor.rgb, saturate(max(fogT * 0.80, horT)));
 
-    g_DeferredHdr[px] = float4(lerp(dstHdr.rgb, lodHdr, lodWeight), dstHdr.a);
+    return float4(lodHdr, lodWeight);
 }

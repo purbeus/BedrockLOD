@@ -5,7 +5,8 @@
 #include "lod/LodTerrainVSDXIL.h"
 #include "lod/LodTerrainPSDXIL.h"
 #include "lod/LodShadowVSDXIL.h"
-#include "lod/LodCompositeCSDXIL.h"
+#include "lod/LodCompositeVSDXIL.h"
+#include "lod/LodCompositePSDXIL.h"
 
 #include <dxgi1_4.h>
 #include <algorithm>
@@ -164,7 +165,7 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
     tp.SampleMask                    = UINT_MAX;
     tp.RasterizerState.FillMode      = D3D12_FILL_MODE_SOLID;
     tp.RasterizerState.CullMode      = D3D12_CULL_MODE_BACK;
-    tp.RasterizerState.FrontCounterClockwise = FALSE;
+    tp.RasterizerState.FrontCounterClockwise = TRUE; // RH outward winding (CCW in D3D12 screen space)
     tp.RasterizerState.DepthClipEnable = TRUE;
     tp.DepthStencilState.DepthEnable = TRUE;
     tp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
@@ -200,25 +201,40 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
         return false;
     }
 
-    // Standalone Composite Compute PSO (b0 CBV, t0..t2 SRVs, u0 UAV)
+    // Standalone Composite Graphics Fullscreen-Triangle PSO (b0 CBV, t0..t2 SRVs -> deferredHdr RTV alpha blend)
     D3D12_DESCRIPTOR_RANGE cSrv{};
     cSrv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; cSrv.NumDescriptors = 3u; cSrv.BaseShaderRegister = 0u;
-    D3D12_DESCRIPTOR_RANGE cUav{};
-    cUav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; cUav.NumDescriptors = 1u; cUav.BaseShaderRegister = 0u;
-    D3D12_ROOT_PARAMETER cp[3]{};
-    cp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; cp[0].Descriptor.ShaderRegister = 0u;
-    cp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; cp[1].DescriptorTable = { 1u, &cSrv };
-    cp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; cp[2].DescriptorTable = { 1u, &cUav };
-    D3D12_ROOT_SIGNATURE_DESC crs{}; crs.NumParameters = 3u; crs.pParameters = cp;
+    D3D12_ROOT_PARAMETER cp[2]{};
+    cp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; cp[0].Descriptor.ShaderRegister = 0u; cp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    cp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; cp[1].DescriptorTable = { 1u, &cSrv }; cp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC crs{}; crs.NumParameters = 2u; crs.pParameters = cp;
     ser.Reset(); err.Reset();
     if (FAILED(D3D12SerializeRootSignature(&crs, D3D_ROOT_SIGNATURE_VERSION_1, &ser, &err)) ||
         FAILED(device->CreateRootSignature(0u, ser->GetBufferPointer(), ser->GetBufferSize(), IID_PPV_ARGS(&mCompRootSig)))) {
         return false;
     }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
-    cpd.pRootSignature = mCompRootSig.Get();
-    cpd.CS             = { kLodCompositeCSDXIL, sizeof(kLodCompositeCSDXIL) };
-    if (FAILED(device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&mCompPso)))) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC cpd{};
+    cpd.pRootSignature                = mCompRootSig.Get();
+    cpd.VS                            = { kLodCompositeVSDXIL, sizeof(kLodCompositeVSDXIL) };
+    cpd.PS                            = { kLodCompositePSDXIL, sizeof(kLodCompositePSDXIL) };
+    cpd.BlendState.RenderTarget[0].BlendEnable           = TRUE;
+    cpd.BlendState.RenderTarget[0].SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+    cpd.BlendState.RenderTarget[0].DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+    cpd.BlendState.RenderTarget[0].BlendOp               = D3D12_BLEND_OP_ADD;
+    cpd.BlendState.RenderTarget[0].SrcBlendAlpha         = D3D12_BLEND_ZERO;
+    cpd.BlendState.RenderTarget[0].DestBlendAlpha        = D3D12_BLEND_ONE;
+    cpd.BlendState.RenderTarget[0].BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+    cpd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    cpd.SampleMask                    = UINT_MAX;
+    cpd.RasterizerState.FillMode      = D3D12_FILL_MODE_SOLID;
+    cpd.RasterizerState.CullMode      = D3D12_CULL_MODE_NONE;
+    cpd.RasterizerState.DepthClipEnable = FALSE;
+    cpd.DepthStencilState.DepthEnable = FALSE;
+    cpd.PrimitiveTopologyType         = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    cpd.NumRenderTargets              = 1u;
+    cpd.RTVFormats[0]                 = DXGI_FORMAT_R11G11B10_FLOAT;
+    cpd.SampleDesc.Count              = 1u;
+    if (FAILED(device->CreateGraphicsPipelineState(&cpd, IID_PPV_ARGS(&mCompPso)))) {
         return false;
     }
 
@@ -227,7 +243,7 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = kFrameSlots * 8u; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&mSrvHeap)))) return false;
 
-    D3D12_DESCRIPTOR_HEAP_DESC rd{}; rd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; rd.NumDescriptors = 2u;
+    D3D12_DESCRIPTOR_HEAP_DESC rd{}; rd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; rd.NumDescriptors = 3u;
     if (FAILED(device->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&mRtvHeap)))) return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC dd{}; dd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV; dd.NumDescriptors = 2u;
@@ -397,9 +413,13 @@ void HorizonRenderer::BuildReverseZViewProj(const BedrockLodFrameInputV1& in, fl
     std::memcpy(vRot, in.viewMatrix, sizeof(vRot));
     vRot[12] = 0.0f; vRot[13] = 0.0f; vRot[14] = 0.0f; vRot[15] = 1.0f;
 
-    // Build Reverse-Z perspective matrix matching Bedrock's exact FOV & aspect ratio (RH clip, Z=1 at near, Z=0 at far)
+    // Build Reverse-Z perspective matrix pixel-locked to Bedrock's exact proj[0]/proj[5] (FOV/sprint/zoom/aspect)
     const float f   = 1.0f / std::tan(std::clamp(in.fovRadians, 0.25f, 2.5f) * 0.5f);
     const float asp = std::max(in.aspectRatio, 0.2f);
+    const float p0  = (std::isfinite(in.projMatrixUnjittered[0]) && std::fabs(in.projMatrixUnjittered[0]) > 1e-3f)
+        ? in.projMatrixUnjittered[0] : (f / asp);
+    const float p5  = (std::isfinite(in.projMatrixUnjittered[5]) && std::fabs(in.projMatrixUnjittered[5]) > 1e-3f)
+        ? in.projMatrixUnjittered[5] : f;
     const float n   = std::max(zNear, 1.0f);
     const float farP = std::max(zFar, n + 256.0f);
     const float A   = n / (farP - n);
@@ -407,8 +427,8 @@ void HorizonRenderer::BuildReverseZViewProj(const BedrockLodFrameInputV1& in, fl
 
     // Row-major mul(vec, ViewProj): matches Bedrock/VibrantPT convention (Z_view < 0 forward)
     float proj[16]{};
-    proj[0]  = f / asp;
-    proj[5]  = f;
+    proj[0]  = p0;
+    proj[5]  = p5;
     proj[10] = A;
     proj[11] = -1.0f;
     proj[14] = B;
@@ -674,7 +694,11 @@ bool HorizonRenderer::RecordLodPasses(
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // 5. Tier-1 Amortized Shadow Pass (VS-only -> D16_UNORM)
+    uint32_t shadowDraws = 0u;
+    double   shadowCpuMs = 0.0;
     if (needShadowUpdate) {
+        LARGE_INTEGER sT0{}, sT1{};
+        QueryPerformanceCounter(&sT0);
         D3D12_RESOURCE_BARRIER bToDsv = MakeBarrier(mShadowMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         cmdList->ResourceBarrier(1u, &bToDsv);
 
@@ -690,6 +714,7 @@ bool HorizonRenderer::RecordLodPasses(
         cmdList->SetPipelineState(mShadowPso.Get());
 
         for (const auto* sl : drawList) {
+            if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
             if (std::hypot(static_cast<float>(sl->originX) - mFrameIn.cameraPos[0],
                            static_cast<float>(sl->originZ) - mFrameIn.cameraPos[2]) > mShadowRadius + 512.0f) {
                 continue;
@@ -700,10 +725,13 @@ bool HorizonRenderer::RecordLodPasses(
             };
             cmdList->SetGraphicsRoot32BitConstants(1u, 4u, rc, 0u);
             cmdList->DrawInstanced(sl->quadCount * 6u, 1u, 0u, 0u);
+            ++shadowDraws;
         }
 
         D3D12_RESOURCE_BARRIER bToSrv = MakeBarrier(mShadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         cmdList->ResourceBarrier(1u, &bToSrv);
+        QueryPerformanceCounter(&sT1);
+        if (qpcFreq.QuadPart > 0) shadowCpuMs = static_cast<double>(sT1.QuadPart - sT0.QuadPart) * 1000.0 / static_cast<double>(qpcFreq.QuadPart);
     }
 
     // 6. Main Reverse-Z Terrain + Water Pass (2 MRTs: Color + R32F Linear Distance)
@@ -730,13 +758,18 @@ bool HorizonRenderer::RecordLodPasses(
     cmdList->OMSetRenderTargets(2u, rtvs, FALSE, &mainDsv);
     cmdList->SetPipelineState(mTerrainPso.Get());
 
+    uint32_t terrainDraws = 0u;
+    uint32_t drawnQuads   = 0u;
     for (const auto* sl : drawList) {
+        if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
         uint32_t rc[4]{
             static_cast<uint32_t>(sl->originX), 0u, static_cast<uint32_t>(sl->originZ),
             (sl->blockStep & 0xFFu) | (sl->quadOffset << 8u)
         };
         cmdList->SetGraphicsRoot32BitConstants(1u, 4u, rc, 0u);
         cmdList->DrawInstanced(sl->quadCount * 6u, 1u, 0u, 0u);
+        ++terrainDraws;
+        drawnQuads += sl->quadCount;
     }
 
     D3D12_RESOURCE_BARRIER toSrv[2] = {
@@ -780,10 +813,21 @@ bool HorizonRenderer::RecordLodPasses(
     tel.detectedNativeChunks  = nativeBlocks / 16.0f;
     tel.targetLodChunks       = static_cast<float>(effLodCh);
     tel.cpuSubmitMs           = cpuMs;
+    tel.shadowMs              = shadowCpuMs;
     tel.interopWithVibrantPt  = vibrantPtInterop;
     tel.shadowMapUpdatedFrame = needShadowUpdate;
     tel.activeDimensionId     = mFrameIn.dimensionId;
     core::SettingsManager::Instance().SetTelemetry(tel);
+
+    const uint64_t nowMs = ::GetTickCount64();
+    if (mLastStatsLogMs == 0ull || (nowMs - mLastStatsLogMs) >= 5000ull) {
+        mLastStatsLogMs = nowMs;
+        const double vramMbF = static_cast<double>(mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024.0 * 1024.0);
+        core::LogFormat("INFO", "[HorizonStats] sections=%u quads=%u drawCalls=%u lodMs=%.2f shadowMs=%.2f vramMB=%.1f (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch)",
+                        terrainDraws, drawnQuads, terrainDraws + shadowDraws, cpuMs, shadowCpuMs, vramMbF,
+                        vibrantPtInterop ? "interop" : "standalone", ctx.outputWidth, ctx.outputHeight,
+                        nativeBlocks / 16.0f, effLodCh);
+    }
 
     return (out.hasValidOutput != 0u);
 }
@@ -799,9 +843,6 @@ void HorizonRenderer::RecordStandaloneComposite(
 ) noexcept {
     std::lock_guard<std::mutex> lock(mMutex);
     if (!mInitialized || !mCompPso || !mLodColor || !mLodLinearDepth || !deferredHdr || !nativeDepth || width == 0u || height == 0u) {
-        return;
-    }
-    if ((deferredHdr->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {
         return;
     }
 
@@ -844,35 +885,48 @@ void HorizonRenderer::RecordStandaloneComposite(
     };
     mkTexSrv(mLodColor.Get(), mColorFmt, 0u);
     mkTexSrv(mLodLinearDepth.Get(), DXGI_FORMAT_R32_FLOAT, 1u);
-    const DXGI_FORMAT ndFmt = (nativeDepth->GetDesc().Format == DXGI_FORMAT_R24G8_TYPELESS)
-        ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+    const DXGI_FORMAT ndRaw = nativeDepth->GetDesc().Format;
+    DXGI_FORMAT ndFmt = DXGI_FORMAT_R32_FLOAT;
+    if (ndRaw == DXGI_FORMAT_R24G8_TYPELESS || ndRaw == DXGI_FORMAT_D24_UNORM_S8_UINT) ndFmt = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    else if (ndRaw == DXGI_FORMAT_R32G8X24_TYPELESS || ndRaw == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) ndFmt = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    else if (ndRaw == DXGI_FORMAT_R16_TYPELESS || ndRaw == DXGI_FORMAT_D16_UNORM) ndFmt = DXGI_FORMAT_R16_UNORM;
     mkTexSrv(nativeDepth, ndFmt, 2u);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE uavC = baseC; uavC.ptr += 3u * mSrvStep;
-    D3D12_GPU_DESCRIPTOR_HANDLE uavG = baseG; uavG.ptr += 3u * mSrvStep;
-    D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
-    ud.Format = deferredHdr->GetDesc().Format; ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    mDevice->CreateUnorderedAccessView(deferredHdr, nullptr, &ud, uavC);
+    D3D12_CPU_DESCRIPTOR_HANDLE compRtv = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    compRtv.ptr += 2u * mRtvStep;
+    D3D12_RENDER_TARGET_VIEW_DESC rtvD{};
+    rtvD.Format        = deferredHdr->GetDesc().Format;
+    rtvD.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    mDevice->CreateRenderTargetView(deferredHdr, &rtvD, compRtv);
 
-    D3D12_RESOURCE_BARRIER pre[2]{};
+    // Transition mLodColor/mLodLinearDepth -> PIXEL_SHADER_RESOURCE, nativeDepth -> PIXEL_SHADER_RESOURCE, deferredHdr -> RENDER_TARGET
+    D3D12_RESOURCE_BARRIER pre[4]{};
     uint32_t pn = 0u;
-    if (deferredHdrState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-        pre[pn++] = MakeBarrier(deferredHdr, deferredHdrState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (nativeDepthState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        pre[pn++] = MakeBarrier(nativeDepth, nativeDepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (pn > 0u) cmdList->ResourceBarrier(pn, pre);
+    pre[pn++] = MakeBarrier(mLodColor.Get(),       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    pre[pn++] = MakeBarrier(mLodLinearDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (deferredHdrState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+        pre[pn++] = MakeBarrier(deferredHdr, deferredHdrState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (nativeDepthState != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        pre[pn++] = MakeBarrier(nativeDepth, nativeDepthState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cmdList->ResourceBarrier(pn, pre);
+
+    D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
+    D3D12_RECT     sc{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+    cmdList->RSSetViewports(1u, &vp);
+    cmdList->RSSetScissorRects(1u, &sc);
+    cmdList->OMSetRenderTargets(1u, &compRtv, FALSE, nullptr);
 
     ID3D12DescriptorHeap* heaps[] = { mSrvHeap.Get() };
     cmdList->SetDescriptorHeaps(1u, heaps);
-    cmdList->SetComputeRootSignature(mCompRootSig.Get());
-    cmdList->SetComputeRootConstantBufferView(0u, mCbUpload->GetGPUVirtualAddress() + cbOff);
-    cmdList->SetComputeRootDescriptorTable(1u, baseG);
-    cmdList->SetComputeRootDescriptorTable(2u, uavG);
+    cmdList->SetGraphicsRootSignature(mCompRootSig.Get());
+    cmdList->SetGraphicsRootConstantBufferView(0u, mCbUpload->GetGPUVirtualAddress() + cbOff);
+    cmdList->SetGraphicsRootDescriptorTable(1u, baseG);
     cmdList->SetPipelineState(mCompPso.Get());
-    cmdList->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmdList->DrawInstanced(3u, 1u, 0u, 0u);
 
     for (uint32_t i = 0u; i < pn; ++i) std::swap(pre[i].Transition.StateBefore, pre[i].Transition.StateAfter);
-    if (pn > 0u) cmdList->ResourceBarrier(pn, pre);
+    cmdList->ResourceBarrier(pn, pre);
 }
 
 void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {

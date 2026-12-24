@@ -52,10 +52,14 @@ bool ExtractFloat(const std::string& txt, const char* key, float& out) {
 }
 
 void Clamp(BedrockLodSettings& s) noexcept {
-    if (s.lodRenderDistanceChunks != 0) {
+    if (s.lodRenderDistanceChunks <= 0) {
+        s.lodRenderDistanceChunks = 0; // Explicit Auto by VRAM tier (128ch LowVram4GB, 256ch Desktop8GB+)
+    } else {
         s.lodRenderDistanceChunks = std::clamp(s.lodRenderDistanceChunks, 32, 512);
     }
-    if (s.nativeDistOverrideChunks != 0) {
+    if (s.nativeDistOverrideChunks <= 0) {
+        s.nativeDistOverrideChunks = 0;
+    } else {
         s.nativeDistOverrideChunks = std::clamp(s.nativeDistOverrideChunks, 6, 64);
     }
     s.distantShadowStrength = std::clamp(s.distantShadowStrength, 0.0f, 1.0f);

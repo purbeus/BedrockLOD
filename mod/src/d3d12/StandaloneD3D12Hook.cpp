@@ -7,6 +7,7 @@
 #include <MinHook.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -25,12 +26,17 @@ std::mutex g_Mutex;
 ID3D12Device*       g_Device = nullptr;
 ID3D12CommandQueue* g_Queue  = nullptr;
 
-// Tracked Vibrant Visuals targets for CMD[70] HDR splice
-ID3D12Resource* g_DeferredHdr  = nullptr; // R11G11B10_FLOAT with UAV
-ID3D12Resource* g_OpaqueDepth  = nullptr; // R24G8_TYPELESS / D24S8
-uint32_t        g_TargetW      = 0u;
-uint32_t        g_TargetH      = 0u;
-uint32_t        g_FrameIndex   = 0u;
+// Tracked Vibrant Visuals targets for CMD[70] HDR splice (handles e.g. 2560x1440 MRT on 3840x2160 swapchain)
+ID3D12Resource*            g_DeferredHdr         = nullptr; // R11G11B10_FLOAT
+ID3D12Resource*            g_OpaqueDepth         = nullptr; // R24G8_TYPELESS / D24S8 / D32F
+ID3D12GraphicsCommandList* g_FirstForwardHdrList = nullptr;
+uint32_t                   g_TargetW             = 0u;
+uint32_t                   g_TargetH             = 0u;
+uint32_t                   g_SwapW               = 0u;
+uint32_t                   g_SwapH               = 0u;
+uint32_t                   g_FrameIndex          = 0u;
+bool                       g_LoggedLock          = false;
+bool                       g_LoggedFirstSplice   = false;
 
 Microsoft::WRL::ComPtr<ID3D12CommandAllocator>    g_SpliceAlloc[3];
 Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> g_SpliceList[3];
@@ -40,34 +46,41 @@ uint64_t                                          g_SpliceFenceVal[3]{};
 uint64_t                                          g_NextFenceVal = 0ull;
 bool                                              g_SplicedThisFrame = false;
 
-std::unordered_map<SIZE_T, ID3D12Resource*> g_RtvMap;
-std::unordered_map<SIZE_T, ID3D12Resource*> g_DsvMap;
+std::unordered_map<SIZE_T, ID3D12Resource*>             g_RtvMap;
+std::unordered_map<SIZE_T, ID3D12Resource*>             g_DsvMap;
+std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> g_ResStates;
+std::unordered_map<ID3D12GraphicsCommandList*, D3D12_RESOURCE_STATES> g_HdrStateBeforeList;
+std::unordered_map<ID3D12GraphicsCommandList*, D3D12_RESOURCE_STATES> g_DepthStateBeforeList;
 
 std::atomic<bool> g_FactoryHooked{ false }, g_DeviceHooked{ false }, g_QueueHooked{ false }, g_ListHooked{ false }, g_SwapHooked{ false };
 
-using FnD3D12CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-using FnCreateDXGIFactory2 = HRESULT(WINAPI*)(UINT, REFIID, void**);
+using FnD3D12CreateDevice         = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+using FnCreateDXGIFactory2        = HRESULT(WINAPI*)(UINT, REFIID, void**);
 using FnCreateSwapChainForCoreWnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*, IDXGISwapChain1**);
-using FnCreateSwapChainForHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-using FnCreateCmdList = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
-using FnCreateRtv = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
-using FnCreateDsv = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
-using FnOMSetRT = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*);
-using FnExecLists = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
-using FnPresent = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
-using FnResizeBuffers = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using FnCreateSwapChainForHwnd    = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+using FnCreateCmdList             = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+using FnCreateRtv                 = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using FnCreateDsv                 = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using FnCopyDescSimple            = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE);
+using FnResourceBarrier           = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+using FnOMSetRT                   = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*);
+using FnExecLists                 = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+using FnPresent                   = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using FnResizeBuffers             = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
-FnD3D12CreateDevice         g_OrigCreateDevice = nullptr;
+FnD3D12CreateDevice         g_OrigCreateDevice   = nullptr;
 FnCreateDXGIFactory2        g_OrigCreateFactory2 = nullptr;
-FnCreateSwapChainForCoreWnd g_OrigCreateScCore = nullptr;
-FnCreateSwapChainForHwnd    g_OrigCreateScHwnd = nullptr;
-FnCreateCmdList             g_OrigCreateCmdList = nullptr;
-FnCreateRtv                 g_OrigCreateRtv = nullptr;
-FnCreateDsv                 g_OrigCreateDsv = nullptr;
-FnOMSetRT                   g_OrigOMSetRT = nullptr;
-FnExecLists                 g_OrigExecLists = nullptr;
-FnPresent                   g_OrigPresent = nullptr;
-FnResizeBuffers             g_OrigResizeBuffers = nullptr;
+FnCreateSwapChainForCoreWnd g_OrigCreateScCore   = nullptr;
+FnCreateSwapChainForHwnd    g_OrigCreateScHwnd   = nullptr;
+FnCreateCmdList             g_OrigCreateCmdList  = nullptr;
+FnCreateRtv                 g_OrigCreateRtv      = nullptr;
+FnCreateDsv                 g_OrigCreateDsv      = nullptr;
+FnCopyDescSimple            g_OrigCopyDescSimple = nullptr;
+FnResourceBarrier           g_OrigResBarrier     = nullptr;
+FnOMSetRT                   g_OrigOMSetRT        = nullptr;
+FnExecLists                 g_OrigExecLists      = nullptr;
+FnPresent                   g_OrigPresent        = nullptr;
+FnResizeBuffers             g_OrigResizeBuffers  = nullptr;
 
 bool HookOne(void* target, void* detour, void** orig) {
     if (!target) return false;
@@ -107,6 +120,40 @@ void STDMETHODCALLTYPE HookCreateDsv(ID3D12Device* self, ID3D12Resource* res, co
     g_DsvMap[h.ptr] = res;
 }
 
+void STDMETHODCALLTYPE HookCopyDescSimple(
+    ID3D12Device* self, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+    D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type
+) {
+    g_OrigCopyDescSimple(self, count, dst, src, type);
+    if (g_InternalDepth > 0 || count == 0u) return;
+    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) return;
+    const UINT step = self->GetDescriptorHandleIncrementSize(type);
+    std::lock_guard<std::mutex> lk(g_Mutex);
+    auto& mp = (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV) ? g_RtvMap : g_DsvMap;
+    for (UINT i = 0u; i < count; ++i) {
+        auto it = mp.find(src.ptr + static_cast<SIZE_T>(i) * step);
+        if (it != mp.end()) mp[dst.ptr + static_cast<SIZE_T>(i) * step] = it->second;
+    }
+}
+
+void STDMETHODCALLTYPE HookResourceBarrier(ID3D12GraphicsCommandList* self, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
+    g_OrigResBarrier(self, count, barriers);
+    if (g_InternalDepth > 0 || count == 0u || !barriers) return;
+    std::lock_guard<std::mutex> lk(g_Mutex);
+    for (UINT i = 0u; i < count; ++i) {
+        if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && barriers[i].Transition.pResource) {
+            ID3D12Resource* r = barriers[i].Transition.pResource;
+            if (r == g_DeferredHdr && g_HdrStateBeforeList.find(self) == g_HdrStateBeforeList.end()) {
+                g_HdrStateBeforeList[self] = barriers[i].Transition.StateBefore;
+            }
+            if (r == g_OpaqueDepth && g_DepthStateBeforeList.find(self) == g_DepthStateBeforeList.end()) {
+                g_DepthStateBeforeList[self] = barriers[i].Transition.StateBefore;
+            }
+            g_ResStates[r] = barriers[i].Transition.StateAfter;
+        }
+    }
+}
+
 void STDMETHODCALLTYPE HookOMSetRT(
     ID3D12GraphicsCommandList* self, UINT numRtvs, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
     BOOL singleRange, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv
@@ -119,13 +166,24 @@ void STDMETHODCALLTYPE HookOMSetRT(
     if (rit != g_RtvMap.end() && dit != g_DsvMap.end() && rit->second && dit->second) {
         const auto rd = rit->second->GetDesc();
         const auto dd = dit->second->GetDesc();
-        // Identify Vibrant Visuals deferredHdr (R11G11B10_FLOAT bound with matching opaqueDepth)
+        // Identify Vibrant Visuals deferredHdr (R11G11B10_FLOAT bound with matching opaqueDepth — resolution independent!)
         if (rd.Format == DXGI_FORMAT_R11G11B10_FLOAT && rd.Width >= 640u && rd.Height >= 360u &&
             rd.Width == dd.Width && rd.Height == dd.Height) {
+            const bool changed = (g_DeferredHdr != rit->second || g_OpaqueDepth != dit->second ||
+                                  g_TargetW != static_cast<uint32_t>(rd.Width) || g_TargetH != rd.Height);
             g_DeferredHdr = rit->second;
             g_OpaqueDepth = dit->second;
             g_TargetW     = static_cast<uint32_t>(rd.Width);
             g_TargetH     = rd.Height;
+            if (g_FirstForwardHdrList == nullptr) {
+                g_FirstForwardHdrList = self;
+            }
+            if (changed || !g_LoggedLock) {
+                g_LoggedLock = true;
+                core::LogFormat("INFO", "[StandaloneVV] locked deferredHdr=%p opaqueDepth=%p mrt=%ux%u (swap=%ux%u)",
+                                static_cast<void*>(g_DeferredHdr), static_cast<void*>(g_OpaqueDepth),
+                                g_TargetW, g_TargetH, g_SwapW, g_SwapH);
+            }
         }
     }
 }
@@ -139,13 +197,30 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
     ID3D12Device* dev = nullptr;
     ID3D12Resource* hdr = nullptr;
     ID3D12Resource* dep = nullptr;
+    ID3D12GraphicsCommandList* targetList = nullptr;
+    D3D12_RESOURCE_STATES hdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_RESOURCE_STATES depState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
     uint32_t w = 0u, h = 0u;
+    uint32_t spliceIdx = UINT32_MAX;
     bool shouldSplice = false;
     {
         std::lock_guard<std::mutex> lk(g_Mutex);
         if (!g_Queue) g_Queue = self;
-        if (!g_SplicedThisFrame && numLists >= 24u && g_Device && g_DeferredHdr && g_OpaqueDepth && g_TargetW > 0u) {
+        if (!g_SplicedThisFrame && numLists >= 16u && g_Device && g_DeferredHdr && g_OpaqueDepth && g_TargetW > 0u) {
+            // Locate exact command list where forward PBR begins on deferredHdr (right after VV CMD[70] SSR Composite)
+            if (g_FirstForwardHdrList != nullptr) {
+                for (uint32_t i = 0u; i < numLists; ++i) {
+                    if (lists[i] == g_FirstForwardHdrList) { spliceIdx = i; targetList = g_FirstForwardHdrList; break; }
+                }
+            }
+            if (spliceIdx == UINT32_MAX) {
+                spliceIdx = std::min<uint32_t>(numLists, (numLists * 7u) / 10u);
+            }
             dev = g_Device; hdr = g_DeferredHdr; dep = g_OpaqueDepth; w = g_TargetW; h = g_TargetH;
+            if (targetList != nullptr) {
+                if (auto it = g_HdrStateBeforeList.find(targetList); it != g_HdrStateBeforeList.end()) hdrState = it->second;
+                if (auto it = g_DepthStateBeforeList.find(targetList); it != g_DepthStateBeforeList.end()) depState = it->second;
+            }
             g_SplicedThisFrame = true;
             shouldSplice = true;
         }
@@ -156,7 +231,6 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         return;
     }
 
-    // Splice BedrockLOD cleanly at the deferred->forward boundary (~70% of batch, right after VV CMD[70] SSR Composite)
     ScopedInternal guard;
     if (!EnsureSpliceLists(dev)) {
         g_OrigExecLists(self, numLists, lists);
@@ -181,8 +255,7 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         BedrockLodOutputsV1 rout{};
         if (render::HorizonRenderer::Instance().RecordLodPasses(dev, g_SpliceList[slot].Get(), rctx, rout, false)) {
             render::HorizonRenderer::Instance().RecordStandaloneComposite(
-                g_SpliceList[slot].Get(), hdr, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                dep, D3D12_RESOURCE_STATE_DEPTH_WRITE, w, h
+                g_SpliceList[slot].Get(), hdr, hdrState, dep, depState, w, h
             );
             splicedOk = SUCCEEDED(g_SpliceList[slot]->Close());
         } else {
@@ -191,12 +264,16 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
     }
 
     if (splicedOk) {
-        const uint32_t splitIdx = std::min<uint32_t>(numLists, (numLists * 7u) / 10u);
+        if (!g_LoggedFirstSplice) {
+            g_LoggedFirstSplice = true;
+            core::LogFormat("INFO", "[StandaloneVV] first splice active at list %u/%u (mrt=%ux%u hdrState=0x%X depState=0x%X)",
+                            spliceIdx, numLists, w, h, static_cast<unsigned>(hdrState), static_cast<unsigned>(depState));
+        }
         std::vector<ID3D12CommandList*> merged;
         merged.reserve(numLists + 1u);
-        for (uint32_t i = 0u; i < splitIdx; ++i) merged.push_back(lists[i]);
+        for (uint32_t i = 0u; i < spliceIdx; ++i) merged.push_back(lists[i]);
         merged.push_back(g_SpliceList[slot].Get());
-        for (uint32_t i = splitIdx; i < numLists; ++i) merged.push_back(lists[i]);
+        for (uint32_t i = spliceIdx; i < numLists; ++i) merged.push_back(lists[i]);
         g_OrigExecLists(self, static_cast<UINT>(merged.size()), merged.data());
         const uint64_t fv = ++g_NextFenceVal;
         if (SUCCEEDED(self->Signal(g_SpliceFence.Get(), fv))) g_SpliceFenceVal[slot] = fv;
@@ -212,8 +289,16 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
         ID3D12CommandQueue* q = nullptr;
         {
             std::lock_guard<std::mutex> lk(g_Mutex);
+            DXGI_SWAP_CHAIN_DESC sd{};
+            if (self && SUCCEEDED(self->GetDesc(&sd))) {
+                g_SwapW = sd.BufferDesc.Width;
+                g_SwapH = sd.BufferDesc.Height;
+            }
             dev = g_Device; q = g_Queue;
-            g_SplicedThisFrame = false;
+            g_SplicedThisFrame    = false;
+            g_FirstForwardHdrList = nullptr;
+            g_HdrStateBeforeList.clear();
+            g_DepthStateBeforeList.clear();
             ++g_FrameIndex;
         }
         if (dev && q) {
@@ -230,7 +315,8 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* self, UINT count, UI
         render::StandaloneOverlay::Instance().OnBeforeResize();
         render::HorizonRenderer::Instance().OnBeforeResize();
         std::lock_guard<std::mutex> lk(g_Mutex);
-        g_DeferredHdr = nullptr; g_OpaqueDepth = nullptr; g_TargetW = 0u; g_TargetH = 0u;
+        g_DeferredHdr = nullptr; g_OpaqueDepth = nullptr; g_FirstForwardHdrList = nullptr;
+        g_TargetW = 0u; g_TargetH = 0u; g_LoggedLock = false;
     }
     return g_OrigResizeBuffers(self, count, w, h, fmt, flags);
 }
@@ -238,7 +324,7 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* self, UINT count, UI
 void HookSwapChain(IDXGISwapChain* sc) {
     if (!sc || g_SwapHooked.exchange(true)) return;
     void** vtbl = *reinterpret_cast<void***>(sc);
-    HookOne(vtbl[8],  reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&g_OrigPresent));
+    HookOne(vtbl[8],  reinterpret_cast<void*>(&HookPresent),       reinterpret_cast<void**>(&g_OrigPresent));
     HookOne(vtbl[13], reinterpret_cast<void*>(&HookResizeBuffers), reinterpret_cast<void**>(&g_OrigResizeBuffers));
 }
 
@@ -263,7 +349,8 @@ HRESULT STDMETHODCALLTYPE HookCreateCmdList(
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cl;
         if (SUCCEEDED(static_cast<IUnknown*>(*ppList)->QueryInterface(IID_PPV_ARGS(&cl))) && cl) {
             void** vtbl = *reinterpret_cast<void***>(cl.Get());
-            HookOne(vtbl[46], reinterpret_cast<void*>(&HookOMSetRT), reinterpret_cast<void**>(&g_OrigOMSetRT));
+            HookOne(vtbl[26], reinterpret_cast<void*>(&HookResourceBarrier), reinterpret_cast<void**>(&g_OrigResBarrier));
+            HookOne(vtbl[46], reinterpret_cast<void*>(&HookOMSetRT),         reinterpret_cast<void**>(&g_OrigOMSetRT));
         }
     }
     return hr;
@@ -273,9 +360,10 @@ void HookDevice(ID3D12Device* dev) {
     if (!dev || g_DeviceHooked.exchange(true)) return;
     g_Device = dev;
     void** vtbl = *reinterpret_cast<void***>(dev);
-    HookOne(vtbl[12], reinterpret_cast<void*>(&HookCreateCmdList), reinterpret_cast<void**>(&g_OrigCreateCmdList));
-    HookOne(vtbl[20], reinterpret_cast<void*>(&HookCreateRtv),     reinterpret_cast<void**>(&g_OrigCreateRtv));
-    HookOne(vtbl[21], reinterpret_cast<void*>(&HookCreateDsv),     reinterpret_cast<void**>(&g_OrigCreateDsv));
+    HookOne(vtbl[12], reinterpret_cast<void*>(&HookCreateCmdList),  reinterpret_cast<void**>(&g_OrigCreateCmdList));
+    HookOne(vtbl[20], reinterpret_cast<void*>(&HookCreateRtv),      reinterpret_cast<void**>(&g_OrigCreateRtv));
+    HookOne(vtbl[21], reinterpret_cast<void*>(&HookCreateDsv),      reinterpret_cast<void**>(&g_OrigCreateDsv));
+    HookOne(vtbl[24], reinterpret_cast<void*>(&HookCopyDescSimple), reinterpret_cast<void**>(&g_OrigCopyDescSimple));
 }
 
 HRESULT STDMETHODCALLTYPE HookCreateScCore(IDXGIFactory2* self, IUnknown* pDev, IUnknown* pWin, const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pOut, IDXGISwapChain1** ppSc) {

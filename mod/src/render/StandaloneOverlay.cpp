@@ -1,4 +1,5 @@
 #include "render/StandaloneOverlay.h"
+#include "core/Logger.h"
 #include "render/HorizonRenderer.h"
 
 #include "imgui.h"
@@ -6,6 +7,7 @@
 #include "imgui_impl_win32.h"
 
 #include <algorithm>
+#include <cmath>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -43,25 +45,60 @@ StandaloneOverlay& StandaloneOverlay::Instance() noexcept {
     return *sInst;
 }
 
+void StandaloneOverlay::SetVisible(bool visible) noexcept {
+    const bool prev = mVisible.exchange(visible, std::memory_order_acq_rel);
+    if (visible == prev) return;
+    if (visible) {
+        ClipCursor(nullptr);
+        while (mAddedCursorShows < 8) {
+            const int cnt = ShowCursor(TRUE);
+            ++mAddedCursorShows;
+            if (cnt >= 0) break;
+        }
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    } else {
+        while (mAddedCursorShows > 0) {
+            ShowCursor(FALSE);
+            --mAddedCursorShows;
+        }
+    }
+}
+
 LRESULT CALLBACK StandaloneOverlay::HookWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto& self = Instance();
+    if (!self.mVisible.load(std::memory_order_acquire) && self.mAddedCursorShows > 0) {
+        while (self.mAddedCursorShows > 0) {
+            ShowCursor(FALSE);
+            --self.mAddedCursorShows;
+        }
+    }
+
+    // F9 only flips an atomic flag (never creates ImGui/D3D12 objects on WndProc thread!)
     if (msg == WM_KEYDOWN && wp == VK_F9 && ((lp & (1LL << 30)) == 0)) {
-        self.mVisible.store(!self.mVisible.load(std::memory_order_acquire), std::memory_order_release);
+        self.SetVisible(!self.mVisible.load(std::memory_order_acquire));
         return 0;
     }
+
     if (self.mVisible.load(std::memory_order_acquire)) {
         if (msg == WM_KEYDOWN && wp == VK_ESCAPE && ((lp & (1LL << 30)) == 0)) {
-            self.mVisible.store(false, std::memory_order_release);
+            self.SetVisible(false);
             return 0;
         }
-        if (ImGui::GetCurrentContext() != nullptr) {
+        if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
+        }
+        if (self.mInitialized.load(std::memory_order_acquire) && ImGui::GetCurrentContext() != nullptr) {
             ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp);
         }
         switch (msg) {
-        case WM_INPUT: case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP:
-        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MOUSEWHEEL: case WM_KEYDOWN: case WM_KEYUP: case WM_CHAR:
+        case WM_INPUT: case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_KEYDOWN: case WM_KEYUP: case WM_CHAR:
+        case WM_SYSKEYDOWN: case WM_SYSKEYUP:
             return 0;
-        default: break;
+        default:
+            break;
         }
     }
     return self.mOrigWndProc ? CallWindowProcW(self.mOrigWndProc, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
@@ -74,16 +111,44 @@ void StandaloneOverlay::WaitFence(uint64_t val) noexcept {
     }
 }
 
-bool StandaloneOverlay::EnsureInit(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* swapChain) noexcept {
-    if (mOrigWndProc == nullptr && swapChain != nullptr) {
-        DXGI_SWAP_CHAIN_DESC sd{};
-        if (SUCCEEDED(swapChain->GetDesc(&sd)) && sd.OutputWindow != nullptr) {
-            mHwnd = sd.OutputWindow;
-            mOrigWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(mHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&HookWndProc)));
+bool StandaloneOverlay::EnsureWndProc(IDXGISwapChain* swapChain) noexcept {
+    if (mOrigWndProc != nullptr && mHwnd != nullptr) return true;
+    if (swapChain == nullptr) return false;
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(swapChain->GetDesc(&sd)) || sd.OutputWindow == nullptr) return false;
+    mHwnd = sd.OutputWindow;
+    mOrigWndProc = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(mHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&HookWndProc))
+    );
+    return (mOrigWndProc != nullptr);
+}
+
+bool StandaloneOverlay::EnsureAllocators(IDXGISwapChain* swapChain) noexcept {
+    if (!mDevice || !mRtvHeap || swapChain == nullptr) return false;
+    DXGI_SWAP_CHAIN_DESC sd{};
+    if (FAILED(swapChain->GetDesc(&sd)) || sd.BufferCount == 0u) return false;
+    const UINT nBuf = std::min<UINT>(sd.BufferCount, 8u);
+    mLastHeight = sd.BufferDesc.Height;
+    if (mFrames.size() == nBuf) return true;
+
+    WaitFence(mFenceVal);
+    mFrames.clear();
+    mFrames.resize(nBuf);
+    const UINT rtvStep = mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_CPU_DESCRIPTOR_HANDLE rh = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (UINT i = 0u; i < nBuf; ++i) {
+        if (FAILED(mDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&mFrames[i].alloc)))) {
+            mFrames.clear();
+            return false;
         }
+        mFrames[i].rtv = rh;
+        rh.ptr += rtvStep;
     }
-    if (!mVisible.load(std::memory_order_relaxed)) return false;
-    if (mInitialized) return true;
+    return true;
+}
+
+bool StandaloneOverlay::EnsureDx12Init(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* swapChain) noexcept {
+    if (mInitialized.load(std::memory_order_acquire)) return true;
     if (!device || !queue || !swapChain || !mHwnd) return false;
 
     DXGI_SWAP_CHAIN_DESC sd{};
@@ -107,36 +172,56 @@ bool StandaloneOverlay::EnsureInit(ID3D12Device* device, ID3D12CommandQueue* que
 
     if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&mFence)))) return false;
     mFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!mFenceEvent) return false;
 
-    const UINT nBuf = std::min<UINT>(sd.BufferCount, 8u);
-    mFrames.resize(nBuf);
-    const UINT rtvStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    D3D12_CPU_DESCRIPTOR_HANDLE rh = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
-    for (UINT i = 0u; i < nBuf; ++i) {
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&mFrames[i].alloc)))) return false;
-        mFrames[i].rtv = rh;
-        rh.ptr += rtvStep;
-    }
+    if (!EnsureAllocators(swapChain) || mFrames.empty()) return false;
+
     if (FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, mFrames[0].alloc.Get(), nullptr, IID_PPV_ARGS(&mCmdList)))) return false;
     mCmdList->Close();
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::StyleColorsDark();
-    ImGui_ImplWin32_Init(mHwnd);
-    ImGui_ImplDX12_Init(device, static_cast<int>(nBuf), fmt, mSrvHeap.Get(),
-                        mSrvHeap->GetCPUDescriptorHandleForHeapStart(),
-                        mSrvHeap->GetGPUDescriptorHandleForHeapStart());
-    mInitialized = true;
+    if (!ImGui_ImplWin32_Init(mHwnd)) {
+        ImGui::DestroyContext();
+        return false;
+    }
+
+    // ImGui 1.91+ requires ImGui_ImplDX12_InitInfo with explicit CommandQueue!
+    // (Legacy 6-arg overload left InitInfo.CommandQueue == nullptr -> 0xC0000005 in ImGui_ImplDX12_CreateFontsTexture:434)
+    ImGui_ImplDX12_InitInfo initInfo{};
+    initInfo.Device            = device;
+    initInfo.CommandQueue      = queue;
+    initInfo.NumFramesInFlight = static_cast<int>(mFrames.size());
+    initInfo.RTVFormat         = fmt;
+    initInfo.DSVFormat         = DXGI_FORMAT_UNKNOWN;
+    initInfo.SrvDescriptorHeap = mSrvHeap.Get();
+    initInfo.LegacySingleSrvCpuDescriptor = mSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    initInfo.LegacySingleSrvGpuDescriptor = mSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    if (!ImGui_ImplDX12_Init(&initInfo)) {
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+
+    mInitialized.store(true, std::memory_order_release);
+    core::LogFormat("INFO", "[StandaloneOverlay] ImGui DX12 initialized cleanly (CommandQueue=%p, buffers=%zu, fmt=%u)",
+                    static_cast<void*>(queue), mFrames.size(), static_cast<unsigned>(fmt));
     return true;
 }
 
 void StandaloneOverlay::RenderOnPresent(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* swapChain) noexcept {
-    if (!EnsureInit(device, queue, swapChain)) return;
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!EnsureWndProc(swapChain)) return;
+    if (!mVisible.load(std::memory_order_acquire)) return;
+    if (!EnsureDx12Init(device, queue, swapChain)) return;
+    if (!EnsureAllocators(swapChain) || mFrames.empty()) return;
+
+    ClipCursor(nullptr);
 
     Microsoft::WRL::ComPtr<IDXGISwapChain3> sc3;
     UINT idx = 0u;
-    if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&sc3)))) idx = sc3->GetCurrentBackBufferIndex();
+    if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) idx = sc3->GetCurrentBackBufferIndex();
     if (idx >= mFrames.size()) return;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> bb;
@@ -146,18 +231,24 @@ void StandaloneOverlay::RenderOnPresent(ID3D12Device* device, ID3D12CommandQueue
     WaitFence(f.fenceVal);
     mDevice->CreateRenderTargetView(bb.Get(), nullptr, f.rtv);
 
+    const float targetScale = std::clamp(static_cast<float>(mLastHeight) / 1080.0f, 0.90f, 1.85f);
+    if (std::fabs(targetScale - mAppliedScale) > 0.08f) {
+        ImGui::GetIO().FontGlobalScale = targetScale;
+        mAppliedScale = targetScale;
+    }
+
     ImGui::GetIO().MouseDrawCursor = true;
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowSize(ImVec2(480.0f, 440.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(500.0f * targetScale, 460.0f * targetScale), ImGuiCond_FirstUseEver);
     bool open = true;
     if (ImGui::Begin("BedrockLOD  |  Far-Horizon LOD & Telemetry  [F9]", &open, ImGuiWindowFlags_NoCollapse)) {
         HorizonRenderer::Instance().DrawSettingsUi(&kStandaloneUiApi);
     }
     ImGui::End();
-    if (!open) mVisible.store(false, std::memory_order_release);
+    if (!open) SetVisible(false);
 
     ImGui::Render();
     if (FAILED(f.alloc->Reset()) || FAILED(mCmdList->Reset(f.alloc.Get(), nullptr))) return;
@@ -183,18 +274,24 @@ void StandaloneOverlay::RenderOnPresent(ID3D12Device* device, ID3D12CommandQueue
 }
 
 void StandaloneOverlay::OnBeforeResize() noexcept {
-    if (!mInitialized) return;
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mInitialized.load(std::memory_order_acquire)) return;
     WaitFence(mFenceVal);
 }
 
 void StandaloneOverlay::Shutdown(bool processTerminating) noexcept {
-    if (processTerminating) { mVisible.store(false); mInitialized = false; return; }
-    mVisible.store(false);
+    if (processTerminating) {
+        mVisible.store(false, std::memory_order_relaxed);
+        mInitialized.store(false, std::memory_order_relaxed);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mMutex);
+    mVisible.store(false, std::memory_order_release);
     if (mHwnd && mOrigWndProc) {
         SetWindowLongPtrW(mHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(mOrigWndProc));
         mOrigWndProc = nullptr;
     }
-    if (!mInitialized) return;
+    if (!mInitialized.exchange(false, std::memory_order_acq_rel)) return;
     WaitFence(mFenceVal);
     ImGui_ImplDX12_Shutdown();
     ImGui_ImplWin32_Shutdown();
@@ -202,7 +299,6 @@ void StandaloneOverlay::Shutdown(bool processTerminating) noexcept {
     mFrames.clear(); mCmdList.Reset(); mFence.Reset();
     if (mFenceEvent) { CloseHandle(mFenceEvent); mFenceEvent = nullptr; }
     mRtvHeap.Reset(); mSrvHeap.Reset(); mQueue.Reset(); mDevice.Reset();
-    mInitialized = false;
 }
 
 } // namespace bedrocklod::render

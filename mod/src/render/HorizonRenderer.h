@@ -136,6 +136,7 @@ private:
 
     std::vector<lod::ReadySectionUpload>         mPendingUploadsScratch;
     std::vector<lod::SectionKey>                 mDesiredKeysScratch;
+    uint64_t                                     mLastStatsLogMs = 0ull;
 };
 
 } // namespace bedrocklod::render
