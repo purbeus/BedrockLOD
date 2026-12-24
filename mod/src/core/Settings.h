@@ -37,6 +37,8 @@ struct LodTelemetry {
     uint32_t renderedSections      = 0u;
     uint32_t cachedSections        = 0u;
     uint32_t cachedGenSections     = 0u;
+    uint32_t dbQueueDepth          = 0u;
+    uint32_t hostGenQueueDepth     = 0u;
     uint32_t seederQueueDepth      = 0u;
     uint32_t seededChunksTotal     = 0u;
     float    detectedNativeChunks  = 16.0f;

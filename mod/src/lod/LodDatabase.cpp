@@ -179,10 +179,31 @@ bool LodDatabase::Open(
         sqlite3_busy_timeout(mGenDb, 2000);
         const char* genSql = lowVramMemoryProfile
             ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA temp_store=MEMORY;"
+              "CREATE TABLE IF NOT EXISTS gen_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;"
               "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;"
             : "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
+              "CREATE TABLE IF NOT EXISTS gen_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;"
               "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;";
         if (sqlite3_exec(mGenDb, genSql, nullptr, nullptr, nullptr) == SQLITE_OK) {
+            // Auto-invalidate stale v1 gen_sections created before exact lock-free TargetPoint height sampling (NEVER touches dim_<id>.sqlite!)
+            constexpr int kExpectedGenAbiVersion = 2;
+            int storedGenAbi = 0;
+            sqlite3_stmt* stVer = nullptr;
+            if (sqlite3_prepare_v2(mGenDb, "SELECT v FROM gen_meta WHERE k='gen_abi_version';", -1, &stVer, nullptr) == SQLITE_OK) {
+                if (sqlite3_step(stVer) == SQLITE_ROW) {
+                    storedGenAbi = sqlite3_column_int(stVer, 0);
+                }
+                sqlite3_finalize(stVer);
+            }
+            if (storedGenAbi != kExpectedGenAbiVersion) {
+                sqlite3_exec(
+                    mGenDb,
+                    "DELETE FROM gen_sections;"
+                    "INSERT OR REPLACE INTO gen_meta (k, v) VALUES ('gen_abi_version', 2);"
+                    "PRAGMA wal_checkpoint(TRUNCATE);",
+                    nullptr, nullptr, nullptr
+                );
+            }
             sqlite3_prepare_v2(mGenDb, "INSERT OR REPLACE INTO gen_sections (dl, sx, sz, data) VALUES (?, ?, ?, ?);", -1, &mStmtGenPut, nullptr);
             sqlite3_prepare_v2(mGenDb, "SELECT data FROM gen_sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtGenGet, nullptr);
             sqlite3_prepare_v2(mGenDb, "DELETE FROM gen_sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtGenDel, nullptr);

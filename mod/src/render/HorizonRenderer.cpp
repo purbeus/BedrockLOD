@@ -862,6 +862,8 @@ bool HorizonRenderer::RecordLodPasses(
     tel.renderedSections      = static_cast<uint32_t>(drawList.size());
     tel.cachedSections        = lod::LodManager::Instance().CachedSectionCount();
     tel.cachedGenSections     = lod::LodManager::Instance().CachedGenSectionCount();
+    tel.dbQueueDepth          = lod::LodManager::Instance().DbQueueDepth();
+    tel.hostGenQueueDepth     = lod::LodManager::Instance().HostGenQueueDepth();
     tel.seederQueueDepth      = lod::LodManager::Instance().SeederQueueDepth();
     tel.seededChunksTotal     = lod::LodManager::Instance().SeededChunksTotal();
     tel.hostApiConnected      = lod::LodManager::Instance().IsHostApiConnected();
@@ -886,8 +888,9 @@ bool HorizonRenderer::RecordLodPasses(
     if (mLastStatsLogMs == 0ull || (nowMs - mLastStatsLogMs) >= 5000ull) {
         mLastStatsLogMs = nowMs;
         const double vramMbF = static_cast<double>(mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024.0 * 1024.0);
-        core::LogFormat("INFO", "[HorizonStats] sections=%u quads=%u drawCalls=%u shadowDraws=%u lodMs=%.2f shadowMs=%.2f vramMB=%.1f (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch)",
+        core::LogFormat("INFO", "[HorizonStats] sections=%u quads=%u drawCalls=%u shadowDraws=%u lodMs=%.2f shadowMs=%.2f vramMB=%.1f real=%u gen=%u qDb=%u qGen=%u (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch)",
                         terrainDraws, drawnQuads, terrainDraws + shadowDraws, shadowDraws, cpuMs, shadowCpuMs, vramMbF,
+                        tel.cachedSections, tel.cachedGenSections, tel.dbQueueDepth, tel.hostGenQueueDepth,
                         vibrantPtInterop ? "interop" : "standalone", ctx.outputWidth, ctx.outputHeight,
                         nativeBlocks / 16.0f, effLodCh);
     }
@@ -1046,10 +1049,10 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
                     ((tel.hostGenSamplerMask != 0u) && s.enableHostWorldGen) ? 0.95f : 0.75f,
                     0.55f, 1.0f, hostBuf);
 
-    char perfBuf[192]{};
+    char perfBuf[224]{};
     std::snprintf(perfBuf, sizeof(perfBuf),
-                  "CPU submit: %.2f ms  |  Seeder queue: %u (seeded: %u chunks)",
-                  tel.cpuSubmitMs, tel.seederQueueDepth, tel.seededChunksTotal);
+                  "CPU submit: %.2f ms  |  Queues: db=%u gen=%u seeder=%u (seeded: %u chunks)",
+                  tel.cpuSubmitMs, tel.dbQueueDepth, tel.hostGenQueueDepth, tel.seederQueueDepth, tel.seededChunksTotal);
     ui->TextDisabled(perfBuf);
     ui->Separator();
 

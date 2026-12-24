@@ -69,6 +69,8 @@ public:
     [[nodiscard]] uint32_t SeededChunksTotal() const noexcept { return mSeededChunksTotal.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t CachedSectionCount() const noexcept { return mCachedSectionCount.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t CachedGenSectionCount() const noexcept { return mCachedGenSectionCount.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t DbQueueDepth() const noexcept { return mDbQueueDepth.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t HostGenQueueDepth() const noexcept { return mHostGenQueueDepth.load(std::memory_order_relaxed); }
     [[nodiscard]] int32_t  ActiveDimensionId() const noexcept { return mActiveDimId.load(std::memory_order_relaxed); }
     [[nodiscard]] bool     IsHostApiConnected() const noexcept { return mHostApiConnected.load(std::memory_order_relaxed); }
     [[nodiscard]] BedrockHostWorldMetaV1 HostWorldMeta() const noexcept;
@@ -78,8 +80,10 @@ private:
     ~LodManager() { Stop(); }
 
     void WorkerLoop();
+    void HostGenLoop();
     void SeederLoop();
     void WorldPollerLoop();
+    void RunHostGenParityCheckIfNeeded(const LodSection& realDl0Sec, int32_t dimId) noexcept;
     void ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) noexcept;
     void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, bool rebuildChangedParents);
     void RebuildAncestorParents(LodDatabase& bgDb, uint32_t curEpoch, const std::vector<SectionKey>& changedDl0);
@@ -100,7 +104,6 @@ private:
     std::atomic<uint64_t> mMenuExitCooldownUntilMs{ 0ull };
 
     mutable std::mutex    mStateMutex;
-    std::mutex            mHostGenGateMutex; // Serializes Mojang WorldGenerator calls (1 IDLE thread at a time!)
     float                 mCamPos[3]{ 0.0f, 80.0f, 0.0f };
     float                 mNativeBlocks = 256.0f;
     float                 mTargetLodBlocks = 4096.0f;
@@ -115,15 +118,20 @@ private:
 
     std::vector<SectionKey>                          mDesiredSections;
     std::unordered_set<SectionKey, SectionKeyHash>   mInFlightKeys;
+    std::unordered_set<SectionKey, SectionKeyHash>   mHostGenQueuedKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mMissingDbKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mKnownRealSections;
     std::unordered_set<SectionKey, SectionKeyHash>   mDirtyLiveDl0Sections;
     std::deque<SectionKey>                           mLoadQueue;
+    std::vector<SectionKey>                          mHostGenQueue;
     std::deque<ReadySectionUpload>                   mReadyUploads;
 
     std::mutex                                       mWorkerMutex;
     std::condition_variable                          mWorkerCv;
+    std::mutex                                       mHostGenMutex;
+    std::condition_variable                          mHostGenCv;
     std::vector<std::thread>                         mWorkers;
+    std::thread                                      mHostGenThread;
     std::thread                                      mSeederThread;
     std::thread                                      mPollerThread;
 
@@ -131,7 +139,9 @@ private:
     std::atomic<uint32_t> mSeededChunksTotal{ 0u };
     std::atomic<uint32_t> mCachedSectionCount{ 0u };
     std::atomic<uint32_t> mCachedGenSectionCount{ 0u };
-    std::atomic<uint32_t> mActiveGenWorkers{ 0u };
+    std::atomic<uint32_t> mDbQueueDepth{ 0u };
+    std::atomic<uint32_t> mHostGenQueueDepth{ 0u };
+    std::atomic<uint32_t> mParityLoggedEpoch{ 0u };
     std::atomic<bool>     mHostApiConnected{ false };
     std::atomic<uint32_t> mHostSamplerMask{ 0u };
     BedrockHostWorldMetaV1 mHostMeta{};

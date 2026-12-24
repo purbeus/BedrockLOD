@@ -40,6 +40,56 @@ const BedrockHostApiV1* QueryHostApi() noexcept {
     return nullptr;
 }
 
+// Pure bilinear-height + nearest-biome upsampler from coarse grid (16x16 or 32x32) to 64x64 section columns.
+void ExpandCoarseSamplesTo64x64(
+    const BedrockHostTerrainSampleV1* coarse,
+    uint32_t                          coarseDim,
+    BedrockHostTerrainSampleV1        out64[kSectionColumns]
+) noexcept {
+    if (coarseDim == kSectionGridDim) {
+        std::memcpy(out64, coarse, sizeof(BedrockHostTerrainSampleV1) * kSectionColumns);
+        return;
+    }
+    const float scale = static_cast<float>(coarseDim) / static_cast<float>(kSectionGridDim);
+    for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+        const float fz  = (static_cast<float>(z) + 0.5f) * scale - 0.5f;
+        const float cz  = std::clamp(fz, 0.0f, static_cast<float>(coarseDim - 1u));
+        const uint32_t z0 = static_cast<uint32_t>(std::floor(cz));
+        const uint32_t z1 = std::min(z0 + 1u, coarseDim - 1u);
+        const float tz  = cz - static_cast<float>(z0);
+        const uint32_t zn = std::min<uint32_t>(static_cast<uint32_t>(std::lround(cz)), coarseDim - 1u);
+
+        for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+            const float fx  = (static_cast<float>(x) + 0.5f) * scale - 0.5f;
+            const float cx  = std::clamp(fx, 0.0f, static_cast<float>(coarseDim - 1u));
+            const uint32_t x0 = static_cast<uint32_t>(std::floor(cx));
+            const uint32_t x1 = std::min(x0 + 1u, coarseDim - 1u);
+            const float tx  = cx - static_cast<float>(x0);
+            const uint32_t xn = std::min<uint32_t>(static_cast<uint32_t>(std::lround(cx)), coarseDim - 1u);
+
+            const auto& nearest = coarse[zn * coarseDim + xn];
+            BedrockHostTerrainSampleV1 dst = nearest;
+            if ((nearest.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) {
+                const auto& s00 = coarse[z0 * coarseDim + x0];
+                const auto& s10 = coarse[z0 * coarseDim + x1];
+                const auto& s01 = coarse[z1 * coarseDim + x0];
+                const auto& s11 = coarse[z1 * coarseDim + x1];
+                const float y00 = ((s00.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ? static_cast<float>(s00.surfaceY) : static_cast<float>(nearest.surfaceY);
+                const float y10 = ((s10.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ? static_cast<float>(s10.surfaceY) : static_cast<float>(nearest.surfaceY);
+                const float y01 = ((s01.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ? static_cast<float>(s01.surfaceY) : static_cast<float>(nearest.surfaceY);
+                const float y11 = ((s11.flags & BEDROCK_SAMPLE_FLAG_VALID) != 0u) ? static_cast<float>(s11.surfaceY) : static_cast<float>(nearest.surfaceY);
+                const float y0  = y00 + (y10 - y00) * tx;
+                const float y1  = y01 + (y11 - y01) * tx;
+                const int16_t interpY = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(y0 + (y1 - y0) * tz)), kWorldMinY, 384));
+                dst.surfaceY = interpY;
+                if (interpY < dst.seaLevel) dst.flags |= BEDROCK_SAMPLE_FLAG_UNDERWATER;
+                else                        dst.flags &= ~BEDROCK_SAMPLE_FLAG_UNDERWATER;
+            }
+            out64[z * kSectionGridDim + x] = dst;
+        }
+    }
+}
+
 void BuildSectionFromHostSamples(
     const SectionKey&                 key,
     const BedrockHostTerrainSampleV1* samples,
@@ -49,6 +99,8 @@ void BuildSectionFromHostSamples(
     outSec.key = key;
     outSec.spans.reserve(kSectionColumns * 2u);
 
+    // IMPORTANT: Push spans TOP-DOWN (matching ColumnBuilder.cpp) so spans[0] is always the topmost
+    // surface and LodMesher's 2D greedy rectangle merger compresses dry-land & water surfaces cleanly.
     for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
         for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
             const uint32_t col = z * kSectionGridDim + x;
@@ -66,25 +118,29 @@ void BuildSectionFromHostSamples(
             const uint8_t b = static_cast<uint8_t>( s.rgb24         & 0xFFu);
 
             if ((s.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u && surfY < seaY) {
-                // Seafloor solid span + translucent water column up to seaLevel
+                // Topmost translucent water column FIRST, seafloor solid span SECOND
                 const int32_t depth = std::clamp(seaY - surfY, 1, 255);
-                const uint32_t bedH = static_cast<uint32_t>(std::clamp(surfY - kWorldMinY + 1, 1, 10));
-                outSec.spans.push_back(ColumnSpan::Make(
-                    surfY, bedH, 4u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
-                    92u, 90u, 78u, 0u
-                ));
                 const uint8_t wMeta = static_cast<uint8_t>(std::min(255, depth * 8));
                 outSec.spans.push_back(ColumnSpan::Make(
                     seaY, static_cast<uint32_t>(depth), 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
                     r, g, b, wMeta
                 ));
+                const uint32_t bedH = static_cast<uint32_t>(std::clamp(surfY - kWorldMinY + 1, 1, 10));
+                outSec.spans.push_back(ColumnSpan::Make(
+                    surfY, bedH, 4u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                    92u, 90u, 78u, 0u
+                ));
                 outSec.maxHeightMap[col] = static_cast<uint16_t>(std::clamp(seaY - kWorldMinY, 0, 1023));
             } else {
-                // Dry surface cap (top 2 blocks with exact biome RGB) + subsurface solid cliff skirt
+                // Topmost dry surface cap FIRST, subsurface solid cliff skirt SECOND
                 const int32_t skirtBot = ((s.flags & BEDROCK_SAMPLE_FLAG_FLAT) != 0u)
                     ? kWorldMinY
                     : std::max(kWorldMinY, std::min(surfY - 14, seaY - 12));
                 const int32_t totalH = std::max(1, surfY - skirtBot + 1);
+                outSec.spans.push_back(ColumnSpan::Make(
+                    surfY, static_cast<uint32_t>(std::min(totalH, 2)), 15u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                    r, g, b, (s.surfaceClass == BEDROCK_SURFACE_GRASS) ? 2u : 0u
+                ));
                 if (totalH > 2) {
                     const uint8_t sr = static_cast<uint8_t>((static_cast<uint32_t>(r) * 55u + 115u * 45u) / 100u);
                     const uint8_t sg = static_cast<uint8_t>((static_cast<uint32_t>(g) * 55u + 112u * 45u) / 100u);
@@ -94,10 +150,6 @@ void BuildSectionFromHostSamples(
                         sr, sg, sb, 1u
                     ));
                 }
-                outSec.spans.push_back(ColumnSpan::Make(
-                    surfY, static_cast<uint32_t>(std::min(totalH, 2)), 15u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
-                    r, g, b, (s.surfaceClass == BEDROCK_SURFACE_GRASS) ? 2u : 0u
-                ));
                 outSec.maxHeightMap[col] = static_cast<uint16_t>(std::clamp(surfY - kWorldMinY, 0, 1023));
             }
         }
@@ -137,6 +189,10 @@ void LodManager::Start(bool lowVramTier) noexcept {
             WorkerLoop();
         });
     }
+    mHostGenThread = std::thread([this]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        HostGenLoop();
+    });
     mSeederThread = std::thread([this]() {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         SeederLoop();
@@ -150,10 +206,12 @@ void LodManager::Start(bool lowVramTier) noexcept {
 void LodManager::Stop() noexcept {
     if (!mRunning.exchange(false, std::memory_order_acq_rel)) return;
     mWorkerCv.notify_all();
+    mHostGenCv.notify_all();
     for (auto& th : mWorkers) {
         if (th.joinable()) th.join();
     }
     mWorkers.clear();
+    if (mHostGenThread.joinable()) mHostGenThread.join();
     if (mPollerThread.joinable()) mPollerThread.join();
     if (mSeederThread.joinable()) mSeederThread.join();
     mDatabase.Close();
@@ -186,13 +244,18 @@ void LodManager::ClearGeneratedCache() noexcept {
         mCachedGenSectionCount.store(0u, std::memory_order_relaxed);
         mMissingDbKeys.clear();
         mInFlightKeys.clear();
+        mHostGenQueuedKeys.clear();
         mLoadQueue.clear();
+        mHostGenQueue.clear();
         mReadyUploads.clear();
+        mDbQueueDepth.store(0u, std::memory_order_relaxed);
+        mHostGenQueueDepth.store(0u, std::memory_order_relaxed);
         mLastRingCx = 0x7FFFFFFF;
         mLastRingCz = 0x7FFFFFFF;
     }
     mPendingArenaClear.store(true, std::memory_order_release);
     mWorkerCv.notify_all();
+    mHostGenCv.notify_all();
     core::LogInfo("[LodManager] Cleared ahead-of-time generated worldgen cache.");
 }
 
@@ -220,11 +283,15 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
                 mDbOpenDim = -999;
                 mDesiredSections.clear();
                 mInFlightKeys.clear();
+                mHostGenQueuedKeys.clear();
                 mMissingDbKeys.clear();
                 mKnownRealSections.clear();
                 mDirtyLiveDl0Sections.clear();
                 mLoadQueue.clear();
+                mHostGenQueue.clear();
                 mReadyUploads.clear();
+                mDbQueueDepth.store(0u, std::memory_order_relaxed);
+                mHostGenQueueDepth.store(0u, std::memory_order_relaxed);
                 mLastRingCx     = 0x7FFFFFFF;
                 mLastRingCz     = 0x7FFFFFFF;
                 mLastRingNative = 0.0f;
@@ -350,11 +417,15 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         mActiveWorld = bedrock::ActiveWorldInfo{};
         mDesiredSections.clear();
         mInFlightKeys.clear();
+        mHostGenQueuedKeys.clear();
         mMissingDbKeys.clear();
         mKnownRealSections.clear();
         mDirtyLiveDl0Sections.clear();
         mLoadQueue.clear();
+        mHostGenQueue.clear();
         mReadyUploads.clear();
+        mDbQueueDepth.store(0u, std::memory_order_relaxed);
+        mHostGenQueueDepth.store(0u, std::memory_order_relaxed);
         mLastRingCx     = 0x7FFFFFFF;
         mLastRingCz     = 0x7FFFFFFF;
         mLastRingNative = 0.0f;
@@ -376,7 +447,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     const float minInnerR = std::max(0.0f, nativeBlocks - 128.0f);
 
     static constexpr float kRingOuter[6] = { 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f, 16384.0f };
-    const size_t maxSections = lowVram ? 512u : 2048u;
+    const size_t maxSections = lowVram ? 640u : 2048u;
 
     struct RingCand {
         float      dist;
@@ -413,6 +484,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
         for (const auto& rc : ringCands) {
             mDesiredSections.push_back(rc.key);
             if (mInFlightKeys.find(rc.key) == mInFlightKeys.end() &&
+                mHostGenQueuedKeys.find(rc.key) == mHostGenQueuedKeys.end() &&
                 mMissingDbKeys.find(rc.key) == mMissingDbKeys.end() &&
                 mLoadQueue.size() < 4096u) {
                 mInFlightKeys.insert(rc.key);
@@ -421,6 +493,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
             if (mDesiredSections.size() >= maxSections) break;
         }
     }
+    mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
 }
 
 void LodManager::UpdateCameraAndBudget(
@@ -503,10 +576,12 @@ void LodManager::RequestSectionLoad(const SectionKey& key) noexcept {
         std::lock_guard<std::mutex> lk(mStateMutex);
         if (mActiveWorld.worldKey.empty()) return;
         if (mInFlightKeys.find(key) != mInFlightKeys.end()) return;
+        if (mHostGenQueuedKeys.find(key) != mHostGenQueuedKeys.end()) return;
         if (mMissingDbKeys.find(key) != mMissingDbKeys.end()) return;
         if (mLoadQueue.size() >= 4096u) return;
         mInFlightKeys.insert(key);
         mLoadQueue.push_back(key);
+        mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
         needWake = true;
     }
     if (needWake) mWorkerCv.notify_one();
@@ -527,7 +602,81 @@ void LodManager::CopyDesiredSections(std::vector<SectionKey>& outKeys) const noe
     outKeys = mDesiredSections;
 }
 
+void LodManager::RunHostGenParityCheckIfNeeded(const LodSection& realDl0Sec, int32_t dimId) noexcept {
+    if (dimId != 0 || realDl0Sec.key.detailLevel != 0u) return;
+    const uint32_t curEpoch = mWorldEpoch.load(std::memory_order_acquire);
+    if (mParityLoggedEpoch.load(std::memory_order_acquire) == curEpoch) return;
+    if ((mHostSamplerMask.load(std::memory_order_acquire) & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) == 0u) return;
+
+    // Collect up to 9 spaced valid columns from this real LevelDB DL0 section
+    struct RealCol { uint32_t lx, lz; int32_t realY; bool realWater; };
+    std::vector<RealCol> cols;
+    cols.reserve(9u);
+    uint32_t validCols = 0u;
+    for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+        for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+            const uint32_t c = z * kSectionGridDim + x;
+            const uint32_t b = realDl0Sec.colOffsets[c];
+            const uint32_t e = realDl0Sec.colOffsets[c + 1u];
+            if (b < e) {
+                ++validCols;
+                if (((x & 15u) == 8u) && ((z & 15u) == 8u) && cols.size() < 9u) {
+                    const ColumnSpan top = realDl0Sec.spans[b];
+                    cols.push_back(RealCol{ x, z, top.YTopWorld(), (top.Flags() & kSpanFlagWater) != 0u });
+                }
+            }
+        }
+    }
+    if (validCols < 256u || cols.size() < 4u) return;
+
+    const BedrockHostApiV1* hostApi = QueryHostApi();
+    if (hostApi == nullptr || hostApi->SampleTerrainGrid == nullptr) return;
+    if (mParityLoggedEpoch.exchange(curEpoch, std::memory_order_acq_rel) == curEpoch) return;
+
+    const int32_t originX = realDl0Sec.key.secX * static_cast<int32_t>(kSectionGridDim);
+    const int32_t originZ = realDl0Sec.key.secZ * static_cast<int32_t>(kSectionGridDim);
+    std::vector<BedrockHostTerrainSampleV1> genSamples(kSectionColumns);
+    if (hostApi->SampleTerrainGrid(0, originX, originZ, 1u, kSectionGridDim, genSamples.data()) == 0) return;
+
+    double sumAbsErr = 0.0;
+    int32_t maxAbsErr = 0;
+    uint32_t waterMatch = 0u;
+    uint32_t compared = 0u;
+    int32_t s0x = 0, s0z = 0, s0RealY = 0, s0GenY = 0;
+    int s0RealW = 0, s0GenW = 0;
+
+    for (const auto& rc : cols) {
+        const auto& gs = genSamples[rc.lz * kSectionGridDim + rc.lx];
+        if ((gs.flags & BEDROCK_SAMPLE_FLAG_VALID) == 0u) continue;
+        const bool genWater = ((gs.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u) && (gs.surfaceY < gs.seaLevel);
+        const int32_t genTopY = genWater ? static_cast<int32_t>(gs.seaLevel) : static_cast<int32_t>(gs.surfaceY);
+        const int32_t err = std::abs(rc.realY - genTopY);
+        sumAbsErr += static_cast<double>(err);
+        if (err > maxAbsErr) maxAbsErr = err;
+        if (rc.realWater == genWater) ++waterMatch;
+        if (compared == 0u) {
+            s0x = originX + static_cast<int32_t>(rc.lx);
+            s0z = originZ + static_cast<int32_t>(rc.lz);
+            s0RealY = rc.realY; s0GenY = genTopY;
+            s0RealW = rc.realWater ? 1 : 0; s0GenW = genWater ? 1 : 0;
+        }
+        ++compared;
+    }
+    if (compared > 0u) {
+        const auto meta = HostWorldMeta();
+        core::LogFormat(
+            "INFO",
+            "[HostGenParity] world=\"%s\" sec=(%d,%d) samples=%u avgAbsErrY=%.1f maxAbsErrY=%d waterMatch=%u/%u sample0=(%d,%d realY=%d genY=%d realW=%d genW=%d)",
+            meta.levelName[0] ? meta.levelName : "unknown",
+            realDl0Sec.key.secX, realDl0Sec.key.secZ,
+            compared, sumAbsErr / static_cast<double>(compared), maxAbsErr,
+            waterMatch, compared, s0x, s0z, s0RealY, s0GenY, s0RealW, s0GenW
+        );
+    }
+}
+
 void LodManager::WorkerLoop() {
+    // Dedicated fast SQLite + greedy-meshing worker pool (NEVER blocks on HostWorldGen!)
     while (mRunning.load(std::memory_order_acquire)) {
         SectionKey key{};
         int32_t dimId = 0;
@@ -546,6 +695,7 @@ void LodManager::WorkerLoop() {
             if (mLoadQueue.empty()) continue;
             key = mLoadQueue.front();
             mLoadQueue.pop_front();
+            mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
             dimId = mActiveDimId.load(std::memory_order_relaxed);
             if (!EnsureDatabaseOpenForDim(dimId)) {
                 mInFlightKeys.erase(key);
@@ -554,8 +704,11 @@ void LodManager::WorkerLoop() {
         }
 
         LodSection sec{};
-        bool fromRealDb = mDatabase.GetSection(key, sec) && !sec.Empty();
+        const bool fromRealDb = mDatabase.GetSection(key, sec) && !sec.Empty();
         bool haveSection = fromRealDb;
+        if (fromRealDb && key.detailLevel == 0u) {
+            RunHostGenParityCheckIfNeeded(sec, dimId);
+        }
 
         if (!haveSection) {
             const auto cfg = core::SettingsManager::Instance().Snapshot();
@@ -565,52 +718,20 @@ void LodManager::WorkerLoop() {
                 if (mDatabase.GetGenSection(key, sec) && !sec.Empty()) {
                     haveSection = true;
                 } else {
-                    // Avoid competing with Mojang's live chunk builders right around the player:
-                    // only generate DL0 beyond nativeBlocks + 32m (DL1..DL5 always eligible).
-                    float camX = 0.0f, camZ = 0.0f, natB = 256.0f;
+                    // Hand off cleanly to dedicated single-thread HostGenLoop (ZERO try_lock dropping!)
+                    bool pushed = false;
                     {
                         std::lock_guard<std::mutex> slk(mStateMutex);
-                        camX = mCamPos[0]; camZ = mCamPos[2]; natB = mNativeBlocks;
-                    }
-                    const float secBlocksF = static_cast<float>(kSectionGridDim << key.detailLevel);
-                    const float secDist    = std::hypot((static_cast<float>(key.secX) + 0.5f) * secBlocksF - camX,
-                                                        (static_cast<float>(key.secZ) + 0.5f) * secBlocksF - camZ);
-                    const bool skipNearDl0 = (key.detailLevel == 0u && secDist < natB + 32.0f);
-
-                    if (!skipNearDl0) {
-                        if (const BedrockHostApiV1* hostApi = QueryHostApi(); hostApi != nullptr && hostApi->SampleTerrainGrid != nullptr) {
-                            // Dedicated 1-worker IDLE generator gate: NEVER starve Mojang's integrated server chunk threads!
-                            // Other workers stay non-blocking so SQLite + greedy meshing continue at full speed.
-                            if (mHostGenGateMutex.try_lock()) {
-                                ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_IDLE);
-                                std::vector<BedrockHostTerrainSampleV1> samples(kSectionColumns);
-                                const uint32_t stepBlocks = 1u << key.detailLevel;
-                                const int32_t  originX    = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
-                                const int32_t  originZ    = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
-                                if (hostApi->SampleTerrainGrid(dimId, originX, originZ, stepBlocks, kSectionGridDim, samples.data()) != 0) {
-                                    BuildSectionFromHostSamples(key, samples.data(), sec);
-                                    if (!sec.Empty()) {
-                                        const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
-                                        const uint64_t capMb = (cfg.hostGenCacheCapMb > 0)
-                                            ? static_cast<uint64_t>(cfg.hostGenCacheCapMb)
-                                            : (lowVram ? 128ull : 512ull);
-                                        if (mDatabase.PutGenSection(sec, capMb * 1024ull * 1024ull)) {
-                                            mCachedGenSectionCount.fetch_add(1u, std::memory_order_relaxed);
-                                        }
-                                        haveSection = true;
-                                    }
-                                }
-                                ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                                mHostGenGateMutex.unlock();
-                                ::Sleep(1u); // Gentle inter-section pacing
-                            } else {
-                                // Gate busy: release in-flight so this key can be picked up once the 1 generator worker frees
-                                std::lock_guard<std::mutex> slk(mStateMutex);
-                                mInFlightKeys.erase(key);
-                                continue;
-                            }
+                        mInFlightKeys.erase(key);
+                        if (mHostGenQueuedKeys.find(key) == mHostGenQueuedKeys.end() && mHostGenQueue.size() < 4096u) {
+                            mHostGenQueuedKeys.insert(key);
+                            mHostGenQueue.push_back(key);
+                            mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
+                            pushed = true;
                         }
                     }
+                    if (pushed) mHostGenCv.notify_one();
+                    continue;
                 }
             }
         }
@@ -649,6 +770,118 @@ void LodManager::WorkerLoop() {
             } else {
                 mInFlightKeys.erase(key);
             }
+        }
+    }
+}
+
+void LodManager::HostGenLoop() {
+    // Dedicated single-thread HostWorldGen loop (THREAD_PRIORITY_BELOW_NORMAL):
+    // Always selects nearest queued section to camera, uses multi-res coarse sampling on DL2..DL5
+    // (4x faster on DL2/3, 16x faster on DL4/5), saves to gen_sections, meshes, and queues GPU upload.
+    uint32_t genCounter = 0u;
+    std::vector<BedrockHostTerrainSampleV1> coarseBuf;
+    std::vector<BedrockHostTerrainSampleV1> full64(kSectionColumns);
+
+    while (mRunning.load(std::memory_order_acquire)) {
+        SectionKey key{};
+        int32_t dimId = 0;
+        uint32_t startEpoch = 0u;
+        {
+            std::unique_lock<std::mutex> ulk(mHostGenMutex);
+            mHostGenCv.wait_for(ulk, std::chrono::milliseconds(120), [&]() {
+                if (!mRunning.load(std::memory_order_acquire)) return true;
+                std::lock_guard<std::mutex> slk(mStateMutex);
+                return !mHostGenQueue.empty();
+            });
+        }
+        if (!mRunning.load(std::memory_order_acquire)) break;
+
+        {
+            std::lock_guard<std::mutex> slk(mStateMutex);
+            if (mHostGenQueue.empty()) continue;
+            // Pick nearest-to-camera section in O(N) (guarantees concentric 360-degree fill even during flight)
+            const float camX = mCamPos[0];
+            const float camZ = mCamPos[2];
+            size_t bestIdx = 0u;
+            float  bestDist2 = 1e30f;
+            for (size_t i = 0u; i < mHostGenQueue.size(); ++i) {
+                const auto& k = mHostGenQueue[i];
+                const float secB = static_cast<float>(kSectionGridDim << k.detailLevel);
+                const float dx = (static_cast<float>(k.secX) + 0.5f) * secB - camX;
+                const float dz = (static_cast<float>(k.secZ) + 0.5f) * secB - camZ;
+                const float d2 = dx * dx + dz * dz;
+                if (d2 < bestDist2) { bestDist2 = d2; bestIdx = i; }
+            }
+            key = mHostGenQueue[bestIdx];
+            mHostGenQueue[bestIdx] = mHostGenQueue.back();
+            mHostGenQueue.pop_back();
+            mHostGenQueuedKeys.erase(key);
+            mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
+            dimId = mActiveDimId.load(std::memory_order_relaxed);
+            startEpoch = mWorldEpoch.load(std::memory_order_acquire);
+            if (mActiveWorld.worldKey.empty() || !EnsureDatabaseOpenForDim(dimId)) continue;
+        }
+
+        const auto cfg = core::SettingsManager::Instance().Snapshot();
+        if (!cfg.enableHostWorldGen || dimId != 0 ||
+            (mHostSamplerMask.load(std::memory_order_acquire) & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) == 0u) {
+            continue;
+        }
+        const BedrockHostApiV1* hostApi = QueryHostApi();
+        if (hostApi == nullptr || hostApi->SampleTerrainGrid == nullptr) continue;
+
+        // Multi-res coarse sampling for distant rings:
+        //   DL0..DL1: 64x64 (quart-deduped to 16x16 / 32x32 inside BedrockInjector.dll)
+        //   DL2..DL3: 32x32 (4x faster, bilinear height + nearest biome expansion to 64x64)
+        //   DL4..DL5: 16x16 (16x faster, bilinear height + nearest biome expansion to 64x64)
+        const uint32_t coarseDim  = (key.detailLevel >= 4u) ? 16u : ((key.detailLevel >= 2u) ? 32u : kSectionGridDim);
+        const uint32_t stepBlocks = (kSectionGridDim << key.detailLevel) / coarseDim;
+        const int32_t  originX    = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+        const int32_t  originZ    = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+
+        coarseBuf.resize(static_cast<size_t>(coarseDim) * static_cast<size_t>(coarseDim));
+        if (hostApi->SampleTerrainGrid(dimId, originX, originZ, stepBlocks, coarseDim, coarseBuf.data()) == 0) {
+            continue;
+        }
+        if (mWorldEpoch.load(std::memory_order_acquire) != startEpoch) continue;
+
+        ExpandCoarseSamplesTo64x64(coarseBuf.data(), coarseDim, full64.data());
+
+        LodSection sec{};
+        BuildSectionFromHostSamples(key, full64.data(), sec);
+        if (sec.Empty()) continue;
+
+        const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
+        const uint64_t capMb = (cfg.hostGenCacheCapMb > 0)
+            ? static_cast<uint64_t>(cfg.hostGenCacheCapMb)
+            : (lowVram ? 128ull : 512ull);
+        if (mDatabase.PutGenSection(sec, capMb * 1024ull * 1024ull)) {
+            mCachedGenSectionCount.fetch_add(1u, std::memory_order_relaxed);
+        }
+
+        SectionMeshResult mesh{};
+        LodMesher::BuildSectionMesh(sec, mesh);
+        if (!mesh.opaqueQuads.empty() || !mesh.waterQuads.empty()) {
+            ReadySectionUpload up{};
+            up.key = key;
+            up.quads.reserve(mesh.opaqueQuads.size() + mesh.waterQuads.size());
+            up.quads.insert(up.quads.end(), mesh.opaqueQuads.begin(), mesh.opaqueQuads.end());
+            up.quads.insert(up.quads.end(), mesh.waterQuads.begin(), mesh.waterQuads.end());
+            std::memcpy(up.maxHeightMap, mesh.maxHeightMap, sizeof(up.maxHeightMap));
+
+            std::lock_guard<std::mutex> slk(mStateMutex);
+            if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+                const size_t maxReady = lowVram ? 64u : 256u;
+                if (mReadyUploads.size() < maxReady) {
+                    mInFlightKeys.insert(key);
+                    mReadyUploads.push_back(std::move(up));
+                }
+            }
+        }
+
+        // Gentle pacing: yield briefly every 4 sections (1ms desktop, 2ms LowVram4GB) so Minecraft stays hitch-free
+        if ((++genCounter & 3u) == 0u) {
+            ::Sleep(lowVram ? 2u : 1u);
         }
     }
 }
