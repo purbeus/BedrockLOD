@@ -163,8 +163,9 @@ PSOut PSLodTerrain(VSOut i) {
         lit += i.albedo * (isEmissive ? 1.85 : (blkL * 0.55));
     }
 
-    // Match VibrantPT's 0.20x linear HDR pre-exposure when co-loaded
-    float scale = ((g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u) ? 0.20 : 0.85;
+    // Match VibrantPT linear HDR radiance (0.31x ~ 1/pi) or standalone Vibrant Visuals pre-exposure (~0.25x tunable)
+    float scale = (g_CamPos.w > 0.001) ? g_CamPos.w
+        : (((g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u) ? 0.31 : 0.25);
     o.color = float4(max(lit * scale, 0.0), 1.0);
     return o;
 }

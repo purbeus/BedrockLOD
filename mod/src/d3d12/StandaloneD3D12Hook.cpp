@@ -1,4 +1,5 @@
 #include "d3d12/StandaloneD3D12Hook.h"
+#include "bedrock/WorldHook.h"
 #include "core/LogDir.h"
 #include "core/Logger.h"
 #include "render/HorizonRenderer.h"
@@ -25,17 +26,21 @@ struct ScopedInternal {
 std::mutex g_Mutex;
 ID3D12Device*       g_Device = nullptr;
 ID3D12CommandQueue* g_Queue  = nullptr;
+UINT                g_RtvStep = 0u;
 
 // Tracked Vibrant Visuals targets for CMD[70] HDR splice (handles e.g. 2560x1440 MRT on 3840x2160 swapchain)
 ID3D12Resource*            g_DeferredHdr         = nullptr; // R11G11B10_FLOAT
-ID3D12Resource*            g_OpaqueDepth         = nullptr; // R24G8_TYPELESS / D24S8 / D32F
+ID3D12Resource*            g_OpaqueDepth         = nullptr; // Locked strictly from 3-MRT G-Buffer pass (never handDepth!)
 ID3D12GraphicsCommandList* g_FirstForwardHdrList = nullptr;
 uint32_t                   g_TargetW             = 0u;
 uint32_t                   g_TargetH             = 0u;
 uint32_t                   g_SwapW               = 0u;
 uint32_t                   g_SwapH               = 0u;
 uint32_t                   g_FrameIndex          = 0u;
-bool                       g_LoggedLock          = false;
+ID3D12Resource*            g_LastLoggedHdr       = nullptr;
+ID3D12Resource*            g_LastLoggedDepth     = nullptr;
+uint32_t                   g_LastLoggedW         = 0u;
+uint32_t                   g_LastLoggedH         = 0u;
 bool                       g_LoggedFirstSplice   = false;
 
 Microsoft::WRL::ComPtr<ID3D12CommandAllocator>    g_SpliceAlloc[3];
@@ -161,28 +166,62 @@ void STDMETHODCALLTYPE HookOMSetRT(
     g_OrigOMSetRT(self, numRtvs, rtvs, singleRange, dsv);
     if (g_InternalDepth > 0 || numRtvs == 0u || !rtvs || !dsv) return;
     std::lock_guard<std::mutex> lk(g_Mutex);
-    auto rit = g_RtvMap.find(rtvs[0].ptr);
     auto dit = g_DsvMap.find(dsv->ptr);
-    if (rit != g_RtvMap.end() && dit != g_DsvMap.end() && rit->second && dit->second) {
-        const auto rd = rit->second->GetDesc();
-        const auto dd = dit->second->GetDesc();
-        // Identify Vibrant Visuals deferredHdr (R11G11B10_FLOAT bound with matching opaqueDepth — resolution independent!)
-        if (rd.Format == DXGI_FORMAT_R11G11B10_FLOAT && rd.Width >= 640u && rd.Height >= 360u &&
-            rd.Width == dd.Width && rd.Height == dd.Height) {
-            const bool changed = (g_DeferredHdr != rit->second || g_OpaqueDepth != dit->second ||
-                                  g_TargetW != static_cast<uint32_t>(rd.Width) || g_TargetH != rd.Height);
-            g_DeferredHdr = rit->second;
-            g_OpaqueDepth = dit->second;
-            g_TargetW     = static_cast<uint32_t>(rd.Width);
-            g_TargetH     = rd.Height;
-            if (g_FirstForwardHdrList == nullptr) {
-                g_FirstForwardHdrList = self;
+    if (dit == g_DsvMap.end() || !dit->second) return;
+    ID3D12Resource* dsvRes = dit->second;
+    const auto dd = dsvRes->GetDesc();
+
+    auto lookupRtv = [&](UINT idx) noexcept -> ID3D12Resource* {
+        const SIZE_T ptr = singleRange ? (rtvs[0].ptr + static_cast<SIZE_T>(idx) * g_RtvStep) : rtvs[idx].ptr;
+        auto it = g_RtvMap.find(ptr);
+        return (it != g_RtvMap.end()) ? it->second : nullptr;
+    };
+
+    // 1. Lock g_OpaqueDepth strictly from Vibrant Visuals' 3-MRT G-Buffer pass:
+    //    RT0=R16G16B16A16_UINT, RT1=R8G8B8A8_UNORM, RT2=R16G16B16A16_FLOAT + matching-size DSV (>= 640x360).
+    if (numRtvs == 3u) {
+        ID3D12Resource* r0 = lookupRtv(0u);
+        ID3D12Resource* r1 = lookupRtv(1u);
+        ID3D12Resource* r2 = lookupRtv(2u);
+        if (r0 && r1 && r2) {
+            const auto d0 = r0->GetDesc();
+            const auto d1 = r1->GetDesc();
+            const auto d2 = r2->GetDesc();
+            if (d0.Format == DXGI_FORMAT_R16G16B16A16_UINT &&
+                d1.Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                d2.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                d0.Width >= 640u && d0.Height >= 360u &&
+                dd.Width == d0.Width && dd.Height == d0.Height) {
+                g_OpaqueDepth = dsvRes;
+                g_TargetW     = static_cast<uint32_t>(d0.Width);
+                g_TargetH     = d0.Height;
             }
-            if (changed || !g_LoggedLock) {
-                g_LoggedLock = true;
-                core::LogFormat("INFO", "[StandaloneVV] locked deferredHdr=%p opaqueDepth=%p mrt=%ux%u (swap=%ux%u)",
-                                static_cast<void*>(g_DeferredHdr), static_cast<void*>(g_OpaqueDepth),
-                                g_TargetW, g_TargetH, g_SwapW, g_SwapH);
+        }
+        return;
+    }
+
+    // 2. Lock g_DeferredHdr & g_FirstForwardHdrList ONLY when numRtvs == 1 (rejecting numRtvs==2 ItemInHandForwardPBR),
+    //    RT0 == R11G11B10_FLOAT, matching MRT dims, and dsv == g_OpaqueDepth (rejecting handDepth ping-pong!).
+    if (numRtvs == 1u && g_OpaqueDepth != nullptr && dsvRes == g_OpaqueDepth) {
+        ID3D12Resource* r0 = lookupRtv(0u);
+        if (r0) {
+            const auto rd = r0->GetDesc();
+            if (rd.Format == DXGI_FORMAT_R11G11B10_FLOAT &&
+                static_cast<uint32_t>(rd.Width) == g_TargetW && rd.Height == g_TargetH) {
+                g_DeferredHdr = r0;
+                if (g_FirstForwardHdrList == nullptr) {
+                    g_FirstForwardHdrList = self;
+                }
+                if (g_LastLoggedHdr != g_DeferredHdr || g_LastLoggedDepth != g_OpaqueDepth ||
+                    g_LastLoggedW != g_TargetW || g_LastLoggedH != g_TargetH) {
+                    g_LastLoggedHdr   = g_DeferredHdr;
+                    g_LastLoggedDepth = g_OpaqueDepth;
+                    g_LastLoggedW     = g_TargetW;
+                    g_LastLoggedH     = g_TargetH;
+                    core::LogFormat("INFO", "[StandaloneVV] locked deferredHdr=%p opaqueDepth=%p mrt=%ux%u (swap=%ux%u)",
+                                    static_cast<void*>(g_DeferredHdr), static_cast<void*>(g_OpaqueDepth),
+                                    g_TargetW, g_TargetH, g_SwapW, g_SwapH);
+                }
             }
         }
     }
@@ -303,6 +342,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
         }
         if (dev && q) {
             render::HorizonRenderer::Instance().Initialize(dev, q, 0u);
+            bedrock::WorldHook::Instance().OnPresentTick();
             render::StandaloneOverlay::Instance().RenderOnPresent(dev, q, self);
         }
     }
@@ -316,7 +356,8 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* self, UINT count, UI
         render::HorizonRenderer::Instance().OnBeforeResize();
         std::lock_guard<std::mutex> lk(g_Mutex);
         g_DeferredHdr = nullptr; g_OpaqueDepth = nullptr; g_FirstForwardHdrList = nullptr;
-        g_TargetW = 0u; g_TargetH = 0u; g_LoggedLock = false;
+        g_TargetW = 0u; g_TargetH = 0u;
+        g_LastLoggedHdr = nullptr; g_LastLoggedDepth = nullptr; g_LastLoggedW = 0u; g_LastLoggedH = 0u;
     }
     return g_OrigResizeBuffers(self, count, w, h, fmt, flags);
 }
@@ -358,7 +399,8 @@ HRESULT STDMETHODCALLTYPE HookCreateCmdList(
 
 void HookDevice(ID3D12Device* dev) {
     if (!dev || g_DeviceHooked.exchange(true)) return;
-    g_Device = dev;
+    g_Device  = dev;
+    g_RtvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     void** vtbl = *reinterpret_cast<void***>(dev);
     HookOne(vtbl[12], reinterpret_cast<void*>(&HookCreateCmdList),  reinterpret_cast<void**>(&g_OrigCreateCmdList));
     HookOne(vtbl[20], reinterpret_cast<void*>(&HookCreateRtv),      reinterpret_cast<void**>(&g_OrigCreateRtv));

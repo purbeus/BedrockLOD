@@ -391,20 +391,41 @@ void HorizonRenderer::Shutdown(bool processTerminating) noexcept {
 }
 
 void HorizonRenderer::OnWorldReset(int32_t newDimId) noexcept {
+    mPendingArenaClear.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(mMutex);
         mArena.ClearAllSections();
         std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
+        mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
         mShadowDirty     = true;
         mHeightClipDirty = true;
+        mHasFrameIn      = false;
     }
     lod::LodManager::Instance().OnWorldOrDimensionChanged(newDimId);
 }
 
 void HorizonRenderer::UpdateFrameInput(const BedrockLodFrameInputV1& input) noexcept {
-    std::lock_guard<std::mutex> lock(mMutex);
-    mFrameIn    = input;
-    mHasFrameIn = true;
+    bool returningFromIdle = false;
+    int32_t prevDim = -1;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        returningFromIdle = !mHasFrameIn;
+        prevDim           = mHasFrameIn ? mFrameIn.dimensionId : -1;
+        mFrameIn          = input;
+        mHasFrameIn       = true;
+    }
+    if (returningFromIdle) {
+        if (input.dimensionId >= 0 && input.dimensionId != lod::LodManager::Instance().ActiveDimensionId()) {
+            lod::LodManager::Instance().OnWorldOrDimensionChanged(input.dimensionId);
+        } else {
+            lod::LodManager::Instance().CheckAndSyncActiveWorld(true);
+        }
+    } else if (prevDim >= 0 && input.dimensionId >= 0 && prevDim != input.dimensionId) {
+        OnWorldReset(input.dimensionId);
+        std::lock_guard<std::mutex> lock(mMutex);
+        mFrameIn    = input;
+        mHasFrameIn = true;
+    }
 }
 
 void HorizonRenderer::BuildReverseZViewProj(const BedrockLodFrameInputV1& in, float zNear, float zFar, float out16[16]) const noexcept {
@@ -592,6 +613,16 @@ bool HorizonRenderer::RecordLodPasses(
 
     lod::LodManager::Instance().UpdateCameraAndBudget(mFrameIn.cameraPos, nativeBlocks, targetLodBlocks, isLowTier);
 
+    // Consume pending world-switch / menu-exit arena purge before uploading or drawing any sections!
+    if (mPendingArenaClear.exchange(false, std::memory_order_acq_rel) ||
+        lod::LodManager::Instance().ConsumePendingArenaClear()) {
+        mArena.ClearAllSections();
+        std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
+        mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
+        mShadowDirty      = true;
+        mHeightClipDirty  = true;
+    }
+
     // 1. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (< 0.5 ms budget)
     mArena.BeginFrame(mFrameCounter);
     lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, isLowTier ? 6u : 12u);
@@ -640,7 +671,8 @@ bool HorizonRenderer::RecordLodPasses(
     LodFrameCBData cb{};
     BuildReverseZViewProj(mFrameIn, zNear, zFar, cb.viewProj);
     std::memcpy(cb.sunViewProj, mCachedSunVP, sizeof(cb.sunViewProj));
-    cb.camPos[0] = mFrameIn.cameraPos[0]; cb.camPos[1] = mFrameIn.cameraPos[1]; cb.camPos[2] = mFrameIn.cameraPos[2]; cb.camPos[3] = zNear;
+    cb.camPos[0] = mFrameIn.cameraPos[0]; cb.camPos[1] = mFrameIn.cameraPos[1]; cb.camPos[2] = mFrameIn.cameraPos[2];
+    cb.camPos[3] = vibrantPtInterop ? 0.31f : cfg.standaloneExposure;
     cb.sunDir[0] = mFrameIn.sunDir[0]; cb.sunDir[1] = mFrameIn.sunDir[1]; cb.sunDir[2] = mFrameIn.sunDir[2]; cb.sunDir[3] = mFrameIn.sunElevationSin;
     cb.sunRadiance[0] = mFrameIn.sunRadiance[0]; cb.sunRadiance[1] = mFrameIn.sunRadiance[1]; cb.sunRadiance[2] = mFrameIn.sunRadiance[2];
     cb.sunRadiance[3] = cfg.distantShadowStrength;
@@ -779,15 +811,16 @@ bool HorizonRenderer::RecordLodPasses(
     cmdList->ResourceBarrier(2u, toSrv);
 
     // 7. Fill outputs & update live telemetry
+    const float expScale = vibrantPtInterop ? 1.0f : cfg.standaloneExposure;
     out.lodColor         = mLodColor.Get();
     out.lodLinearDepth   = mLodLinearDepth.Get();
     out.fadeStartBlocks  = fadeStart;
     out.fadeEndBlocks    = fadeEnd;
     out.maxLodDistBlocks = targetLodBlocks;
-    out.fogColor[0]      = mFrameIn.fogColor[0] * (vibrantPtInterop ? 0.20f : 0.85f);
-    out.fogColor[1]      = mFrameIn.fogColor[1] * (vibrantPtInterop ? 0.20f : 0.85f);
-    out.fogColor[2]      = mFrameIn.fogColor[2] * (vibrantPtInterop ? 0.20f : 0.85f);
-    out.fogDensity       = (0.00075f / std::max(targetLodBlocks / 1024.0f, 0.5f)) * cfg.fogDensityScale;
+    out.fogColor[0]      = mFrameIn.fogColor[0] * expScale;
+    out.fogColor[1]      = mFrameIn.fogColor[1] * expScale;
+    out.fogColor[2]      = mFrameIn.fogColor[2] * expScale;
+    out.fogDensity       = std::clamp(2.65f / std::max(targetLodBlocks, 512.0f), 0.00035f, 0.00150f) * cfg.fogDensityScale;
     out.hasValidOutput   = !drawList.empty() ? 1u : 0u;
 
     LARGE_INTEGER tCpu1{};
@@ -859,10 +892,10 @@ void HorizonRenderer::RecordStandaloneComposite(
     ccb.compParams[0] = fadeStart;
     ccb.compParams[1] = fadeEnd;
     ccb.compParams[2] = maxDist;
-    ccb.compParams[3] = (0.00075f / std::max(maxDist / 1024.0f, 0.5f)) * cfg.fogDensityScale;
-    ccb.fogColor[0]   = mFrameIn.fogColor[0] * 0.85f;
-    ccb.fogColor[1]   = mFrameIn.fogColor[1] * 0.85f;
-    ccb.fogColor[2]   = mFrameIn.fogColor[2] * 0.85f;
+    ccb.compParams[3] = std::clamp(2.65f / std::max(maxDist, 512.0f), 0.00035f, 0.00150f) * cfg.fogDensityScale;
+    ccb.fogColor[0]   = mFrameIn.fogColor[0] * cfg.standaloneExposure;
+    ccb.fogColor[1]   = mFrameIn.fogColor[1] * cfg.standaloneExposure;
+    ccb.fogColor[2]   = mFrameIn.fogColor[2] * cfg.standaloneExposure;
     ccb.fogColor[3]   = mFrameIn.nearPlane;
     ccb.sizes[0]      = width;
     ccb.sizes[1]      = height;
@@ -988,6 +1021,9 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     }
     if (ui->SliderFloat("Horizon Fog Density", &s.fogDensityScale, 0.0f, 2.5f, "%.2f")) changed = true;
     if (ui->SliderFloat("Seam Crossfade Width (Chunks)", &s.fadeWidthChunks, 0.5f, 4.0f, "%.2f")) changed = true;
+    if (!tel.interopWithVibrantPt) {
+        if (ui->SliderFloat("Standalone Exposure", &s.standaloneExposure, 0.05f, 1.50f, "%.2f")) changed = true;
+    }
 
     int bgSeed = s.enableBackgroundSeeder ? 1 : 0;
     if (ui->Checkbox("Live-Safe Background LevelDB Seeder", &bgSeed)) { s.enableBackgroundSeeder = (bgSeed != 0); changed = true; }

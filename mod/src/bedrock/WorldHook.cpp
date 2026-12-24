@@ -28,13 +28,41 @@ FnRenderCamera    g_OrigRender    = nullptr;
 FnChunkBuild      g_OrigChunkBld  = nullptr;
 FnBlockChanged    g_OrigBlkChg    = nullptr;
 
-std::atomic<float>   g_SmoothedNativeChunks{ 16.0f };
-std::atomic<int32_t> g_CamChunkX{ 0 }, g_CamChunkZ{ 0 };
-std::atomic<int32_t> g_LastDimId{ -1 };
+std::atomic<float>    g_SmoothedNativeChunks{ 16.0f };
+std::atomic<int32_t>  g_CamChunkX{ 0 }, g_CamChunkZ{ 0 };
+std::atomic<int32_t>  g_LastDimId{ -1 };
 std::atomic<uint32_t> g_FrameIdx{ 0u };
+std::atomic<bool>     g_WorldActive{ false };
+std::atomic<uint32_t> g_PresentsSinceCam{ 0u };
+std::atomic<uint32_t> g_CamFailCount{ 0u };
+std::atomic<bool>     g_WarnedCamDiag{ false };
 
+struct CamExtract {
+    float view[16]{};
+    float proj[16]{};
+    float pos[3]{};
+    float nearP         = 0.05f;
+    float farP          = 512.0f;
+    float fov           = 1.22173048f;
+    float aspect        = 16.0f / 9.0f;
+    bool  depthInverted = false;
+};
+
+struct CamDiag {
+    int         reason = 0;
+    const void* wsCam  = nullptr;
+    uint64_t    viewQ[5]{};
+    uint64_t    projQ[5]{};
+    float       p0 = 0.0f, p5 = 0.0f, p10 = 0.0f, p11 = 0.0f, p14 = 0.0f, p15 = 0.0f;
+};
+
+inline bool IsFinite3(const float* p) noexcept {
+    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+}
+
+// Verbatim verified 1.26.7101.0 MatrixStack::stack (MSVC _MD std::deque<Matrix>, _DEQUESIZ==1) extractor
 bool TryReadMatrixStackTop(const uint8_t* stackBase, float out16[16]) noexcept {
-    if (!core::IsReadableUserMemory(stackBase, 40u)) return false;
+    if (stackBase == nullptr) return false;
     __try {
         ++g_BedrockLodSehProbeDepth;
         const auto* const* map     = *reinterpret_cast<const uint8_t* const* const*>(stackBase + 8u);
@@ -43,7 +71,8 @@ bool TryReadMatrixStackTop(const uint8_t* stackBase, float out16[16]) noexcept {
         const size_t       mySize  = *reinterpret_cast<const size_t*>(stackBase + 32u);
         bool ok = false;
         if (map != nullptr && mapSize > 0u && mySize > 0u && mySize <= 4096u) {
-            const uint8_t* topPtr = map[(myOff + mySize - 1u) % mapSize];
+            const size_t idx = (myOff + mySize - 1u) % mapSize;
+            const uint8_t* topPtr = map[idx];
             if (topPtr != nullptr) {
                 std::memcpy(out16, topPtr, 64u);
                 ok = true;
@@ -57,116 +86,219 @@ bool TryReadMatrixStackTop(const uint8_t* stackBase, float out16[16]) noexcept {
     }
 }
 
-void ExtractAndPublishCamera(void* lrc) noexcept {
-    if (!core::IsReadableUserMemory(lrc, 2500u)) return;
-    const auto* base = static_cast<const uint8_t*>(lrc);
-    const uint8_t* mceCam = base + g_St.lrcWorldSpaceCamera;
-
-    float view[16]{}, proj[16]{};
-    if (!TryReadMatrixStackTop(mceCam + g_St.camViewMatrixStack, view)) return;
-    if (!TryReadMatrixStackTop(mceCam + g_St.camProjMatrixStack, proj)) return;
-
-    // Validate perspective projection (matches VibrantPT StandaloneWorldAdapter)
-    if (std::fabs(proj[15]) > 1e-4f || std::fabs(proj[11]) < 0.5f ||
-        std::fabs(proj[0]) < 1e-4f || std::fabs(proj[5]) < 1e-4f) {
-        return;
-    }
-
-    // Remap OpenGL [-1, 1] NDC-Z -> D3D12 [0, 1] NDC-Z (exact match to VibrantPT w38)
-    proj[2]  = 0.5f * proj[2]  + 0.5f * proj[3];
-    proj[6]  = 0.5f * proj[6]  + 0.5f * proj[7];
-    proj[10] = 0.5f * proj[10] + 0.5f * proj[11];
-    proj[14] = 0.5f * proj[14] + 0.5f * proj[15];
-
-    float pos[3]{};
-    float aspect = 16.0f / 9.0f, fov = 1.22173f, zNear = 0.05f, zFar = 256.0f;
-    int32_t dimId = 0;
-    float timeNorm = 0.25f;
-    float rainLvl  = 0.0f;
-    bool depthInverted = (proj[14] > 0.0f);
-
+bool TryExtractCamera(
+    const void*                 fallbackPosPtr,
+    const void*                 mceCam,
+    const BedrockStructOffsets& st,
+    CamExtract&                 out,
+    CamDiag*                    diag = nullptr
+) noexcept {
+    if (diag != nullptr) { *diag = {}; diag->wsCam = mceCam; }
+    if (mceCam == nullptr) { if (diag) diag->reason = 1; return false; }
     __try {
         ++g_BedrockLodSehProbeDepth;
-        const bool hasViewTrans = (std::fabs(view[12]) > 1e-4f || std::fabs(view[13]) > 1e-4f || std::fabs(view[14]) > 1e-4f);
+        const auto* cam = static_cast<const uint8_t*>(mceCam);
+        if (diag != nullptr) {
+            std::memcpy(diag->viewQ, cam + st.camViewMatrixStack, 40u);
+            std::memcpy(diag->projQ, cam + st.camProjMatrixStack, 40u);
+        }
+        if (!TryReadMatrixStackTop(cam + st.camViewMatrixStack, out.view)) {
+            if (diag) diag->reason = 2;
+            --g_BedrockLodSehProbeDepth;
+            return false;
+        }
+        if (!TryReadMatrixStackTop(cam + st.camProjMatrixStack, out.proj)) {
+            if (diag) diag->reason = 3;
+            --g_BedrockLodSehProbeDepth;
+            return false;
+        }
+        if (diag != nullptr) {
+            diag->p0 = out.proj[0]; diag->p5 = out.proj[5]; diag->p10 = out.proj[10];
+            diag->p11 = out.proj[11]; diag->p14 = out.proj[14]; diag->p15 = out.proj[15];
+        }
+        if (std::fabs(out.proj[15]) > 1e-4f || std::fabs(out.proj[11]) < 0.5f ||
+            std::fabs(out.proj[0]) < 1e-4f || std::fabs(out.proj[5]) < 1e-4f) {
+            if (diag) diag->reason = 4;
+            --g_BedrockLodSehProbeDepth;
+            return false;
+        }
+
+        // Remap OpenGL [-1, 1] NDC-Z -> D3D12 [0, 1] NDC-Z (exact match to VibrantPT StandaloneWorldAdapter)
+        out.proj[2]  = 0.5f * out.proj[2]  + 0.5f * out.proj[3];
+        out.proj[6]  = 0.5f * out.proj[6]  + 0.5f * out.proj[7];
+        out.proj[10] = 0.5f * out.proj[10] + 0.5f * out.proj[11];
+        out.proj[14] = 0.5f * out.proj[14] + 0.5f * out.proj[15];
+
+        const bool hasViewTrans =
+            (std::fabs(out.view[12]) > 1e-4f || std::fabs(out.view[13]) > 1e-4f || std::fabs(out.view[14]) > 1e-4f);
         if (hasViewTrans) {
-            pos[0] = -(view[0] * view[12] + view[1] * view[13] + view[2] * view[14]);
-            pos[1] = -(view[4] * view[12] + view[5] * view[13] + view[6] * view[14]);
-            pos[2] = -(view[8] * view[12] + view[9] * view[13] + view[10] * view[14]);
-        } else {
-            std::memcpy(pos, mceCam + g_St.camPosition, 12u);
-            if (!std::isfinite(pos[0]) || (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]) < 1e-4f) {
-                std::memcpy(pos, base + g_St.lrcCameraPos, 12u);
+            out.pos[0] = -(out.view[0] * out.view[12] + out.view[1] * out.view[13] + out.view[2] * out.view[14]);
+            out.pos[1] = -(out.view[4] * out.view[12] + out.view[5] * out.view[13] + out.view[6] * out.view[14]);
+            out.pos[2] = -(out.view[8] * out.view[12] + out.view[9] * out.view[13] + out.view[10] * out.view[14]);
+            if (!IsFinite3(out.pos)) {
+                if (diag) diag->reason = 5;
+                --g_BedrockLodSehProbeDepth;
+                return false;
             }
+        } else {
+            const auto* cpos = reinterpret_cast<const float*>(cam + st.camPosition);
+            const auto* fpos = static_cast<const float*>(fallbackPosPtr);
+            if (IsFinite3(cpos) && (cpos[0] * cpos[0] + cpos[1] * cpos[1] + cpos[2] * cpos[2]) > 1e-4f) {
+                std::memcpy(out.pos, cpos, 12u);
+            } else if (fpos != nullptr && IsFinite3(fpos) && (fpos[0] * fpos[0] + fpos[1] * fpos[1] + fpos[2] * fpos[2]) > 1e-4f) {
+                std::memcpy(out.pos, fpos, 12u);
+            } else {
+                if (diag) diag->reason = 6;
+                --g_BedrockLodSehProbeDepth;
+                return false;
+            }
+            out.view[12] = -(out.pos[0] * out.view[0] + out.pos[1] * out.view[4] + out.pos[2] * out.view[8]);
+            out.view[13] = -(out.pos[0] * out.view[1] + out.pos[1] * out.view[5] + out.pos[2] * out.view[9]);
+            out.view[14] = -(out.pos[0] * out.view[2] + out.pos[1] * out.view[6] + out.pos[2] * out.view[10]);
         }
 
-        aspect = *reinterpret_cast<const float*>(mceCam + g_St.camAspectRatio);
-        fov    = *reinterpret_cast<const float*>(mceCam + g_St.camFov);
-        zNear  = *reinterpret_cast<const float*>(mceCam + g_St.camZNear);
-        zFar   = *reinterpret_cast<const float*>(mceCam + g_St.camZFar);
+        out.aspect = *reinterpret_cast<const float*>(cam + st.camAspectRatio);
+        out.fov    = *reinterpret_cast<const float*>(cam + st.camFov);
+        out.nearP  = *reinterpret_cast<const float*>(cam + st.camZNear);
+        out.farP   = *reinterpret_cast<const float*>(cam + st.camZFar);
+        if (out.fov > 3.2f) out.fov *= 0.0174532925f;
 
-        if (fov > 3.2f) fov *= 0.0174532925f;
-        // mWorldSpaceCamera often leaves scalar mFov/mAspectRatio/mZNear/mZFar zeroed -> derive directly from proj!
-        if (!std::isfinite(fov) || fov <= 0.15f || fov >= 3.1f) {
-            const float df = 2.0f * std::atan(1.0f / std::max(std::fabs(proj[5]), 1e-4f));
-            fov = (std::isfinite(df) && df > 0.15f && df < 3.1f) ? df : 1.22173048f;
+        if (!std::isfinite(out.fov) || out.fov <= 0.15f || out.fov >= 3.1f) {
+            const float df = 2.0f * std::atan(1.0f / std::max(std::fabs(out.proj[5]), 1e-4f));
+            out.fov = (std::isfinite(df) && df > 0.15f && df < 3.1f) ? df : 1.22173048f;
         }
-        if (!std::isfinite(aspect) || aspect <= 0.1f || aspect > 10.0f) {
-            const float da = std::fabs(proj[5] / proj[0]);
-            aspect = (std::isfinite(da) && da > 0.1f && da < 10.0f) ? da : (16.0f / 9.0f);
+        if (!std::isfinite(out.aspect) || out.aspect <= 0.1f || out.aspect > 10.0f) {
+            const float da = std::fabs(out.proj[5] / out.proj[0]);
+            out.aspect = (std::isfinite(da) && da > 0.1f && da < 10.0f) ? da : (16.0f / 9.0f);
         }
-        if (!std::isfinite(zNear) || !std::isfinite(zFar) || zNear <= 0.001f || zFar <= zNear) {
+        out.depthInverted = (out.proj[14] > 0.0f);
+        if (!std::isfinite(out.nearP) || !std::isfinite(out.farP) || out.nearP <= 0.001f || out.farP <= out.nearP) {
             float n = 0.05f, f = 512.0f;
-            if (std::fabs(proj[10]) > 1e-6f && std::fabs(proj[10] + 1.0f) > 1e-6f) {
-                const float cn = depthInverted ? (proj[14] / (proj[10] + 1.0f)) : (proj[14] / proj[10]);
-                const float cf = depthInverted ? (proj[14] / proj[10]) : (proj[14] / (proj[10] + 1.0f));
+            if (std::fabs(out.proj[10]) > 1e-6f && std::fabs(out.proj[10] + 1.0f) > 1e-6f) {
+                const float cn = out.depthInverted ? (out.proj[14] / (out.proj[10] + 1.0f)) : (out.proj[14] / out.proj[10]);
+                const float cf = out.depthInverted ? (out.proj[14] / out.proj[10]) : (out.proj[14] / (out.proj[10] + 1.0f));
                 if (std::isfinite(cn) && std::isfinite(cf) && cn > 0.001f && cf > cn) { n = cn; f = cf; }
             }
-            zNear = n;
-            zFar  = f;
+            out.nearP = n;
+            out.farP  = f;
         }
+        --g_BedrockLodSehProbeDepth;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (diag) diag->reason = 9;
+        --g_BedrockLodSehProbeDepth;
+        return false;
+    }
+}
 
-        void* dimPtr = *reinterpret_cast<void* const*>(base + g_St.lrcDimension);
-        if (core::IsReadableUserMemory(dimPtr, 512u)) {
-            void** vtbl = *reinterpret_cast<void***>(dimPtr);
-            if (core::IsReadableUserMemory(vtbl, (g_St.dimGetDimIdVidx + 1u) * sizeof(void*))) {
-                using FnGetDimId = int32_t(__fastcall*)(void*);
-                auto fn = reinterpret_cast<FnGetDimId>(vtbl[g_St.dimGetDimIdVidx]);
-                if (core::IsLikelyUserPtr(reinterpret_cast<const void*>(fn), 0u)) {
-                    const int32_t d = fn(dimPtr);
-                    if (d >= 0 && d <= 2) dimId = d;
+bool TryReadEnvironment(
+    const void*                 lrcSelf,
+    const BedrockStructOffsets& st,
+    int32_t&                    outDimId,
+    float&                      outRain,
+    float&                      outThunder,
+    float&                      outTimeOfDay
+) noexcept {
+    outDimId     = 0;
+    outRain      = 0.0f;
+    outThunder   = 0.0f;
+    outTimeOfDay = 0.25f;
+    if (lrcSelf == nullptr) return false;
+    __try {
+        ++g_BedrockLodSehProbeDepth;
+        const auto* dim = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(lrcSelf) + st.lrcDimension);
+        if (dim != nullptr) {
+            // Verified 1.26.7101.0 Dimension::vtbl[3]: void(__fastcall*)(const void* dim, int* outDimId)
+            using FnGetDimId = void(__fastcall*)(const void* dim, int* outDimId);
+            void* const* dimVtbl = *reinterpret_cast<void* const* const*>(dim);
+            if (dimVtbl != nullptr && dimVtbl[st.dimGetDimIdVidx] != nullptr) {
+                int dimTmp = 0;
+                reinterpret_cast<FnGetDimId>(dimVtbl[st.dimGetDimIdVidx])(dim, &dimTmp);
+                if (dimTmp >= 0 && dimTmp <= 2) outDimId = dimTmp;
+            }
+            // Verified 1.26.7101.0 Dimension::mLevel (+192) & ILevel::vtbl[133]: int64_t(__fastcall*)(const void* level)
+            const auto* level = *reinterpret_cast<const uint8_t* const*>(dim + st.dimLevel);
+            if (level != nullptr) {
+                using FnGetTime = int64_t(__fastcall*)(const void* level);
+                void* const* lvlVtbl = *reinterpret_cast<void* const* const*>(level);
+                if (lvlVtbl != nullptr && lvlVtbl[st.levelGetTimeVidx] != nullptr) {
+                    const int64_t ticks = reinterpret_cast<FnGetTime>(lvlVtbl[st.levelGetTimeVidx])(level);
+                    const int64_t dayTick = (((ticks - 6000ll) % 24000ll) + 24000ll) % 24000ll;
+                    outTimeOfDay = static_cast<float>(dayTick) / 24000.0f;
                 }
             }
-            void* weatherPtr = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(dimPtr) + g_St.dimWeather);
-            if (core::IsReadableUserMemory(weatherPtr, 80u)) {
-                rainLvl = std::clamp(*reinterpret_cast<const float*>(static_cast<const uint8_t*>(weatherPtr) + g_St.weatherRainLevel), 0.0f, 1.0f);
-            }
-            void* lvlPtr = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(dimPtr) + g_St.dimLevel);
-            if (core::IsReadableUserMemory(lvlPtr, 64u)) {
-                void** lvtbl = *reinterpret_cast<void***>(lvlPtr);
-                if (core::IsReadableUserMemory(lvtbl, (g_St.levelGetTimeVidx + 1u) * sizeof(void*))) {
-                    using FnGetTime = int64_t(__fastcall*)(void*);
-                    auto fn = reinterpret_cast<FnGetTime>(lvtbl[g_St.levelGetTimeVidx]);
-                    if (core::IsLikelyUserPtr(reinterpret_cast<const void*>(fn), 0u)) {
-                        const int64_t t = fn(lvlPtr);
-                        timeNorm = static_cast<float>((t % 24000ll + 24000ll) % 24000ll) / 24000.0f;
-                    }
-                }
+            const auto* weather = *reinterpret_cast<const uint8_t* const*>(dim + st.dimWeather);
+            if (weather != nullptr) {
+                const float r = *reinterpret_cast<const float*>(weather + st.weatherRainLevel);
+                const float l = *reinterpret_cast<const float*>(weather + st.weatherLightning);
+                if (std::isfinite(r)) outRain    = std::clamp(r, 0.0f, 1.0f);
+                if (std::isfinite(l)) outThunder = std::clamp(l, 0.0f, 1.0f);
             }
         }
         --g_BedrockLodSehProbeDepth;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         --g_BedrockLodSehProbeDepth;
+        return false;
+    }
+}
+
+bool TryReadViewRenderDataSafe(const void* renderObj, const BedrockStructOffsets& st, bool& outShadow, float outPos[3]) noexcept {
+    outShadow = false;
+    if (renderObj == nullptr) return false;
+    __try {
+        ++g_BedrockLodSehProbeDepth;
+        const auto* vd = static_cast<const uint8_t*>(renderObj);
+        outShadow = (*reinterpret_cast<const uint8_t*>(vd + st.vrdIsShadowPass)) != 0u;
+        std::memcpy(outPos, vd + st.vrdCameraPos, 12u);
+        const bool ok = IsFinite3(outPos);
+        --g_BedrockLodSehProbeDepth;
+        return ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        --g_BedrockLodSehProbeDepth;
+        return false;
+    }
+}
+
+void ExtractAndPublishCamera(const char* srcTag, void* lrc, const void* fallbackPosPtr) noexcept {
+    if (lrc == nullptr) return;
+    const auto* base = static_cast<const uint8_t*>(lrc);
+    const void* mceCam = base + g_St.lrcWorldSpaceCamera;
+
+    CamExtract ce{};
+    CamDiag diag{};
+    const bool logFail = !g_WarnedCamDiag.load(std::memory_order_relaxed);
+    if (!TryExtractCamera(fallbackPosPtr, mceCam, g_St, ce, logFail ? &diag : nullptr)) {
+        if (logFail && g_CamFailCount.fetch_add(1u, std::memory_order_relaxed) == 4u) {
+            if (!g_WarnedCamDiag.exchange(true, std::memory_order_acq_rel)) {
+                core::LogFormat("WARN", "[StandaloneCamDiag] (%s) reason=%d wsCam=%p viewQ=[%llx,%llx,%llx,%llx,%llx] projQ=[%llx,%llx,%llx,%llx,%llx] p=[%.3f,%.3f,%.4f,%.1f,%.4f,%.1f]",
+                                srcTag, diag.reason, diag.wsCam,
+                                static_cast<unsigned long long>(diag.viewQ[0]), static_cast<unsigned long long>(diag.viewQ[1]),
+                                static_cast<unsigned long long>(diag.viewQ[2]), static_cast<unsigned long long>(diag.viewQ[3]),
+                                static_cast<unsigned long long>(diag.viewQ[4]),
+                                static_cast<unsigned long long>(diag.projQ[0]), static_cast<unsigned long long>(diag.projQ[1]),
+                                static_cast<unsigned long long>(diag.projQ[2]), static_cast<unsigned long long>(diag.projQ[3]),
+                                static_cast<unsigned long long>(diag.projQ[4]),
+                                diag.p0, diag.p5, diag.p10, diag.p11, diag.p14, diag.p15);
+            }
+        }
         return;
     }
 
-    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return;
-    g_CamChunkX.store(static_cast<int32_t>(std::floor(pos[0])) >> 4, std::memory_order_relaxed);
-    g_CamChunkZ.store(static_cast<int32_t>(std::floor(pos[2])) >> 4, std::memory_order_relaxed);
+    int32_t dimId = 0;
+    float rainLvl = 0.0f, thunderLvl = 0.0f, timeNorm = 0.25f;
+    TryReadEnvironment(lrc, g_St, dimId, rainLvl, thunderLvl, timeNorm);
+
+    g_PresentsSinceCam.store(0u, std::memory_order_relaxed);
+    g_WorldActive.store(true, std::memory_order_release);
+    g_CamChunkX.store(static_cast<int32_t>(std::floor(ce.pos[0])) >> 4, std::memory_order_relaxed);
+    g_CamChunkZ.store(static_cast<int32_t>(std::floor(ce.pos[2])) >> 4, std::memory_order_relaxed);
 
     static std::atomic<bool> sLoggedFirstCam{ false };
     if (!sLoggedFirstCam.exchange(true, std::memory_order_acq_rel)) {
-        core::LogFormat("INFO", "[StandaloneCam] first camera locked pos=(%.1f,%.1f,%.1f) fov=%.3f aspect=%.3f near=%.3f far=%.1f invZ=%d dim=%d",
-                        pos[0], pos[1], pos[2], fov, aspect, zNear, zFar, depthInverted ? 1 : 0, dimId);
+        core::LogFormat("INFO", "[StandaloneCam] first camera locked (%s) pos=(%.1f,%.1f,%.1f) fov=%.3f aspect=%.3f near=%.4f far=%.1f invZ=%d dim=%d tod=%.3f",
+                        srcTag, ce.pos[0], ce.pos[1], ce.pos[2], ce.fov, ce.aspect, ce.nearP, ce.farP,
+                        ce.depthInverted ? 1 : 0, dimId, timeNorm);
     }
 
     const int32_t prevDim = g_LastDimId.exchange(dimId, std::memory_order_acq_rel);
@@ -174,55 +306,102 @@ void ExtractAndPublishCamera(void* lrc) noexcept {
         render::HorizonRenderer::Instance().OnWorldReset(dimId);
     }
 
-    // Analytical Overworld sun/sky curve for standalone VV mode
-    const float angle = timeNorm * 6.2831853f;
-    const float sunSin = std::sin(angle);
-    const float sunCos = std::cos(angle);
-    const float dayW   = std::clamp((sunSin + 0.12f) / 0.35f, 0.0f, 1.0f);
+    // Physical Overworld sun/sky curve matching VibrantPT StandaloneWorldAdapter (scaled by standaloneExposure in shader)
+    constexpr float kPi = 3.14159265359f;
+    const float celAngle = timeNorm * 2.0f * kPi;
+    const float sx = -std::sin(celAngle);
+    const float sy =  std::cos(celAngle);
+    auto lerpf = [](float a, float b, float t) noexcept { return a + (b - a) * t; };
+    auto smoothf = [](float e0, float e1, float x) noexcept {
+        const float u = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return u * u * (3.0f - 2.0f * u);
+    };
+
+    const float dayT = smoothf(-0.04f, 0.32f, sy);
+    const float twiT = smoothf(-0.18f, 0.02f, sy) * (1.0f - smoothf(0.02f, 0.26f, sy));
+    constexpr float kNightZen[3]{ 0.008f, 0.016f, 0.042f };
+    constexpr float kNightHor[3]{ 0.018f, 0.032f, 0.068f };
+    constexpr float kTwiZen[3]  { 0.055f, 0.045f, 0.320f };
+    constexpr float kTwiHor[3]  { 1.320f, 0.480f, 0.190f };
+    constexpr float kDayZen[3]  { 0.060f, 0.240f, 0.720f };
+    constexpr float kDayHor[3]  { 0.420f, 0.660f, 0.980f };
+
+    float skyZen[3]{}, skyHor[3]{}, sunRad[3]{};
+    for (int i = 0; i < 3; ++i) {
+        skyZen[i] = lerpf(lerpf(kNightZen[i], kDayZen[i], dayT), kTwiZen[i], twiT);
+        skyHor[i] = lerpf(lerpf(kNightHor[i], kDayHor[i], dayT), kTwiHor[i], twiT);
+    }
+
+    float sunDir[3]{ sx, sy, 0.16f };
+    if (sy >= -0.06f) {
+        const float sunT = smoothf(-0.06f, 0.28f, sy);
+        const float riseFade = smoothf(-0.06f, 0.10f, sy);
+        sunRad[0] = lerpf(3.8f, 3.6f, sunT) * riseFade;
+        sunRad[1] = lerpf(1.9f, 3.2f, sunT) * riseFade;
+        sunRad[2] = lerpf(0.85f, 2.6f, sunT) * riseFade;
+    } else {
+        sunDir[0] = -sx; sunDir[1] = -sy; sunDir[2] = -0.16f;
+        const float moonFade = smoothf(-0.06f, -0.20f, sy);
+        sunRad[0] = 0.10f * moonFade;
+        sunRad[1] = 0.13f * moonFade;
+        sunRad[2] = 0.22f * moonFade;
+    }
+
+    const float rainAtten = lerpf(1.0f, 0.35f, rainLvl);
+    const float skyDark   = lerpf(1.0f, 0.58f, rainLvl);
+    for (int i = 0; i < 3; ++i) {
+        sunRad[i] *= rainAtten;
+        skyZen[i] *= skyDark;
+        skyHor[i] *= skyDark;
+    }
 
     BedrockLodFrameInputV1 in{};
     in.structSize = sizeof(BedrockLodFrameInputV1);
     in.abiVersion = BEDROCK_MOD_INTEROP_ABI_V1;
-    std::memcpy(in.viewMatrix, view, sizeof(view));
-    std::memcpy(in.projMatrixUnjittered, proj, sizeof(proj));
-    std::memcpy(in.cameraPos, pos, sizeof(pos));
-    in.nearPlane       = std::clamp(zNear, 0.025f, 4.0f);
-    in.farPlane        = std::clamp(zFar, 96.0f, 2048.0f);
-    in.fovRadians      = std::clamp(fov, 0.35f, 2.2f);
-    in.aspectRatio     = std::clamp(aspect, 0.3f, 4.0f);
-    in.depthInverted   = depthInverted ? 1u : 0u;
+    std::memcpy(in.viewMatrix, ce.view, sizeof(ce.view));
+    std::memcpy(in.projMatrixUnjittered, ce.proj, sizeof(ce.proj));
+    std::memcpy(in.cameraPos, ce.pos, sizeof(ce.pos));
+    in.nearPlane       = std::clamp(ce.nearP, 0.025f, 4.0f);
+    in.farPlane        = std::clamp(ce.farP, 96.0f, 2048.0f);
+    in.fovRadians      = std::clamp(ce.fov, 0.35f, 2.2f);
+    in.aspectRatio     = std::clamp(ce.aspect, 0.3f, 4.0f);
+    in.depthInverted   = ce.depthInverted ? 1u : 0u;
     in.dimensionId     = dimId;
-    in.sunDir[0]       = sunCos;
-    in.sunDir[1]       = std::fabs(sunSin) > 0.05f ? std::fabs(sunSin) : 0.12f;
-    in.sunDir[2]       = 0.22f;
-    in.sunElevationSin = sunSin;
-    in.sunRadiance[0]  = 0.12f + 1.35f * dayW;
-    in.sunRadiance[1]  = 0.14f + 1.25f * dayW;
-    in.sunRadiance[2]  = 0.22f + 1.10f * dayW;
-    in.skyZenith[0]    = 0.03f + 0.16f * dayW;
-    in.skyZenith[1]    = 0.05f + 0.38f * dayW;
-    in.skyZenith[2]    = 0.12f + 0.85f * dayW;
-    in.skyHorizon[0]   = 0.05f + 0.45f * dayW;
-    in.skyHorizon[1]   = 0.07f + 0.62f * dayW;
-    in.skyHorizon[2]   = 0.14f + 0.88f * dayW;
-    in.fogColor[0]     = in.skyHorizon[0];
-    in.fogColor[1]     = in.skyHorizon[1];
-    in.fogColor[2]     = in.skyHorizon[2];
+    in.sunDir[0]       = sunDir[0];
+    in.sunDir[1]       = (std::fabs(sunDir[1]) > 0.05f) ? std::fabs(sunDir[1]) : 0.12f;
+    in.sunDir[2]       = sunDir[2];
+    in.sunElevationSin = sy;
+    std::memcpy(in.sunRadiance, sunRad, sizeof(sunRad));
+    std::memcpy(in.skyZenith,   skyZen, sizeof(skyZen));
+    std::memcpy(in.skyHorizon,  skyHor, sizeof(skyHor));
+    std::memcpy(in.fogColor,    skyHor, sizeof(skyHor));
     in.timeOfDayNorm   = timeNorm;
     in.rainLevel       = rainLvl;
+    in.thunderLevel    = thunderLvl;
     in.detectedNativeRenderDistBlocks = std::clamp(g_SmoothedNativeChunks.load(std::memory_order_relaxed) * 16.0f, 96.0f, in.farPlane);
     in.frameIndex      = g_FrameIdx.fetch_add(1u, std::memory_order_relaxed);
-    in.preExposure     = 0.85f;
+    in.preExposure     = 0.25f;
     render::HorizonRenderer::Instance().UpdateFrameInput(in);
 }
 
 void __fastcall DetourPreRender(void* self, void* sc, void* params) {
     g_OrigPreRender(self, sc, params);
-    ExtractAndPublishCamera(self);
+    if (self == nullptr) return;
+    const auto* base = static_cast<const uint8_t*>(self);
+    ExtractAndPublishCamera("preRenderUpdate", self, base + g_St.lrcCameraPos);
 }
 
 void __fastcall DetourRender(void* self, void* actorCtx, const void* renderObj, void* ci) {
-    ExtractAndPublishCamera(self);
+    if (self != nullptr) {
+        bool isShadow = false;
+        float vdPos[3]{};
+        const bool vdOk = TryReadViewRenderDataSafe(renderObj, g_St, isShadow, vdPos);
+        if (!vdOk || !isShadow) {
+            const void* fb = vdOk ? static_cast<const void*>(vdPos)
+                                  : static_cast<const void*>(static_cast<const uint8_t*>(self) + g_St.lrcCameraPos);
+            ExtractAndPublishCamera("$render", self, fb);
+        }
+    }
     g_OrigRender(self, actorCtx, renderObj, ci);
 }
 
@@ -297,6 +476,17 @@ bool WorldHook::Install(const BedrockOffsets& offsets) noexcept {
     AddDetour(offsets.ResolveVA("RenderChunkBuilder::build"), reinterpret_cast<void*>(&DetourChunkBuild), reinterpret_cast<void**>(&g_OrigChunkBld), "RenderChunkBuilder::build");
     AddDetour(offsets.ResolveVA("Dimension::$onBlockChanged"), reinterpret_cast<void*>(&DetourBlockChanged), reinterpret_cast<void**>(&g_OrigBlkChg), "Dimension::$onBlockChanged");
     return !g_Hooks.empty();
+}
+
+void WorldHook::OnPresentTick() noexcept {
+    if (!mInstalled.load(std::memory_order_acquire)) return;
+    if (!g_WorldActive.load(std::memory_order_acquire)) return;
+    const uint32_t idle = g_PresentsSinceCam.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (idle > 20u && g_WorldActive.exchange(false, std::memory_order_acq_rel)) {
+        g_LastDimId.store(-1, std::memory_order_release);
+        core::LogInfo("[StandaloneCam] Menu/idle detected (>20 Presents without camera); resetting world cache.");
+        render::HorizonRenderer::Instance().OnWorldReset(-1);
+    }
 }
 
 void WorldHook::Uninstall() noexcept {

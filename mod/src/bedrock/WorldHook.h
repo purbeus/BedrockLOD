@@ -15,6 +15,7 @@ public:
 
     bool Install(const BedrockOffsets& offsets) noexcept;
     void Uninstall() noexcept;
+    void OnPresentTick() noexcept;
     [[nodiscard]] bool IsInstalled() const noexcept { return mInstalled.load(std::memory_order_acquire); }
 
 private:

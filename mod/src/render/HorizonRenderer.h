@@ -5,6 +5,7 @@
 #include "lod/LodManager.h"
 #include "render/LodGpuArena.h"
 
+#include <atomic>
 #include <cstdint>
 #include <d3d12.h>
 #include <mutex>
@@ -88,6 +89,7 @@ private:
 
     BedrockLodFrameInputV1   mFrameIn{};
     bool                     mHasFrameIn = false;
+    std::atomic<bool>        mPendingArenaClear{ false };
 
     LodGpuArena              mArena;
 

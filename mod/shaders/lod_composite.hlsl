@@ -54,11 +54,11 @@ float4 PSLodComposite(VSOut i) : SV_Target0 {
 
     float lodWeight = 0.0;
     if (natSky) {
-        lodWeight = smoothstep(fadeStart * 0.65, fadeStart, lodDist);
-    } else if (natDist >= fadeStart && lodDist >= fadeStart * 0.75) {
+        lodWeight = smoothstep(fadeStart * 0.55, fadeStart * 0.95, lodDist);
+    } else if (natDist >= fadeStart && lodDist >= fadeStart * 0.70) {
         float ign   = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
         float bandT = saturate((natDist - fadeStart) * rcp(max(fadeEnd - fadeStart, 1.0)));
-        lodWeight   = smoothstep(0.0, 1.0, saturate(bandT + (ign - 0.5) * 0.35));
+        lodWeight   = smoothstep(0.0, 1.0, saturate(bandT + (ign - 0.5) * 0.40));
     }
 
     if (lodWeight <= 0.001) {
@@ -66,9 +66,9 @@ float4 PSLodComposite(VSOut i) : SV_Target0 {
     }
 
     float3 lodHdr = max(g_LodColor.Load(int3(px, 0)).rgb, 0.0);
-    float  fogT   = 1.0 - exp(-max(lodDist - fadeStart, 0.0) * max(g_CompParams.w, 0.0001));
-    float  horT   = smoothstep(maxDist * 0.72, maxDist, lodDist);
-    lodHdr = lerp(lodHdr, g_FogColor.rgb, saturate(max(fogT * 0.80, horT)));
+    float  fogT   = clamp(1.0 - exp(-max(lodDist - min(fadeStart, 96.0), 0.0) * max(g_CompParams.w, 0.0)), 0.0, 0.90);
+    float  horT   = smoothstep(maxDist * 0.76, maxDist, lodDist);
+    lodHdr = lerp(lodHdr, g_FogColor.rgb, saturate(max(fogT, horT)));
 
     return float4(lodHdr, lodWeight);
 }

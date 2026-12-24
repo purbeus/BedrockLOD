@@ -11,6 +11,8 @@ struct BedrockStructOffsets {
     uint32_t lrcCameraPos         = 1620u;
     uint32_t lrcWorldSpaceCamera  = 1856u;
     uint32_t lrcDimension         = 2448u;
+    uint32_t vrdCameraPos         = 0u;
+    uint32_t vrdIsShadowPass      = 135u;
     uint32_t camViewMatrixStack   = 0u;
     uint32_t camProjMatrixStack   = 128u;
     uint32_t camPosition          = 292u;

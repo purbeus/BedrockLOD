@@ -65,6 +65,7 @@ void Clamp(BedrockLodSettings& s) noexcept {
     s.distantShadowStrength = std::clamp(s.distantShadowStrength, 0.0f, 1.0f);
     s.fogDensityScale       = std::clamp(s.fogDensityScale, 0.0f, 2.5f);
     s.fadeWidthChunks       = std::clamp(s.fadeWidthChunks, 0.5f, 4.0f);
+    s.standaloneExposure    = std::clamp(s.standaloneExposure, 0.05f, 1.50f);
 }
 
 } // namespace
@@ -89,6 +90,7 @@ void SettingsManager::Initialize() noexcept {
         ExtractFloat(txt, "distantShadowStrength", mSettings.distantShadowStrength);
         ExtractFloat(txt, "fogDensityScale", mSettings.fogDensityScale);
         ExtractFloat(txt, "fadeWidthChunks", mSettings.fadeWidthChunks);
+        ExtractFloat(txt, "standaloneExposure", mSettings.standaloneExposure);
         ExtractBool(txt, "enableBackgroundSeeder", mSettings.enableBackgroundSeeder);
         ExtractBool(txt, "simulate4GbLaptopMode", mSettings.simulate4GbLaptopMode);
         Clamp(mSettings);
@@ -130,6 +132,7 @@ bool SettingsManager::Save() const noexcept {
     out << "  \"distantShadowStrength\": " << s.distantShadowStrength << ",\n";
     out << "  \"fogDensityScale\": " << s.fogDensityScale << ",\n";
     out << "  \"fadeWidthChunks\": " << s.fadeWidthChunks << ",\n";
+    out << "  \"standaloneExposure\": " << s.standaloneExposure << ",\n";
     out << "  \"enableBackgroundSeeder\": " << bStr(s.enableBackgroundSeeder) << ",\n";
     out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << "\n";
     out << "}\n";

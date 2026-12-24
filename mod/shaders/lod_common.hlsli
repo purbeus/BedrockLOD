@@ -18,7 +18,7 @@ struct LodQuad {
 cbuffer LodFrameCB : register(b0) {
     row_major float4x4 g_ViewProj;
     row_major float4x4 g_SunViewProj;
-    float4             g_CamPos;        // xyz=cameraPos, w=nearPlane
+    float4             g_CamPos;        // xyz=cameraPos, w=hdrPreExposureScale
     float4             g_SunDir;        // xyz=unit sunDir, w=sunElevationSin
     float4             g_SunRadiance;   // rgb=linear sunRadiance, w=shadowStrength
     float4             g_SkyZenith;     // rgb=linear skyZenith, w=rainLevel

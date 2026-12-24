@@ -37,6 +37,7 @@ public:
     void Stop() noexcept;
 
     void OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept;
+    bool CheckAndSyncActiveWorld(bool force = false) noexcept;
     void UpdateCameraAndBudget(
         const float camPos[3],
         float       nativeRenderDistBlocks,
@@ -53,6 +54,10 @@ public:
     // Returns current visible section keys desired for this frame's quadtree rings.
     void CopyDesiredSections(std::vector<SectionKey>& outKeys) const noexcept;
 
+    [[nodiscard]] bool ConsumePendingArenaClear() noexcept {
+        return mPendingArenaClear.exchange(false, std::memory_order_acq_rel);
+    }
+
     [[nodiscard]] uint32_t SeederQueueDepth() const noexcept { return mSeederQueueDepth.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t SeededChunksTotal() const noexcept { return mSeededChunksTotal.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t CachedSectionCount() const noexcept { return mCachedSectionCount.load(std::memory_order_relaxed); }
@@ -64,6 +69,7 @@ private:
 
     void WorkerLoop();
     void SeederLoop();
+    void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch);
     void RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks);
     bool EnsureDatabaseOpenForDim(int32_t dimId);
 
@@ -71,6 +77,8 @@ private:
     std::atomic<bool>     mLowVramTier{ false };
     std::atomic<int32_t>  mActiveDimId{ 0 };
     std::atomic<uint32_t> mWorldEpoch{ 1u };
+    std::atomic<bool>     mPendingArenaClear{ false };
+    std::atomic<uint64_t> mLastWorldCheckMs{ 0ull };
 
     mutable std::mutex    mStateMutex;
     float                 mCamPos[3]{ 0.0f, 80.0f, 0.0f };

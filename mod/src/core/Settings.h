@@ -20,6 +20,7 @@ struct BedrockLodSettings {
     float distantShadowStrength    = 0.72f; // [0.0..1.0]
     float fogDensityScale          = 1.00f; // [0.0..2.5]
     float fadeWidthChunks          = 1.50f; // [0.5..4.0] radial IGN crossfade band
+    float standaloneExposure       = 0.25f; // [0.05..1.50] Standalone Vibrant Visuals pre-exposed linear HDR scale
     bool  enableBackgroundSeeder   = true;  // Live-safe read-only LevelDB seeder
     bool  simulate4GbLaptopMode    = false; // Forces LowVram4GB budgets on desktop hardware
 };

@@ -12,13 +12,45 @@ namespace bedrocklod::bedrock {
 namespace {
 
 bool IsFileExclusivelyLocked(const std::filesystem::path& p) noexcept {
-    HANDLE h = ::CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, 0u, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Read-only + dwShareMode=0 reliably yields ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+    // when Minecraft holds db/LOCK, without failing with ERROR_ACCESS_DENIED under AppContainer.
+    HANDLE h = ::CreateFileW(p.c_str(), GENERIC_READ, 0u, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         ::CloseHandle(h);
         return false; // We could open it exclusively -> Minecraft does NOT hold the lock!
     }
     const DWORD err = ::GetLastError();
     return (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION);
+}
+
+std::filesystem::file_time_type ComputeWorldLastWriteTime(
+    const std::filesystem::path& worldDir,
+    const std::filesystem::path& dbDir
+) noexcept {
+    std::error_code ec;
+    auto bestTime = std::filesystem::last_write_time(dbDir, ec);
+    bool hasTime  = !ec;
+
+    auto consider = [&](const std::filesystem::path& p) noexcept {
+        std::error_code tec;
+        const auto t = std::filesystem::last_write_time(p, tec);
+        if (!tec && (!hasTime || t > bestTime)) {
+            bestTime = t;
+            hasTime  = true;
+        }
+    };
+
+    consider(worldDir / L"level.dat");
+    consider(dbDir / L"CURRENT");
+    for (const auto& entry : std::filesystem::directory_iterator(dbDir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const auto fn = entry.path().filename().wstring();
+        if (fn.rfind(L"MANIFEST-", 0) == 0 ||
+            (fn.size() >= 4u && fn.compare(fn.size() - 4u, 4u, L".log") == 0)) {
+            consider(entry.path());
+        }
+    }
+    return bestTime;
 }
 
 std::vector<std::filesystem::path> FindWorldsRoots() {
@@ -59,30 +91,22 @@ ActiveWorldInfo WorldKeyResolver::DetectActiveLocalWorld() noexcept {
             if (!std::filesystem::is_directory(dbDir, ec)) continue;
             const auto lockPath = dbDir / L"LOCK";
             const bool locked = std::filesystem::exists(lockPath, ec) && IsFileExclusivelyLocked(lockPath);
-            auto mtime = std::filesystem::last_write_time(dbDir, ec);
-            if (locked) {
-                if (!foundLocked || mtime > bestTime) {
-                    foundLocked = true;
-                    bestTime    = mtime;
-                    best.worldDir    = e.path();
-                    best.worldKey    = e.path().filename().string();
-                    best.worldName   = lod::BedrockLevelDbReader::ReadWorldName(e.path());
-                    best.isLocalSave = true;
-                }
-            } else if (!foundLocked && (best.worldDir.empty() || mtime > bestTime)) {
-                bestTime = mtime;
+            if (!locked) continue; // Never latch an unlocked/closed world (prevents stale world after menu_exit!)
+
+            const auto mtime = ComputeWorldLastWriteTime(e.path(), dbDir);
+            if (!foundLocked || mtime > bestTime) {
+                foundLocked      = true;
+                bestTime         = mtime;
                 best.worldDir    = e.path();
                 best.worldKey    = e.path().filename().string();
                 best.worldName   = lod::BedrockLevelDbReader::ReadWorldName(e.path());
                 best.isLocalSave = true;
+                best.isLocked    = true;
             }
         }
     }
-    if (best.worldKey.empty()) {
-        best.worldKey    = "remote_world";
-        best.worldName   = "Remote/Realm";
-        best.isLocalSave = false;
-    }
+    // When on the main menu (no db/LOCK held) or on a remote server, leave worldKey empty
+    // so LodManager does not latch a previously closed world's cache!
     return best;
 }
 
