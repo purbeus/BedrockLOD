@@ -38,9 +38,11 @@ public:
     void Stop() noexcept;
 
     void OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept;
+    void OnTierChanged(bool lowVramTier) noexcept;
     void MarkInWorldActive(bool active) noexcept;
     void UpdateCameraAndBudget(
         const float camPos[3],
+        const float camFwdXZ[2],
         float       nativeRenderDistBlocks,
         float       targetLodDistBlocks,
         bool        lowVramTier
@@ -80,7 +82,8 @@ private:
     ~LodManager() { Stop(); }
 
     void WorkerLoop();
-    void HostGenLoop();
+    void HostGenLoop(uint32_t workerIndex);
+    void FlushPendingGenWritesLocked(bool force) noexcept;
     void SeederLoop();
     void WorldPollerLoop();
     void RunHostGenParityCheckIfNeeded(const LodSection& realDl0Sec, int32_t dimId) noexcept;
@@ -105,6 +108,7 @@ private:
 
     mutable std::mutex    mStateMutex;
     float                 mCamPos[3]{ 0.0f, 80.0f, 0.0f };
+    float                 mCamFwdXZ[2]{ 0.0f, -1.0f };
     float                 mNativeBlocks = 256.0f;
     float                 mTargetLodBlocks = 4096.0f;
     int32_t               mLastRingCx = 0x7FFFFFFF;
@@ -130,8 +134,11 @@ private:
     std::condition_variable                          mWorkerCv;
     std::mutex                                       mHostGenMutex;
     std::condition_variable                          mHostGenCv;
+    std::mutex                                       mGenWriteMutex;
+    std::vector<LodSection>                          mPendingGenDbWrites;
+    uint64_t                                         mLastGenFlushMs = 0ull;
     std::vector<std::thread>                         mWorkers;
-    std::thread                                      mHostGenThread;
+    std::vector<std::thread>                         mHostGenThreads;
     std::thread                                      mSeederThread;
     std::thread                                      mPollerThread;
 
@@ -142,6 +149,7 @@ private:
     std::atomic<uint32_t> mDbQueueDepth{ 0u };
     std::atomic<uint32_t> mHostGenQueueDepth{ 0u };
     std::atomic<uint32_t> mParityLoggedEpoch{ 0u };
+    std::atomic<uint32_t> mAllowedGenWorkers{ 4u };
     std::atomic<bool>     mHostApiConnected{ false };
     std::atomic<uint32_t> mHostSamplerMask{ 0u };
     BedrockHostWorldMetaV1 mHostMeta{};

@@ -12,6 +12,7 @@ public:
 
     bool Install() noexcept;
     void Uninstall() noexcept;
+    void ResetTargets() noexcept;
     [[nodiscard]] bool IsInstalled() const noexcept { return mInstalled.load(std::memory_order_acquire); }
 
 private:

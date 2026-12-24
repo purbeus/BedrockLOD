@@ -185,8 +185,8 @@ bool LodDatabase::Open(
               "CREATE TABLE IF NOT EXISTS gen_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;"
               "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;";
         if (sqlite3_exec(mGenDb, genSql, nullptr, nullptr, nullptr) == SQLITE_OK) {
-            // Auto-invalidate stale v1 gen_sections created before exact lock-free TargetPoint height sampling (NEVER touches dim_<id>.sqlite!)
-            constexpr int kExpectedGenAbiVersion = 2;
+            // Auto-invalidate stale gen_sections whenever HostWorldGen ABI changes (v3 = lock-free TargetPoint + biome tree canopies; NEVER touches dim_<id>.sqlite!)
+            constexpr int kExpectedGenAbiVersion = 3;
             int storedGenAbi = 0;
             sqlite3_stmt* stVer = nullptr;
             if (sqlite3_prepare_v2(mGenDb, "SELECT v FROM gen_meta WHERE k='gen_abi_version';", -1, &stVer, nullptr) == SQLITE_OK) {
@@ -199,7 +199,7 @@ bool LodDatabase::Open(
                 sqlite3_exec(
                     mGenDb,
                     "DELETE FROM gen_sections;"
-                    "INSERT OR REPLACE INTO gen_meta (k, v) VALUES ('gen_abi_version', 2);"
+                    "INSERT OR REPLACE INTO gen_meta (k, v) VALUES ('gen_abi_version', 3);"
                     "PRAGMA wal_checkpoint(TRUNCATE);",
                     nullptr, nullptr, nullptr
                 );
@@ -335,29 +335,60 @@ uint64_t LodDatabase::TotalSectionCount() {
 }
 
 bool LodDatabase::PutGenSection(const LodSection& sec, uint64_t maxDiskBytes) {
-    std::vector<uint8_t> blob;
-    if (!SerializeAndCompress(sec, blob)) return false;
+    std::vector<LodSection> one;
+    one.push_back(sec);
+    return PutGenSectionsBatch(one, maxDiskBytes) > 0u;
+}
 
-    std::lock_guard<std::mutex> lock(mMutex);
-    if (!mGenDb || !mStmtGenPut) return false;
-    if (maxDiskBytes > 0ull && (mGenBytesEst + blob.size()) > maxDiskBytes) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(mGenDbPath, ec)) {
-            mGenBytesEst = std::filesystem::file_size(mGenDbPath, ec);
-        }
-        if ((mGenBytesEst + blob.size()) > maxDiskBytes) {
-            return false; // Strictly enforce disk cache cap
+uint32_t LodDatabase::PutGenSectionsBatch(const std::vector<LodSection>& sections, uint64_t maxDiskBytes) {
+    if (sections.empty()) return 0u;
+    // Compress OUTSIDE mMutex so parallel HostGen workers never block each other on LZ4
+    std::vector<std::vector<uint8_t>> blobs(sections.size());
+    size_t totalBatchBytes = 0u;
+    for (size_t i = 0u; i < sections.size(); ++i) {
+        if (!SerializeAndCompress(sections[i], blobs[i])) {
+            blobs[i].clear();
+        } else {
+            totalBatchBytes += blobs[i].size();
         }
     }
-    sqlite3_reset(mStmtGenPut);
-    sqlite3_clear_bindings(mStmtGenPut);
-    sqlite3_bind_int(mStmtGenPut, 1, sec.key.detailLevel);
-    sqlite3_bind_int(mStmtGenPut, 2, sec.key.secX);
-    sqlite3_bind_int(mStmtGenPut, 3, sec.key.secZ);
-    sqlite3_bind_blob(mStmtGenPut, 4, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
-    const bool ok = (sqlite3_step(mStmtGenPut) == SQLITE_DONE);
-    if (ok) mGenBytesEst += blob.size();
-    return ok;
+
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mGenDb || !mStmtGenPut) return 0u;
+    if (maxDiskBytes > 0ull && (mGenBytesEst + totalBatchBytes) > maxDiskBytes) {
+        std::error_code ec;
+        uint64_t actualBytes = 0ull;
+        if (std::filesystem::is_regular_file(mGenDbPath, ec)) {
+            actualBytes += std::filesystem::file_size(mGenDbPath, ec);
+        }
+        auto walPath = mGenDbPath;
+        walPath += "-wal";
+        if (std::filesystem::is_regular_file(walPath, ec)) {
+            actualBytes += std::filesystem::file_size(walPath, ec);
+        }
+        mGenBytesEst = actualBytes;
+        if ((mGenBytesEst + totalBatchBytes) > maxDiskBytes) {
+            return 0u; // Strictly enforce disk cache cap
+        }
+    }
+
+    if (sqlite3_exec(mGenDb, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return 0u;
+    uint32_t written = 0u;
+    for (size_t i = 0u; i < sections.size(); ++i) {
+        if (blobs[i].empty()) continue;
+        sqlite3_reset(mStmtGenPut);
+        sqlite3_clear_bindings(mStmtGenPut);
+        sqlite3_bind_int(mStmtGenPut, 1, sections[i].key.detailLevel);
+        sqlite3_bind_int(mStmtGenPut, 2, sections[i].key.secX);
+        sqlite3_bind_int(mStmtGenPut, 3, sections[i].key.secZ);
+        sqlite3_bind_blob(mStmtGenPut, 4, blobs[i].data(), static_cast<int>(blobs[i].size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(mStmtGenPut) == SQLITE_DONE) {
+            ++written;
+            mGenBytesEst += blobs[i].size();
+        }
+    }
+    sqlite3_exec(mGenDb, "COMMIT;", nullptr, nullptr, nullptr);
+    return written;
 }
 
 bool LodDatabase::GetGenSection(const SectionKey& key, LodSection& outSec) {

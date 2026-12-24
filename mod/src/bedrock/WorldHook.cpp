@@ -1,4 +1,5 @@
 #include "bedrock/WorldHook.h"
+#include "d3d12/StandaloneD3D12Hook.h"
 #include "interop/BedrockHostApiV1.h"
 #include "core/LogDir.h"
 #include "core/Logger.h"
@@ -516,6 +517,7 @@ void WorldHook::OnPresentTick() noexcept {
             }
         }
         core::LogInfo("[StandaloneCam] Menu/idle detected (>20 Presents without camera); resetting world cache.");
+        d3d12::StandaloneD3D12Hook::Instance().ResetTargets();
         render::HorizonRenderer::Instance().OnWorldReset(-1);
     }
 }

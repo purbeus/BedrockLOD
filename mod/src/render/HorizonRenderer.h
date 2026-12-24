@@ -72,8 +72,11 @@ private:
     HorizonRenderer() = default;
 
     bool EnsurePipelines(ID3D12Device* device) noexcept;
+    bool RecreateTerrainPso(ID3D12Device* device) noexcept;
     bool EnsureRenderTargets(ID3D12Device* device, uint32_t w, uint32_t h) noexcept;
     bool EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram) noexcept;
+    void DrainQueueIdle() noexcept;
+    bool ReallocateForTier(ID3D12Device* device, bool lowVram) noexcept;
     void BuildReverseZViewProj(const BedrockLodFrameInputV1& in, float zNear, float zFar, float out16[16]) const noexcept;
     void BuildTexelSnappedSunVP(const float camPos[3], const float sunDir[3], float radiusBlocks, uint32_t mapRes, float out16[16]) const noexcept;
     void SplatSectionHeightmap(const lod::SectionKey& key, const uint16_t maxH[lod::kSectionColumns]) noexcept;
@@ -87,6 +90,7 @@ private:
     ID3D12CommandQueue*      mQueue  = nullptr;
     bool                     mInitialized = false;
     bool                     mLowVramTier = false;
+    bool                     mAllocatedLowVramTier = false;
     uint64_t                 mDedicatedVramBytes = 0ull;
     uint32_t                 mHostVramTierHint   = 0u;
     uint64_t                 mFrameCounter       = 0ull;

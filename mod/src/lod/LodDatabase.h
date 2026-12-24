@@ -40,10 +40,11 @@ public:
 
     // Separate provenance-isolated cache for ahead-of-time Mojang WorldGenerator sections
     // (stored in dim_<id>_gen.sqlite with strict disk budget enforcement; real sections always supersede).
-    bool PutGenSection(const LodSection& sec, uint64_t maxDiskBytes);
-    bool GetGenSection(const SectionKey& key, LodSection& outSec);
-    bool DeleteGenSection(const SectionKey& key);
-    void ClearGenSections();
+    bool     PutGenSection(const LodSection& sec, uint64_t maxDiskBytes);
+    uint32_t PutGenSectionsBatch(const std::vector<LodSection>& sections, uint64_t maxDiskBytes);
+    bool     GetGenSection(const SectionKey& key, LodSection& outSec);
+    bool     DeleteGenSection(const SectionKey& key);
+    void     ClearGenSections();
 
     [[nodiscard]] uint64_t TotalSectionCount();
     [[nodiscard]] uint64_t TotalGenSectionCount();

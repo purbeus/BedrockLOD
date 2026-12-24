@@ -42,6 +42,8 @@ ID3D12Resource*            g_LastLoggedDepth     = nullptr;
 uint32_t                   g_LastLoggedW         = 0u;
 uint32_t                   g_LastLoggedH         = 0u;
 bool                       g_LoggedFirstSplice   = false;
+bool                       g_GbufSeenThisFrame   = false;
+bool                       g_HdrSeenThisFrame    = false;
 
 Microsoft::WRL::ComPtr<ID3D12CommandAllocator>    g_SpliceAlloc[3];
 Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> g_SpliceList[3];
@@ -192,9 +194,10 @@ void STDMETHODCALLTYPE HookOMSetRT(
                 d2.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                 d0.Width >= 640u && d0.Height >= 360u &&
                 dd.Width == d0.Width && dd.Height == d0.Height) {
-                g_OpaqueDepth = dsvRes;
-                g_TargetW     = static_cast<uint32_t>(d0.Width);
-                g_TargetH     = d0.Height;
+                g_OpaqueDepth       = dsvRes;
+                g_GbufSeenThisFrame = true;
+                g_TargetW           = static_cast<uint32_t>(d0.Width);
+                g_TargetH           = d0.Height;
             }
         }
         return;
@@ -202,13 +205,14 @@ void STDMETHODCALLTYPE HookOMSetRT(
 
     // 2. Lock g_DeferredHdr & g_FirstForwardHdrList ONLY when numRtvs == 1 (rejecting numRtvs==2 ItemInHandForwardPBR),
     //    RT0 == R11G11B10_FLOAT, matching MRT dims, and dsv == g_OpaqueDepth (rejecting handDepth ping-pong!).
-    if (numRtvs == 1u && g_OpaqueDepth != nullptr && dsvRes == g_OpaqueDepth) {
+    if (numRtvs == 1u && g_GbufSeenThisFrame && g_OpaqueDepth != nullptr && dsvRes == g_OpaqueDepth) {
         ID3D12Resource* r0 = lookupRtv(0u);
         if (r0) {
             const auto rd = r0->GetDesc();
             if (rd.Format == DXGI_FORMAT_R11G11B10_FLOAT &&
                 static_cast<uint32_t>(rd.Width) == g_TargetW && rd.Height == g_TargetH) {
-                g_DeferredHdr = r0;
+                g_DeferredHdr      = r0;
+                g_HdrSeenThisFrame = true;
                 if (g_FirstForwardHdrList == nullptr) {
                     g_FirstForwardHdrList = self;
                 }
@@ -245,7 +249,9 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
     {
         std::lock_guard<std::mutex> lk(g_Mutex);
         if (!g_Queue) g_Queue = self;
-        if (!g_SplicedThisFrame && numLists >= 16u && g_Device && g_DeferredHdr && g_OpaqueDepth && g_TargetW > 0u) {
+        if (!g_SplicedThisFrame && numLists >= 16u && g_Device &&
+            g_GbufSeenThisFrame && g_HdrSeenThisFrame &&
+            g_DeferredHdr && g_OpaqueDepth && g_TargetW > 0u) {
             // Locate exact command list where forward PBR begins on deferredHdr (right after VV CMD[70] SSR Composite)
             if (g_FirstForwardHdrList != nullptr) {
                 for (uint32_t i = 0u; i < numLists; ++i) {
@@ -335,6 +341,8 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
             }
             dev = g_Device; q = g_Queue;
             g_SplicedThisFrame    = false;
+            g_GbufSeenThisFrame   = false;
+            g_HdrSeenThisFrame    = false;
             g_FirstForwardHdrList = nullptr;
             g_HdrStateBeforeList.clear();
             g_DepthStateBeforeList.clear();
@@ -357,6 +365,7 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* self, UINT count, UI
         render::HorizonRenderer::Instance().OnBeforeResize();
         std::lock_guard<std::mutex> lk(g_Mutex);
         g_DeferredHdr = nullptr; g_OpaqueDepth = nullptr; g_FirstForwardHdrList = nullptr;
+        g_GbufSeenThisFrame = false; g_HdrSeenThisFrame = false;
         g_TargetW = 0u; g_TargetH = 0u;
         g_LastLoggedHdr = nullptr; g_LastLoggedDepth = nullptr; g_LastLoggedW = 0u; g_LastLoggedH = 0u;
     }
@@ -468,6 +477,24 @@ bool StandaloneD3D12Hook::Install() noexcept {
     if (dxgi)  ok |= HookOne(reinterpret_cast<void*>(::GetProcAddress(dxgi, "CreateDXGIFactory2")), reinterpret_cast<void*>(&HookCreateDXGIFactory2), reinterpret_cast<void**>(&g_OrigCreateFactory2));
     core::LogFormat("INFO", "[StandaloneD3D12Hook] Installed standalone Vibrant Visuals D3D12 hooks (ok=%d)", ok ? 1 : 0);
     return ok;
+}
+
+void StandaloneD3D12Hook::ResetTargets() noexcept {
+    if (g_SpliceFence && g_SpliceEvent && g_NextFenceVal > g_SpliceFence->GetCompletedValue()) {
+        g_SpliceFence->SetEventOnCompletion(g_NextFenceVal, g_SpliceEvent);
+        WaitForSingleObject(g_SpliceEvent, 500u);
+    }
+    std::lock_guard<std::mutex> lk(g_Mutex);
+    g_DeferredHdr         = nullptr;
+    g_OpaqueDepth         = nullptr;
+    g_FirstForwardHdrList = nullptr;
+    g_GbufSeenThisFrame   = false;
+    g_HdrSeenThisFrame    = false;
+    g_SplicedThisFrame    = false;
+    g_TargetW             = 0u;
+    g_TargetH             = 0u;
+    g_HdrStateBeforeList.clear();
+    g_DepthStateBeforeList.clear();
 }
 
 void StandaloneD3D12Hook::Uninstall() noexcept {

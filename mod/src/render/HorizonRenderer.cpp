@@ -85,8 +85,9 @@ bool HorizonRenderer::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue
     uint32_t usedMb = 0u, budgetMb = 0u;
     QueryDxgiVram(device, mDedicatedVramBytes, usedMb, budgetMb);
     const auto tier = core::SettingsManager::Instance().ResolveActiveVramTier(mDedicatedVramBytes, hostVramTierHint);
-    mLowVramTier    = (tier == core::VramTier::LowVram4GB);
-    mColorFmt       = mLowVramTier ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    mLowVramTier          = (tier == core::VramTier::LowVram4GB);
+    mAllocatedLowVramTier = mLowVramTier;
+    mColorFmt             = mLowVramTier ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     if (!EnsurePipelines(device) ||
         !mArena.Initialize(device, mLowVramTier) ||
@@ -155,28 +156,7 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
         return false;
     }
 
-    // Terrain PSO (Reverse-Z D32_FLOAT, GREATER_EQUAL, 2 MRTs: Color + R32F Linear Depth)
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC tp{};
-    tp.pRootSignature                = mGfxRootSig.Get();
-    tp.VS                            = { kLodTerrainVSDXIL, sizeof(kLodTerrainVSDXIL) };
-    tp.PS                            = { kLodTerrainPSDXIL, sizeof(kLodTerrainPSDXIL) };
-    tp.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    tp.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
-    tp.SampleMask                    = UINT_MAX;
-    tp.RasterizerState.FillMode      = D3D12_FILL_MODE_SOLID;
-    tp.RasterizerState.CullMode      = D3D12_CULL_MODE_BACK;
-    tp.RasterizerState.FrontCounterClockwise = TRUE; // RH outward winding (CCW in D3D12 screen space)
-    tp.RasterizerState.DepthClipEnable = TRUE;
-    tp.DepthStencilState.DepthEnable = TRUE;
-    tp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    tp.DepthStencilState.DepthFunc   = D3D12_COMPARISON_FUNC_GREATER_EQUAL; // Reverse-Z!
-    tp.PrimitiveTopologyType         = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    tp.NumRenderTargets              = 2u;
-    tp.RTVFormats[0]                 = mColorFmt;
-    tp.RTVFormats[1]                 = DXGI_FORMAT_R32_FLOAT;
-    tp.DSVFormat                     = DXGI_FORMAT_D32_FLOAT;
-    tp.SampleDesc.Count              = 1u;
-    if (FAILED(device->CreateGraphicsPipelineState(&tp, IID_PPV_ARGS(&mTerrainPso)))) {
+    if (!RecreateTerrainPso(device)) {
         return false;
     }
 
@@ -263,6 +243,99 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
     }
     const D3D12_RANGE emptyR{ 0u, 0u };
     return SUCCEEDED(mCbUpload->Map(0u, &emptyR, reinterpret_cast<void**>(&mMappedCb)));
+}
+
+bool HorizonRenderer::RecreateTerrainPso(ID3D12Device* device) noexcept {
+    if (!device || !mGfxRootSig) return false;
+    mTerrainPso.Reset();
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC tp{};
+    tp.pRootSignature                = mGfxRootSig.Get();
+    tp.VS                            = { kLodTerrainVSDXIL, sizeof(kLodTerrainVSDXIL) };
+    tp.PS                            = { kLodTerrainPSDXIL, sizeof(kLodTerrainPSDXIL) };
+    tp.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    tp.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
+    tp.SampleMask                    = UINT_MAX;
+    tp.RasterizerState.FillMode      = D3D12_FILL_MODE_SOLID;
+    tp.RasterizerState.CullMode      = D3D12_CULL_MODE_BACK;
+    tp.RasterizerState.FrontCounterClockwise = TRUE; // RH outward winding (CCW in D3D12 screen space)
+    tp.RasterizerState.DepthClipEnable = TRUE;
+    tp.DepthStencilState.DepthEnable = TRUE;
+    tp.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    tp.DepthStencilState.DepthFunc   = D3D12_COMPARISON_FUNC_GREATER_EQUAL; // Reverse-Z!
+    tp.PrimitiveTopologyType         = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    tp.NumRenderTargets              = 2u;
+    tp.RTVFormats[0]                 = mColorFmt;
+    tp.RTVFormats[1]                 = DXGI_FORMAT_R32_FLOAT;
+    tp.DSVFormat                     = DXGI_FORMAT_D32_FLOAT;
+    tp.SampleDesc.Count              = 1u;
+    return SUCCEEDED(device->CreateGraphicsPipelineState(&tp, IID_PPV_ARGS(&mTerrainPso)));
+}
+
+void HorizonRenderer::DrainQueueIdle() noexcept {
+    if (!mDevice || !mQueue) return;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    if (FAILED(mDevice->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || !fence) return;
+    HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) return;
+    if (SUCCEEDED(mQueue->Signal(fence.Get(), 1ull))) {
+        if (fence->GetCompletedValue() < 1ull) {
+            fence->SetEventOnCompletion(1ull, ev);
+            ::WaitForSingleObject(ev, 1000u);
+        }
+    }
+    ::CloseHandle(ev);
+}
+
+bool HorizonRenderer::ReallocateForTier(ID3D12Device* device, bool lowVram) noexcept {
+    if (!device) return false;
+    DrainQueueIdle();
+
+    mLodColor.Reset();
+    mLodLinearDepth.Reset();
+    mLodReverseZ.Reset();
+    mOutW = 0u;
+    mOutH = 0u;
+
+    mLowVramTier          = lowVram;
+    mAllocatedLowVramTier = lowVram;
+    mColorFmt             = lowVram ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    if (!RecreateTerrainPso(device)) {
+        core::LogError("[HorizonRenderer] ReallocateForTier: RecreateTerrainPso failed!");
+        return false;
+    }
+
+    mArena.Shutdown();
+    if (!mArena.Initialize(device, lowVram)) {
+        core::LogError("[HorizonRenderer] ReallocateForTier: LodGpuArena::Initialize failed!");
+        return false;
+    }
+
+    if (mHeightClipUpload && mMappedHeightClip) {
+        mHeightClipUpload->Unmap(0u, nullptr);
+        mMappedHeightClip = nullptr;
+    }
+    mShadowMap.Reset();
+    mHeightClipTex.Reset();
+    mHeightClipUpload.Reset();
+    if (!EnsureShadowAndClipmap(device, lowVram)) {
+        core::LogError("[HorizonRenderer] ReallocateForTier: EnsureShadowAndClipmap failed!");
+        return false;
+    }
+
+    mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
+    mShadowDirty          = true;
+    mShadowPendingUploads = 0u;
+    mHeightClipDirty      = true;
+
+    lod::LodManager::Instance().OnTierChanged(lowVram);
+    core::LogFormat("INFO", "[HorizonRenderer] Live VRAM tier switched -> %s (arena=%lluMB staging=%lluMB shadow=%ux%u fmt=%s)",
+                    lowVram ? "LowVram4GB" : "Desktop8GB+",
+                    static_cast<unsigned long long>(mArena.ArenaBytes() / (1024ull * 1024ull)),
+                    static_cast<unsigned long long>(mArena.StagingBytes() / (1024ull * 1024ull)),
+                    mShadowMapRes, mShadowMapRes,
+                    lowVram ? "R11G11B10F" : "RGBA16F");
+    return true;
 }
 
 bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram) noexcept {
@@ -588,13 +661,20 @@ bool HorizonRenderer::RecordLodPasses(
     if (!mInitialized) {
         if (!Initialize(device, mQueue, mHostVramTierHint)) return false;
     }
-    if (!mHasFrameIn || !EnsureRenderTargets(device, ctx.outputWidth, ctx.outputHeight)) {
+    if (!mHasFrameIn) {
+        return false;
+    }
+
+    const auto activeTier = core::SettingsManager::Instance().ResolveActiveVramTier(mDedicatedVramBytes, mFrameIn.vramTier);
+    const bool isLowTier  = (activeTier == core::VramTier::LowVram4GB);
+    if (isLowTier != mAllocatedLowVramTier) {
+        if (!ReallocateForTier(device, isLowTier)) return false;
+    }
+    if (!EnsureRenderTargets(device, ctx.outputWidth, ctx.outputHeight)) {
         return false;
     }
 
     ++mFrameCounter;
-    const auto activeTier = core::SettingsManager::Instance().ResolveActiveVramTier(mDedicatedVramBytes, mFrameIn.vramTier);
-    const bool isLowTier  = (activeTier == core::VramTier::LowVram4GB);
     const int  effLodCh   = core::SettingsManager::Instance().EffectiveLodChunks(cfg, activeTier);
     const float targetLodBlocks = static_cast<float>(effLodCh) * 16.0f;
 
@@ -615,7 +695,9 @@ bool HorizonRenderer::RecordLodPasses(
         mHeightClipDirty = true;
     }
 
-    lod::LodManager::Instance().UpdateCameraAndBudget(mFrameIn.cameraPos, nativeBlocks, targetLodBlocks, isLowTier);
+    // Extract horizontal camera forward vector (-Z_view row-major column 2 -> (-view[2], -view[10])) for view-cone priority
+    const float camFwdXZ[2]{ -mFrameIn.viewMatrix[2], -mFrameIn.viewMatrix[10] };
+    lod::LodManager::Instance().UpdateCameraAndBudget(mFrameIn.cameraPos, camFwdXZ, nativeBlocks, targetLodBlocks, isLowTier);
 
     // Consume pending world-switch / menu-exit arena purge before uploading or drawing any sections!
     if (mPendingArenaClear.exchange(false, std::memory_order_acq_rel) ||
@@ -629,7 +711,7 @@ bool HorizonRenderer::RecordLodPasses(
 
     // 1. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (< 0.5 ms budget)
     mArena.BeginFrame(mFrameCounter);
-    lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, isLowTier ? 6u : 12u);
+    lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, isLowTier ? 8u : 24u);
     for (const auto& up : mPendingUploadsScratch) {
         if (mArena.UploadSection(cmdList, up.key, up.quads, mFrameCounter)) {
             SplatSectionHeightmap(up.key, up.maxHeightMap);

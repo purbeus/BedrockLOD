@@ -22,6 +22,152 @@ inline int32_t FloorDivPow2(int32_t v, int shift) noexcept {
 inline int32_t FloorDiv4(int32_t v) noexcept { return FloorDivPow2(v, 2); }
 inline int32_t FloorDiv2(int32_t v) noexcept { return FloorDivPow2(v, 1); }
 
+inline int32_t FloorDivN(int32_t v, int32_t d) noexcept {
+    return (v >= 0) ? (v / d) : -(((-v) + (d - 1)) / d);
+}
+
+// Pure 64-bit spatial hash (splitmix64) for deterministic biome canopy placement
+inline uint64_t HashCell2D(uint64_t seed, int64_t cx, int64_t cz) noexcept {
+    uint64_t h = seed ^ (static_cast<uint64_t>(cx) * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(cz) * 0xBF58476D1CE4E5B9ull);
+    h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull;
+    h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
+    return h ^ (h >> 31u);
+}
+
+inline float ComputeViewWeightedDist(
+    float secCx, float secCz,
+    float camX,  float camZ,
+    float fwdX,  float fwdZ
+) noexcept {
+    const float dx = secCx - camX;
+    const float dz = secCz - camZ;
+    const float dist = std::hypot(dx, dz);
+    if (dist < 1e-3f) return 0.0f;
+    const float ndot = std::clamp((dx * fwdX + dz * fwdZ) / dist, -1.0f, 1.0f);
+    return dist * (1.35f - 0.55f * ndot); // Forward cone: 0.80x; behind camera: 1.90x
+}
+
+struct TreeBiomeProfile {
+    float    cellProb;     // Probability per tree-grid cell
+    uint8_t  minH, maxH;   // Canopy top offset above ground
+    uint8_t  thick;        // Canopy leaf thickness
+    uint8_t  radiusBlocks; // Canopy radius in blocks
+    uint8_t  r, g, b;      // Base canopy RGB
+    uint8_t  altR, altG, altB; // Secondary / snowy cap RGB
+    uint8_t  altProbPct;   // % chance of secondary tint (e.g. birch in oak forest, snow on spruce)
+};
+
+constexpr TreeBiomeProfile GetTreeBiomeProfile(uint8_t treeKind) noexcept {
+    switch (treeKind) {
+    case 1u:  return { 0.018f, 5u,  7u, 2u, 2u,  68u, 118u,  44u,  88u, 134u,  54u, 15u }; // Plains / Meadow (very sparse)
+    case 2u:  return { 0.340f, 5u,  7u, 3u, 2u,  58u, 108u,  36u,  94u, 138u,  62u, 22u }; // Forest / Flower Forest (oak + birch)
+    case 3u:  return { 0.300f, 5u,  8u, 3u, 2u,  94u, 138u,  64u, 112u, 152u,  78u, 20u }; // Birch Forest
+    case 4u:  return { 0.680f, 6u,  9u, 4u, 3u,  42u,  78u,  28u,  56u,  92u,  36u, 25u }; // Dark Forest (dense overlapping canopy)
+    case 5u:  return { 0.400f, 7u, 12u, 4u, 2u,  48u,  82u,  54u,  60u,  96u,  64u, 20u }; // Taiga / Old Growth Spruce
+    case 6u:  return { 0.640f, 8u, 16u, 5u, 3u,  46u, 126u,  32u,  66u, 148u,  42u, 25u }; // Jungle / Bamboo Jungle
+    case 7u:  return { 0.110f, 5u,  7u, 2u, 3u, 126u, 126u,  52u, 142u, 136u,  62u, 20u }; // Savanna (sparse flat acacia)
+    case 8u:  return { 0.260f, 5u,  8u, 3u, 3u, 244u, 167u, 193u, 250u, 194u, 212u, 35u }; // Cherry Grove (pastel pink!)
+    case 9u:  return { 0.340f, 5u,  8u, 3u, 3u,  72u,  94u,  48u,  58u,  80u,  44u, 25u }; // Swamp / Mangrove
+    case 10u: return { 0.620f, 6u,  9u, 4u, 3u, 122u, 128u, 118u, 108u, 114u, 106u, 30u }; // Pale Garden (desaturated pale oak)
+    case 11u: return { 0.380f, 7u, 11u, 4u, 2u,  54u,  86u,  64u, 218u, 232u, 240u, 35u }; // Snowy Taiga / Grove (frost-capped spruce)
+    default:  return { 0.0f,   0u,  0u, 0u, 0u,   0u,   0u,   0u,   0u,   0u,   0u,  0u };
+    }
+}
+
+struct SynthCanopyHit {
+    bool    active = false;
+    int32_t topY   = 0;
+    uint8_t thick  = 2u;
+    uint8_t r = 0u, g = 0u, b = 0u;
+};
+
+// Pure deterministic biome tree canopy synthesis for unexplored HostWorldGen LOD sections (DL0..DL3).
+SynthCanopyHit EvaluateDeterministicCanopy(
+    uint64_t worldSeed,
+    uint8_t  detailLevel,
+    int32_t  wx,
+    int32_t  wz,
+    int32_t  groundY,
+    uint8_t  treeKind
+) noexcept {
+    SynthCanopyHit out{};
+    if (treeKind == 0u || detailLevel > 3u) return out;
+    const TreeBiomeProfile prof = GetTreeBiomeProfile(treeKind);
+    if (prof.cellProb <= 0.0f) return out;
+
+    auto applyJitter = [](uint8_t baseC, uint64_t h, uint32_t shift) noexcept -> uint8_t {
+        const int delta = static_cast<int>((h >> shift) & 31u) - 16; // +-8% value variation
+        const int scaled = static_cast<int>(baseC) + (static_cast<int>(baseC) * delta) / 200;
+        return static_cast<uint8_t>(std::clamp(scaled, 12, 255));
+    };
+
+    if (detailLevel <= 1u) {
+        // DL0 (1 blk/col) & DL1 (2 blk/col): 3x3 neighborhood of deterministic tree cells with rounded crowns
+        const int32_t cellSpan = (detailLevel == 0u) ? 5 : 6;
+        const int32_t cx0 = FloorDivN(wx, cellSpan);
+        const int32_t cz0 = FloorDivN(wz, cellSpan);
+        const uint32_t thresh = static_cast<uint32_t>(prof.cellProb * 65535.0f);
+
+        for (int32_t dz = -1; dz <= 1; ++dz) {
+            for (int32_t dx = -1; dx <= 1; ++dx) {
+                const int32_t cx = cx0 + dx;
+                const int32_t cz = cz0 + dz;
+                const uint64_t h = HashCell2D(worldSeed, cx, cz);
+                if ((h & 0xFFFFu) >= thresh) continue;
+
+                const int32_t tx = cx * cellSpan + static_cast<int32_t>((h >> 16u) % static_cast<uint64_t>(cellSpan));
+                const int32_t tz = cz * cellSpan + static_cast<int32_t>((h >> 24u) % static_cast<uint64_t>(cellSpan));
+                const int32_t ox = wx - tx;
+                const int32_t oz = wz - tz;
+                const int32_t r  = static_cast<int32_t>(prof.radiusBlocks) + ((detailLevel == 1u) ? 1 : 0);
+                const int32_t d2 = ox * ox + oz * oz;
+                if (d2 > r * r) continue;
+
+                const uint32_t spanH = std::max<uint32_t>(1u, static_cast<uint32_t>(prof.maxH - prof.minH + 1u));
+                const int32_t  treeH = static_cast<int32_t>(prof.minH) + static_cast<int32_t>((h >> 32u) % spanH);
+                const int32_t  domeDrop = (treeKind == 5u || treeKind == 11u) ? ((d2 + 1) / 2) : (d2 / 3);
+                const int32_t  candTop  = groundY + std::max(2, treeH - domeDrop);
+                if (!out.active || candTop > out.topY) {
+                    const bool useAlt = (((h >> 40u) % 100u) < prof.altProbPct) ||
+                                        (treeKind == 11u && d2 <= 1); // Frost peak on snowy spruce
+                    const uint8_t br = useAlt ? prof.altR : prof.r;
+                    const uint8_t bg = useAlt ? prof.altG : prof.g;
+                    const uint8_t bb = useAlt ? prof.altB : prof.b;
+                    out.active = true;
+                    out.topY   = candTop;
+                    out.thick  = prof.thick;
+                    out.r      = applyJitter(br, h, 48u);
+                    out.g      = applyJitter(bg, h, 52u);
+                    out.b      = applyJitter(bb, h, 56u);
+                }
+            }
+        }
+        return out;
+    }
+
+    // DL2 (4 blk/col) & DL3 (8 blk/col): macro canopy blobs so distant forest hills read as textured tree cover
+    const int32_t step = 1 << detailLevel;
+    const int32_t cx   = FloorDivN(wx, step);
+    const int32_t cz   = FloorDivN(wz, step);
+    const uint64_t h   = HashCell2D(worldSeed ^ 0x517CC1B727220A95ull, cx, cz);
+    const float macroProb = std::min(0.92f, prof.cellProb * 1.25f);
+    if ((h & 0xFFFFu) < static_cast<uint32_t>(macroProb * 65535.0f)) {
+        const uint32_t spanH = std::max<uint32_t>(1u, static_cast<uint32_t>(prof.maxH - prof.minH + 1u));
+        const int32_t  treeH = static_cast<int32_t>(prof.minH) + static_cast<int32_t>((h >> 24u) % spanH);
+        const bool useAlt = (((h >> 36u) % 100u) < prof.altProbPct);
+        const uint8_t br = useAlt ? prof.altR : prof.r;
+        const uint8_t bg = useAlt ? prof.altG : prof.g;
+        const uint8_t bb = useAlt ? prof.altB : prof.b;
+        out.active = true;
+        out.topY   = groundY + std::max(3, treeH - 1);
+        out.thick  = static_cast<uint8_t>(std::min<int32_t>(6, std::max<int32_t>(3, treeH - 2)));
+        out.r      = applyJitter(br, h, 44u);
+        out.g      = applyJitter(bg, h, 48u);
+        out.b      = applyJitter(bb, h, 52u);
+    }
+    return out;
+}
+
 const BedrockHostApiV1* QueryHostApi() noexcept {
     static std::atomic<const BedrockHostApiV1*> sCached{ nullptr };
     static std::atomic<bool>                    sResolved{ false };
@@ -93,14 +239,19 @@ void ExpandCoarseSamplesTo64x64(
 void BuildSectionFromHostSamples(
     const SectionKey&                 key,
     const BedrockHostTerrainSampleV1* samples,
+    uint64_t                          worldSeed,
     LodSection&                       outSec
 ) noexcept {
     outSec = {};
     outSec.key = key;
-    outSec.spans.reserve(kSectionColumns * 2u);
+    outSec.spans.reserve(kSectionColumns * 3u);
+
+    const int32_t step    = 1 << key.detailLevel;
+    const int32_t originX = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+    const int32_t originZ = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
 
     // IMPORTANT: Push spans TOP-DOWN (matching ColumnBuilder.cpp) so spans[0] is always the topmost
-    // surface and LodMesher's 2D greedy rectangle merger compresses dry-land & water surfaces cleanly.
+    // surface and LodMesher's 2D greedy rectangle merger compresses dry-land, canopy & water surfaces cleanly.
     for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
         for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
             const uint32_t col = z * kSectionGridDim + x;
@@ -132,13 +283,39 @@ void BuildSectionFromHostSamples(
                 ));
                 outSec.maxHeightMap[col] = static_cast<uint16_t>(std::clamp(seaY - kWorldMinY, 0, 1023));
             } else {
-                // Topmost dry surface cap FIRST, subsurface solid cliff skirt SECOND
+                // Check local slope so sheer cliffs stay rocky instead of growing trees
+                int32_t maxSlope = 0;
+                if (x > 0u) maxSlope = std::max(maxSlope, std::abs(static_cast<int32_t>(samples[col - 1u].surfaceY) - surfY));
+                if (x + 1u < kSectionGridDim) maxSlope = std::max(maxSlope, std::abs(static_cast<int32_t>(samples[col + 1u].surfaceY) - surfY));
+                if (z > 0u) maxSlope = std::max(maxSlope, std::abs(static_cast<int32_t>(samples[col - kSectionGridDim].surfaceY) - surfY));
+                if (z + 1u < kSectionGridDim) maxSlope = std::max(maxSlope, std::abs(static_cast<int32_t>(samples[col + kSectionGridDim].surfaceY) - surfY));
+
+                int32_t topYForHeightmap = surfY;
+                const uint8_t treeKind = static_cast<uint8_t>((s.flags >> 4u) & 0x0Fu);
+                if (treeKind != 0u && (s.flags & BEDROCK_SAMPLE_FLAG_FLAT) == 0u && maxSlope <= (3 * step)) {
+                    const int32_t wx = originX + static_cast<int32_t>(x) * step;
+                    const int32_t wz = originZ + static_cast<int32_t>(z) * step;
+                    const SynthCanopyHit tree = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, surfY, treeKind);
+                    if (tree.active && tree.topY > surfY + 1) {
+                        const int32_t clampedTop = std::min(tree.topY, 384);
+                        const uint32_t canopyH   = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(tree.thick), 1, clampedTop - surfY));
+                        outSec.spans.push_back(ColumnSpan::Make(
+                            clampedTop, canopyH, 15u, 0u,
+                            static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
+                            tree.r, tree.g, tree.b, 0u
+                        ));
+                        topYForHeightmap = clampedTop;
+                    }
+                }
+
+                // Dry surface cap, then subsurface solid cliff skirt underneath
                 const int32_t skirtBot = ((s.flags & BEDROCK_SAMPLE_FLAG_FLAT) != 0u)
                     ? kWorldMinY
                     : std::max(kWorldMinY, std::min(surfY - 14, seaY - 12));
                 const int32_t totalH = std::max(1, surfY - skirtBot + 1);
+                const uint8_t groundSky = (topYForHeightmap > surfY) ? 10u : 15u;
                 outSec.spans.push_back(ColumnSpan::Make(
-                    surfY, static_cast<uint32_t>(std::min(totalH, 2)), 15u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                    surfY, static_cast<uint32_t>(std::min(totalH, 2)), groundSky, 0u, static_cast<uint8_t>(kSpanFlagSolid),
                     r, g, b, (s.surfaceClass == BEDROCK_SURFACE_GRASS) ? 2u : 0u
                 ));
                 if (totalH > 2) {
@@ -146,11 +323,11 @@ void BuildSectionFromHostSamples(
                     const uint8_t sg = static_cast<uint8_t>((static_cast<uint32_t>(g) * 55u + 112u * 45u) / 100u);
                     const uint8_t sb = static_cast<uint8_t>((static_cast<uint32_t>(b) * 55u + 108u * 45u) / 100u);
                     outSec.spans.push_back(ColumnSpan::Make(
-                        surfY - 2, static_cast<uint32_t>(totalH - 2), 11u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                        surfY - 2, static_cast<uint32_t>(totalH - 2), 10u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
                         sr, sg, sb, 1u
                     ));
                 }
-                outSec.maxHeightMap[col] = static_cast<uint16_t>(std::clamp(surfY - kWorldMinY, 0, 1023));
+                outSec.maxHeightMap[col] = static_cast<uint16_t>(std::clamp(topYForHeightmap - kWorldMinY, 0, 1023));
             }
         }
     }
@@ -182,6 +359,9 @@ void LodManager::Start(bool lowVramTier) noexcept {
 
     const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
     const uint32_t workerCount = std::clamp(hw / 2u, 1u, 4u);
+    const uint32_t genPoolMax  = std::clamp(hw / 3u, 2u, 4u);
+    mAllowedGenWorkers.store(lowVramTier ? 2u : genPoolMax, std::memory_order_release);
+
     mWorkers.reserve(workerCount);
     for (uint32_t i = 0u; i < workerCount; ++i) {
         mWorkers.emplace_back([this]() {
@@ -189,10 +369,13 @@ void LodManager::Start(bool lowVramTier) noexcept {
             WorkerLoop();
         });
     }
-    mHostGenThread = std::thread([this]() {
-        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        HostGenLoop();
-    });
+    mHostGenThreads.reserve(genPoolMax);
+    for (uint32_t i = 0u; i < genPoolMax; ++i) {
+        mHostGenThreads.emplace_back([this, i]() {
+            ::SetThreadPriority(::GetCurrentThread(), mLowVramTier.load(std::memory_order_relaxed) ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+            HostGenLoop(i);
+        });
+    }
     mSeederThread = std::thread([this]() {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         SeederLoop();
@@ -201,6 +384,9 @@ void LodManager::Start(bool lowVramTier) noexcept {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         WorldPollerLoop();
     });
+    core::LogFormat("INFO", "[LodManager] Started workers=%u hostGenPool=%u (active=%u tier=%s)",
+                    workerCount, genPoolMax, mAllowedGenWorkers.load(std::memory_order_relaxed),
+                    lowVramTier ? "LowVram4GB" : "Desktop8GB+");
 }
 
 void LodManager::Stop() noexcept {
@@ -211,10 +397,35 @@ void LodManager::Stop() noexcept {
         if (th.joinable()) th.join();
     }
     mWorkers.clear();
-    if (mHostGenThread.joinable()) mHostGenThread.join();
+    for (auto& th : mHostGenThreads) {
+        if (th.joinable()) th.join();
+    }
+    mHostGenThreads.clear();
     if (mPollerThread.joinable()) mPollerThread.join();
     if (mSeederThread.joinable()) mSeederThread.join();
+    {
+        std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+        FlushPendingGenWritesLocked(true);
+    }
     mDatabase.Close();
+}
+
+void LodManager::OnTierChanged(bool lowVramTier) noexcept {
+    const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
+    const uint32_t genPoolMax = std::clamp(hw / 3u, 2u, 4u);
+    mLowVramTier.store(lowVramTier, std::memory_order_release);
+    mAllowedGenWorkers.store(lowVramTier ? 2u : genPoolMax, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mStateMutex);
+        mInFlightKeys.clear();
+        mLoadQueue.clear();
+        mReadyUploads.clear();
+        mDbQueueDepth.store(0u, std::memory_order_relaxed);
+        mLastRingCx = 0x7FFFFFFF;
+        mLastRingCz = 0x7FFFFFFF;
+    }
+    mWorkerCv.notify_all();
+    mHostGenCv.notify_all();
 }
 
 bool LodManager::EnsureDatabaseOpenForDim(int32_t dimId) {
@@ -238,6 +449,10 @@ BedrockHostWorldMetaV1 LodManager::HostWorldMeta() const noexcept {
 }
 
 void LodManager::ClearGeneratedCache() noexcept {
+    {
+        std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+        mPendingGenDbWrites.clear();
+    }
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
         mDatabase.ClearGenSections();
@@ -305,6 +520,10 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
         }
     }
     if (switched) {
+        {
+            std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+            mPendingGenDbWrites.clear();
+        }
         core::LogFormat("INFO", "[LodManager] World switched: \"%s\" (%s) -> \"%s\" (%s) [locked=%d method=%s]",
                         oldName.c_str(), oldKey.c_str(),
                         detected.worldName.c_str(), detected.worldKey.c_str(),
@@ -410,6 +629,10 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
     mPendingArenaClear.store(true, std::memory_order_release);
     mForceWorldPoll.store(true, std::memory_order_release);
     {
+        std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+        mPendingGenDbWrites.clear();
+    }
+    {
         std::lock_guard<std::mutex> lk(mStateMutex);
         mDatabase.Close();
         mDbOpenDim = -999;
@@ -473,7 +696,8 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
                 const float dist = std::hypot(cxW - camPos[0], czW - camPos[2]);
                 if (dist + static_cast<float>(secBlocks) * 0.72f < rInner) continue;
                 if (dist - static_cast<float>(secBlocks) * 0.72f > rOuter) continue;
-                ringCands.push_back(RingCand{ dist, SectionKey{ dl, cSx + dx, cSz + dz } });
+                const float effDist = ComputeViewWeightedDist(cxW, czW, camPos[0], camPos[2], mCamFwdXZ[0], mCamFwdXZ[1]);
+                ringCands.push_back(RingCand{ effDist, SectionKey{ dl, cSx + dx, cSz + dz } });
             }
         }
 
@@ -498,6 +722,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
 
 void LodManager::UpdateCameraAndBudget(
     const float camPos[3],
+    const float camFwdXZ[2],
     float       nativeRenderDistBlocks,
     float       targetLodDistBlocks,
     bool        lowVramTier
@@ -515,6 +740,13 @@ void LodManager::UpdateCameraAndBudget(
         mCamPos[0]       = camPos[0];
         mCamPos[1]       = camPos[1];
         mCamPos[2]       = camPos[2];
+        if (camFwdXZ != nullptr) {
+            const float fl = std::hypot(camFwdXZ[0], camFwdXZ[1]);
+            if (fl > 1e-4f) {
+                mCamFwdXZ[0] = camFwdXZ[0] / fl;
+                mCamFwdXZ[1] = camFwdXZ[1] / fl;
+            }
+        }
         mNativeBlocks    = nativeRenderDistBlocks;
         mTargetLodBlocks = targetLodDistBlocks;
         if (mActiveWorld.worldKey.empty()) return;
@@ -774,51 +1006,87 @@ void LodManager::WorkerLoop() {
     }
 }
 
-void LodManager::HostGenLoop() {
-    // Dedicated single-thread HostWorldGen loop (THREAD_PRIORITY_BELOW_NORMAL):
-    // Always selects nearest queued section to camera, uses multi-res coarse sampling on DL2..DL5
-    // (4x faster on DL2/3, 16x faster on DL4/5), saves to gen_sections, meshes, and queues GPU upload.
+void LodManager::FlushPendingGenWritesLocked(bool force) noexcept {
+    if (mPendingGenDbWrites.empty()) return;
+    const uint64_t nowMs = ::GetTickCount64();
+    if (!force && mPendingGenDbWrites.size() < 12u && (nowMs - mLastGenFlushMs) < 250ull) return;
+    const auto cfg = core::SettingsManager::Instance().Snapshot();
+    const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
+    const uint64_t capMb = (cfg.hostGenCacheCapMb > 0)
+        ? static_cast<uint64_t>(cfg.hostGenCacheCapMb)
+        : (lowVram ? 128ull : 512ull);
+    std::vector<LodSection> batch;
+    batch.swap(mPendingGenDbWrites);
+    mLastGenFlushMs = nowMs;
+    if (mDatabase.PutGenSectionsBatch(batch, capMb * 1024ull * 1024ull) > 0u) {
+        mCachedGenSectionCount.store(static_cast<uint32_t>(mDatabase.TotalGenSectionCount()), std::memory_order_relaxed);
+    }
+}
+
+void LodManager::HostGenLoop(uint32_t workerIndex) {
+    // Multi-threaded lock-free HostWorldGen pool:
+    //   - Desktop8GB+: 2..4 threads @ THREAD_PRIORITY_BELOW_NORMAL (0 Sleep per section!)
+    //   - LowVram4GB : 2 threads @ THREAD_PRIORITY_LOWEST (Sleep(1) every 8 sections)
+    //   - View-cone weighted priority: sections in front of the camera pop in 2x-3x faster.
+    //   - Multi-res strides: DL0=64(quart-dedup 16x16), DL1..DL3=16x16, DL4..DL5=8x8 (<=256 lock-free queries/section!).
     uint32_t genCounter = 0u;
     std::vector<BedrockHostTerrainSampleV1> coarseBuf;
     std::vector<BedrockHostTerrainSampleV1> full64(kSectionColumns);
 
     while (mRunning.load(std::memory_order_acquire)) {
+        if (workerIndex >= mAllowedGenWorkers.load(std::memory_order_acquire)) {
+            ::Sleep(150u);
+            continue;
+        }
+        const bool lowVramNow = mLowVramTier.load(std::memory_order_relaxed);
+        ::SetThreadPriority(::GetCurrentThread(), lowVramNow ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+
         SectionKey key{};
-        int32_t dimId = 0;
+        int32_t  dimId      = 0;
         uint32_t startEpoch = 0u;
+        uint64_t worldSeed  = 0ull;
         {
             std::unique_lock<std::mutex> ulk(mHostGenMutex);
-            mHostGenCv.wait_for(ulk, std::chrono::milliseconds(120), [&]() {
+            mHostGenCv.wait_for(ulk, std::chrono::milliseconds(100), [&]() {
                 if (!mRunning.load(std::memory_order_acquire)) return true;
+                if (workerIndex >= mAllowedGenWorkers.load(std::memory_order_acquire)) return true;
                 std::lock_guard<std::mutex> slk(mStateMutex);
                 return !mHostGenQueue.empty();
             });
         }
         if (!mRunning.load(std::memory_order_acquire)) break;
+        if (workerIndex >= mAllowedGenWorkers.load(std::memory_order_acquire)) continue;
 
         {
             std::lock_guard<std::mutex> slk(mStateMutex);
-            if (mHostGenQueue.empty()) continue;
-            // Pick nearest-to-camera section in O(N) (guarantees concentric 360-degree fill even during flight)
+            if (mHostGenQueue.empty()) {
+                std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+                FlushPendingGenWritesLocked(true);
+                continue;
+            }
+            // Pick lowest view-cone weighted distance (front-of-camera first, concentric radial fill)
             const float camX = mCamPos[0];
             const float camZ = mCamPos[2];
-            size_t bestIdx = 0u;
-            float  bestDist2 = 1e30f;
+            const float fwdX = mCamFwdXZ[0];
+            const float fwdZ = mCamFwdXZ[1];
+            size_t bestIdx   = 0u;
+            float  bestScore = 1e30f;
             for (size_t i = 0u; i < mHostGenQueue.size(); ++i) {
                 const auto& k = mHostGenQueue[i];
                 const float secB = static_cast<float>(kSectionGridDim << k.detailLevel);
-                const float dx = (static_cast<float>(k.secX) + 0.5f) * secB - camX;
-                const float dz = (static_cast<float>(k.secZ) + 0.5f) * secB - camZ;
-                const float d2 = dx * dx + dz * dz;
-                if (d2 < bestDist2) { bestDist2 = d2; bestIdx = i; }
+                const float cxW  = (static_cast<float>(k.secX) + 0.5f) * secB;
+                const float czW  = (static_cast<float>(k.secZ) + 0.5f) * secB;
+                const float sc   = ComputeViewWeightedDist(cxW, czW, camX, camZ, fwdX, fwdZ);
+                if (sc < bestScore) { bestScore = sc; bestIdx = i; }
             }
             key = mHostGenQueue[bestIdx];
             mHostGenQueue[bestIdx] = mHostGenQueue.back();
             mHostGenQueue.pop_back();
             mHostGenQueuedKeys.erase(key);
             mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
-            dimId = mActiveDimId.load(std::memory_order_relaxed);
+            dimId      = mActiveDimId.load(std::memory_order_relaxed);
             startEpoch = mWorldEpoch.load(std::memory_order_acquire);
+            worldSeed  = static_cast<uint64_t>(mHostMeta.randomSeed);
             if (mActiveWorld.worldKey.empty() || !EnsureDatabaseOpenForDim(dimId)) continue;
         }
 
@@ -830,11 +1098,11 @@ void LodManager::HostGenLoop() {
         const BedrockHostApiV1* hostApi = QueryHostApi();
         if (hostApi == nullptr || hostApi->SampleTerrainGrid == nullptr) continue;
 
-        // Multi-res coarse sampling for distant rings:
-        //   DL0..DL1: 64x64 (quart-deduped to 16x16 / 32x32 inside BedrockInjector.dll)
-        //   DL2..DL3: 32x32 (4x faster, bilinear height + nearest biome expansion to 64x64)
-        //   DL4..DL5: 16x16 (16x faster, bilinear height + nearest biome expansion to 64x64)
-        const uint32_t coarseDim  = (key.detailLevel >= 4u) ? 16u : ((key.detailLevel >= 2u) ? 32u : kSectionGridDim);
+        // Multi-res coarse sampling (<= 256 lock-free Mojang queries per section across ALL detail levels!):
+        //   DL0     : 64x64 (quart-deduped to 16x16 = 256 queries inside BedrockInjector.dll)
+        //   DL1..DL3: 16x16 (256 queries, 4x faster on DL1..DL3!)
+        //   DL4..DL5:  8x8  ( 64 queries, 4x faster on DL4..DL5!)
+        const uint32_t coarseDim  = (key.detailLevel == 0u) ? kSectionGridDim : ((key.detailLevel <= 3u) ? 16u : 8u);
         const uint32_t stepBlocks = (kSectionGridDim << key.detailLevel) / coarseDim;
         const int32_t  originX    = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
         const int32_t  originZ    = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
@@ -848,17 +1116,10 @@ void LodManager::HostGenLoop() {
         ExpandCoarseSamplesTo64x64(coarseBuf.data(), coarseDim, full64.data());
 
         LodSection sec{};
-        BuildSectionFromHostSamples(key, full64.data(), sec);
+        BuildSectionFromHostSamples(key, full64.data(), worldSeed, sec);
         if (sec.Empty()) continue;
 
-        const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
-        const uint64_t capMb = (cfg.hostGenCacheCapMb > 0)
-            ? static_cast<uint64_t>(cfg.hostGenCacheCapMb)
-            : (lowVram ? 128ull : 512ull);
-        if (mDatabase.PutGenSection(sec, capMb * 1024ull * 1024ull)) {
-            mCachedGenSectionCount.fetch_add(1u, std::memory_order_relaxed);
-        }
-
+        // Greedy mesh immediately for fast GPU upload, then enqueue batched SQLite persistence
         SectionMeshResult mesh{};
         LodMesher::BuildSectionMesh(sec, mesh);
         if (!mesh.opaqueQuads.empty() || !mesh.waterQuads.empty()) {
@@ -871,7 +1132,7 @@ void LodManager::HostGenLoop() {
 
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
-                const size_t maxReady = lowVram ? 64u : 256u;
+                const size_t maxReady = lowVramNow ? 64u : 256u;
                 if (mReadyUploads.size() < maxReady) {
                     mInFlightKeys.insert(key);
                     mReadyUploads.push_back(std::move(up));
@@ -879,9 +1140,15 @@ void LodManager::HostGenLoop() {
             }
         }
 
-        // Gentle pacing: yield briefly every 4 sections (1ms desktop, 2ms LowVram4GB) so Minecraft stays hitch-free
-        if ((++genCounter & 3u) == 0u) {
-            ::Sleep(lowVram ? 2u : 1u);
+        // Batched SQLite WAL persistence (flushes every 12 sections or 250ms, never serializing workers per section!)
+        if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+            std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+            mPendingGenDbWrites.push_back(std::move(sec));
+            FlushPendingGenWritesLocked(false);
+        }
+
+        if (lowVramNow && ((++genCounter & 7u) == 0u)) {
+            ::Sleep(1u); // Preserve RTX 3050 4GB laptop CPU/thermal headroom
         }
     }
 }
