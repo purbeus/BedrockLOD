@@ -68,29 +68,27 @@ struct ThreadBlockCache {
         std::vector<uint8_t> decomp;
         uint64_t             lruTick  = 0ull;
     };
-    static constexpr size_t kSlots = 16u;
+    static constexpr size_t kSlots = 64u;
     Entry        entries[kSlots]{};
     uint64_t     tick = 0ull;
-    uint32_t     openFileIdx = 0xFFFFFFFFu;
-    std::wstring openPath;
-    HANDLE       openHandle = INVALID_HANDLE_VALUE;
+    std::wstring worldRoot;
+    std::unordered_map<uint32_t, HANDLE> handles;
 
-    ~ThreadBlockCache() {
-        if (openHandle != INVALID_HANDLE_VALUE) { ::CloseHandle(openHandle); openHandle = INVALID_HANDLE_VALUE; }
+    void ClearHandles() {
+        for (auto& [_, h] : handles) {
+            if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+        }
+        handles.clear();
+        for (auto& e : entries) { e.tag = 0xFFFFFFFFFFFFFFFFull; e.decomp.clear(); }
     }
 
+    ~ThreadBlockCache() { ClearHandles(); }
+
     const std::vector<uint8_t>* GetDecompressedBlock(uint32_t fileIdx, const std::filesystem::path& path, uint64_t blockOff, uint32_t blockSz) {
-        const std::wstring wpath = path.wstring();
-        if (openPath != wpath) {
-            if (openHandle != INVALID_HANDLE_VALUE) { ::CloseHandle(openHandle); openHandle = INVALID_HANDLE_VALUE; }
-            for (auto& e : entries) { e.tag = 0xFFFFFFFFFFFFFFFFull; e.decomp.clear(); }
-            openPath = wpath;
-            openFileIdx = fileIdx;
-            openHandle = ::CreateFileW(
-                path.c_str(), GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
-            );
+        const std::wstring dirW = path.parent_path().wstring();
+        if (worldRoot != dirW) {
+            ClearHandles();
+            worldRoot = dirW;
         }
         const uint64_t tag = (static_cast<uint64_t>(fileIdx) << 40u) ^ blockOff;
         for (size_t i = 0u; i < kSlots; ++i) {
@@ -99,8 +97,25 @@ struct ThreadBlockCache {
                 return &entries[i].decomp;
             }
         }
+        HANDLE h = INVALID_HANDLE_VALUE;
+        auto hit = handles.find(fileIdx);
+        if (hit != handles.end()) {
+            h = hit->second;
+        } else {
+            if (handles.size() >= 64u) {
+                auto first = handles.begin();
+                if (first->second != INVALID_HANDLE_VALUE) ::CloseHandle(first->second);
+                handles.erase(first);
+            }
+            h = ::CreateFileW(
+                path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+            );
+            handles[fileIdx] = h;
+        }
         std::vector<uint8_t> rawBlock;
-        if (!ReadFileRangeWithHandle(openHandle, blockOff, blockSz + 5u, rawBlock)) return nullptr;
+        if (!ReadFileRangeWithHandle(h, blockOff, blockSz + 5u, rawBlock)) return nullptr;
         size_t victim = 0u;
         for (size_t i = 1u; i < kSlots; ++i) {
             if (entries[i].lruTick < entries[victim].lruTick) victim = i;

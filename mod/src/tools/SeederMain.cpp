@@ -142,6 +142,7 @@ int main(int argc, char** argv) {
     std::printf("[BedrockLOD-Seeder] World=\"%s\" Key=%s | SST=%u WAL=%u | ChunkKeys=%u FinalizedChunks=%zu (%.1f ms)\n",
                 st.worldName.c_str(), st.worldKey.c_str(), st.liveSstFiles, st.walFiles,
                 st.totalChunkKeys, reader.DiscoveredChunks().size(), idxMs);
+    std::fflush(stdout);
 
     // Group decoded ChunkColumns16x16 by (dim, secX, secZ)
     struct SecCoord {
@@ -181,6 +182,7 @@ int main(int argc, char** argv) {
     const double decMs = std::chrono::duration<double, std::milli>(tDec - tIdx).count();
     std::printf("[BedrockLOD-Seeder] Decoded %u chunks (%llu subchunks) into %zu DL0 sections (%.1f ms)\n",
                 decoded, static_cast<unsigned long long>(totalSubChunks), buckets.size(), decMs);
+    std::fflush(stdout);
 
     // Assemble DL 0 -> hierarchical DL 1..6 and write per-dimension SQLite WAL databases
     for (int32_t dim = 0; dim <= 2; ++dim) {
@@ -209,7 +211,7 @@ int main(int argc, char** argv) {
         uint64_t totalWritten   = 0ull;
         for (uint8_t dl = 0u; dl <= bedrocklod::lod::kMaxDetailLevel && !curLevel.empty(); ++dl) {
             std::vector<bedrocklod::lod::LodSection> batch;
-            batch.reserve(curLevel.size());
+            batch.reserve(256u);
             for (auto& [k, sec] : curLevel) {
                 if (dl == 0u && dimQuadsSample == 0u) {
                     bedrocklod::lod::SectionMeshResult mr{};
@@ -217,13 +219,25 @@ int main(int argc, char** argv) {
                     dimQuadsSample = mr.opaqueQuads.size() + mr.waterQuads.size();
                 }
                 batch.push_back(sec);
+                if (batch.size() >= 256u) {
+                    if (!db.PutSectionsBatch(batch)) {
+                        std::fprintf(stderr, "[BedrockLOD-Seeder] SQLite batch write failed at dim=%d DL=%u\n", dim, dl);
+                        return 4;
+                    }
+                    totalWritten += batch.size();
+                    batch.clear();
+                }
             }
-            if (!db.PutSectionsBatch(batch)) {
-                std::fprintf(stderr, "[BedrockLOD-Seeder] SQLite batch write failed at dim=%d DL=%u\n", dim, dl);
-                return 4;
+            if (!batch.empty()) {
+                if (!db.PutSectionsBatch(batch)) {
+                    std::fprintf(stderr, "[BedrockLOD-Seeder] SQLite batch write failed at dim=%d DL=%u\n", dim, dl);
+                    return 4;
+                }
+                totalWritten += batch.size();
+                batch.clear();
             }
-            totalWritten += batch.size();
-            std::printf("  dim=%d DL%u: %zu sections stored\n", dim, dl, batch.size());
+            std::printf("  dim=%d DL%u: %zu sections stored\n", dim, dl, curLevel.size());
+            std::fflush(stdout);
 
             if (dl == bedrocklod::lod::kMaxDetailLevel) break;
 
