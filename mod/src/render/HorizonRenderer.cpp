@@ -417,14 +417,16 @@ void HorizonRenderer::UpdateFrameInput(const BedrockLodFrameInputV1& input) noex
     if (returningFromIdle) {
         if (input.dimensionId >= 0 && input.dimensionId != lod::LodManager::Instance().ActiveDimensionId()) {
             lod::LodManager::Instance().OnWorldOrDimensionChanged(input.dimensionId);
-        } else {
-            lod::LodManager::Instance().CheckAndSyncActiveWorld(true);
         }
+        lod::LodManager::Instance().MarkInWorldActive(true);
     } else if (prevDim >= 0 && input.dimensionId >= 0 && prevDim != input.dimensionId) {
         OnWorldReset(input.dimensionId);
-        std::lock_guard<std::mutex> lock(mMutex);
-        mFrameIn    = input;
-        mHasFrameIn = true;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mFrameIn    = input;
+            mHasFrameIn = true;
+        }
+        lod::LodManager::Instance().MarkInWorldActive(true);
     }
 }
 
@@ -850,6 +852,10 @@ bool HorizonRenderer::RecordLodPasses(
     tel.interopWithVibrantPt  = vibrantPtInterop;
     tel.shadowMapUpdatedFrame = needShadowUpdate;
     tel.activeDimensionId     = mFrameIn.dimensionId;
+    tel.mrtW                  = ctx.outputWidth;
+    tel.mrtH                  = ctx.outputHeight;
+    tel.swapW                 = mSwapW.load(std::memory_order_relaxed);
+    tel.swapH                 = mSwapH.load(std::memory_order_relaxed);
     core::SettingsManager::Instance().SetTelemetry(tel);
 
     const uint64_t nowMs = ::GetTickCount64();
@@ -969,12 +975,19 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     auto tel = core::SettingsManager::Instance().Telemetry();
     bool changed = false;
 
-    char hdrBuf[192]{};
+    char hdrBuf[224]{};
     std::snprintf(hdrBuf, sizeof(hdrBuf), "Mode: %s  |  Tier: %s  |  Dim: %d",
                   tel.interopWithVibrantPt ? "VibrantPT C-ABI Interop" : "Standalone Vibrant Visuals",
                   tel.vramTier ? "LowVram4GB (RTX 3050)" : "Desktop 8GB+",
                   tel.activeDimensionId);
     ui->TextColored(0.45f, 0.85f, 1.0f, 1.0f, hdrBuf);
+    if (!tel.interopWithVibrantPt && tel.swapW > 0u && tel.mrtW > 0u && (tel.mrtW < tel.swapW || tel.mrtH < tel.swapH)) {
+        char resWarn[224]{};
+        std::snprintf(resWarn, sizeof(resWarn),
+                      "Output: %ux%u -> %ux%u (Set Bedrock VV Resolution to 100%% for Native %s)",
+                      tel.mrtW, tel.mrtH, tel.swapW, tel.swapH, (tel.swapH >= 2160u) ? "4K" : "Resolution");
+        ui->TextColored(1.0f, 0.78f, 0.25f, 1.0f, resWarn);
+    }
 
     char vramBuf[160]{};
     std::snprintf(vramBuf, sizeof(vramBuf), "BedrockLOD VRAM: %u / %u MB  |  DXGI Local: %u / %u MB",

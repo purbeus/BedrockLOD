@@ -18,3 +18,4 @@ out/
 *.sqlite-shm
 build/generated/
 docs/audits/
+tools/collect_audit.py

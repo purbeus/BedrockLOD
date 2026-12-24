@@ -45,6 +45,10 @@ struct LodTelemetry {
     bool     interopWithVibrantPt  = false;
     bool     shadowMapUpdatedFrame = false;
     int32_t  activeDimensionId     = 0;
+    uint32_t mrtW                  = 0u;
+    uint32_t mrtH                  = 0u;
+    uint32_t swapW                 = 0u;
+    uint32_t swapH                 = 0u;
 };
 
 class SettingsManager {

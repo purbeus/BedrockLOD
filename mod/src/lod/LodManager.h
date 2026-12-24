@@ -37,7 +37,7 @@ public:
     void Stop() noexcept;
 
     void OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept;
-    bool CheckAndSyncActiveWorld(bool force = false) noexcept;
+    void MarkInWorldActive(bool active) noexcept;
     void UpdateCameraAndBudget(
         const float camPos[3],
         float       nativeRenderDistBlocks,
@@ -69,6 +69,8 @@ private:
 
     void WorkerLoop();
     void SeederLoop();
+    void WorldPollerLoop();
+    void ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) noexcept;
     void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch);
     void RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks);
     bool EnsureDatabaseOpenForDim(int32_t dimId);
@@ -78,6 +80,9 @@ private:
     std::atomic<int32_t>  mActiveDimId{ 0 };
     std::atomic<uint32_t> mWorldEpoch{ 1u };
     std::atomic<bool>     mPendingArenaClear{ false };
+    std::atomic<bool>     mInWorldActive{ false };
+    std::atomic<bool>     mForceWorldPoll{ false };
+    std::atomic<bool>     mMenuBaselineNeeded{ false };
     std::atomic<uint64_t> mLastWorldCheckMs{ 0ull };
 
     mutable std::mutex    mStateMutex;
@@ -102,6 +107,7 @@ private:
     std::condition_variable                          mWorkerCv;
     std::vector<std::thread>                         mWorkers;
     std::thread                                      mSeederThread;
+    std::thread                                      mPollerThread;
 
     std::atomic<uint32_t> mSeederQueueDepth{ 0u };
     std::atomic<uint32_t> mSeededChunksTotal{ 0u };

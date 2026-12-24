@@ -342,6 +342,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
         }
         if (dev && q) {
             render::HorizonRenderer::Instance().Initialize(dev, q, 0u);
+            render::HorizonRenderer::Instance().SetSwapchainSize(g_SwapW, g_SwapH);
             bedrock::WorldHook::Instance().OnPresentTick();
             render::StandaloneOverlay::Instance().RenderOnPresent(dev, q, self);
         }

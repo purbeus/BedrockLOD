@@ -33,13 +33,16 @@ void LodManager::Start(bool lowVramTier) noexcept {
     if (mRunning.exchange(true, std::memory_order_acq_rel)) return;
     mLowVramTier.store(lowVramTier, std::memory_order_release);
 
+    // Capture startup baseline and probe only strictly-locked worlds (never latch unlocked save on menu).
+    bedrock::WorldKeyResolver::CaptureMenuBaseline();
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
-        mActiveWorld = bedrock::WorldKeyResolver::DetectActiveLocalWorld();
+        mActiveWorld = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false);
         mLastWorldCheckMs.store(::GetTickCount64(), std::memory_order_relaxed);
-        core::LogFormat("INFO", "[LodManager] Active world=\"%s\" key=%s local=%d locked=%d",
+        core::LogFormat("INFO", "[LodManager] Active world=\"%s\" key=%s local=%d locked=%d method=%s",
                         mActiveWorld.worldName.c_str(), mActiveWorld.worldKey.c_str(),
-                        mActiveWorld.isLocalSave ? 1 : 0, mActiveWorld.isLocked ? 1 : 0);
+                        mActiveWorld.isLocalSave ? 1 : 0, mActiveWorld.isLocked ? 1 : 0,
+                        mActiveWorld.detectMethod.empty() ? "none" : mActiveWorld.detectMethod.c_str());
     }
 
     const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
@@ -55,6 +58,10 @@ void LodManager::Start(bool lowVramTier) noexcept {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         SeederLoop();
     });
+    mPollerThread = std::thread([this]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        WorldPollerLoop();
+    });
 }
 
 void LodManager::Stop() noexcept {
@@ -64,6 +71,7 @@ void LodManager::Stop() noexcept {
         if (th.joinable()) th.join();
     }
     mWorkers.clear();
+    if (mPollerThread.joinable()) mPollerThread.join();
     if (mSeederThread.joinable()) mSeederThread.join();
     mDatabase.Close();
 }
@@ -82,68 +90,109 @@ bool LodManager::EnsureDatabaseOpenForDim(int32_t dimId) {
     return false;
 }
 
-bool LodManager::CheckAndSyncActiveWorld(bool force) noexcept {
-    const uint64_t nowMs = ::GetTickCount64();
-    const uint64_t prevMs = mLastWorldCheckMs.load(std::memory_order_relaxed);
-    if (!force && prevMs != 0ull && (nowMs - prevMs) < 1500ull) {
-        return false;
+void LodManager::MarkInWorldActive(bool active) noexcept {
+    const bool prev = mInWorldActive.exchange(active, std::memory_order_acq_rel);
+    if (active && !prev) {
+        mForceWorldPoll.store(true, std::memory_order_release);
+    } else if (!active && prev) {
+        mMenuBaselineNeeded.store(true, std::memory_order_release);
     }
-    mLastWorldCheckMs.store(nowMs, std::memory_order_relaxed);
+}
 
-    const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld();
+void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) noexcept {
     bool switched = false;
     std::string oldName, oldKey;
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
-        if (detected.worldKey != mActiveWorld.worldKey || detected.isLocked != mActiveWorld.isLocked) {
+        const bool keyChanged  = (detected.worldKey != mActiveWorld.worldKey);
+        const bool lockUpgrade = (!keyChanged && !mActiveWorld.worldKey.empty() && detected.isLocked && !mActiveWorld.isLocked);
+        if (keyChanged || lockUpgrade) {
             oldName = mActiveWorld.worldName;
             oldKey  = mActiveWorld.worldKey;
-            mDatabase.Close();
-            mDbOpenDim   = -999;
+            if (keyChanged) {
+                mDatabase.Close();
+                mDbOpenDim = -999;
+                mDesiredSections.clear();
+                mLoadedOrQueued.clear();
+                mLoadQueue.clear();
+                mReadyUploads.clear();
+                mLastRingCx     = 0x7FFFFFFF;
+                mLastRingCz     = 0x7FFFFFFF;
+                mLastRingNative = 0.0f;
+                mLastRingTarget = 0.0f;
+                mCachedSectionCount.store(0u, std::memory_order_relaxed);
+                mSeederQueueDepth.store(0u, std::memory_order_relaxed);
+            }
             mActiveWorld = detected;
-            mDesiredSections.clear();
-            mLoadedOrQueued.clear();
-            mLoadQueue.clear();
-            mReadyUploads.clear();
-            mLastRingCx     = 0x7FFFFFFF;
-            mLastRingCz     = 0x7FFFFFFF;
-            mLastRingNative = 0.0f;
-            mLastRingTarget = 0.0f;
-            mCachedSectionCount.store(0u, std::memory_order_relaxed);
-            mSeederQueueDepth.store(0u, std::memory_order_relaxed);
-            switched = true;
+            switched     = keyChanged;
         }
     }
     if (switched) {
-        core::LogFormat("INFO", "[LodManager] World switched: \"%s\" (%s) -> \"%s\" (%s) [locked=%d]",
+        core::LogFormat("INFO", "[LodManager] World switched: \"%s\" (%s) -> \"%s\" (%s) [locked=%d method=%s]",
                         oldName.c_str(), oldKey.c_str(),
                         detected.worldName.c_str(), detected.worldKey.c_str(),
-                        detected.isLocked ? 1 : 0);
+                        detected.isLocked ? 1 : 0,
+                        detected.detectMethod.empty() ? "none" : detected.detectMethod.c_str());
         mWorldEpoch.fetch_add(1u, std::memory_order_acq_rel);
         mPendingArenaClear.store(true, std::memory_order_release);
         mWorkerCv.notify_all();
     }
-    return switched;
+}
+
+void LodManager::WorldPollerLoop() {
+    while (mRunning.load(std::memory_order_acquire)) {
+        if (mMenuBaselineNeeded.exchange(false, std::memory_order_acq_rel)) {
+            bedrock::WorldKeyResolver::CaptureMenuBaseline();
+        }
+
+        const bool inWorld = mInWorldActive.load(std::memory_order_acquire);
+        bool hasWorld = false;
+        {
+            std::lock_guard<std::mutex> lk(mStateMutex);
+            hasWorld = !mActiveWorld.worldKey.empty();
+        }
+
+        const uint64_t nowMs  = ::GetTickCount64();
+        const uint64_t prevMs = mLastWorldCheckMs.load(std::memory_order_relaxed);
+        const uint64_t intervalMs = (inWorld && !hasWorld) ? 500ull : 1500ull;
+        const bool forced = mForceWorldPoll.exchange(false, std::memory_order_acq_rel);
+
+        if (forced || prevMs == 0ull || (nowMs - prevMs) >= intervalMs) {
+            mLastWorldCheckMs.store(nowMs, std::memory_order_relaxed);
+            if (inWorld) {
+                const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(true);
+                if (!detected.worldKey.empty()) {
+                    ApplyDetectedWorld(detected);
+                }
+            } else {
+                // On main menu: only update if an OS lock is actively held; otherwise keep empty (no stale latching).
+                const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false);
+                if (detected.isLocked) {
+                    ApplyDetectedWorld(detected);
+                }
+            }
+        }
+        ::Sleep(250u);
+    }
 }
 
 void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
+    // Zero synchronous disk I/O here (may run on Present/render thread): pause in-world fallback until
+    // camera frames resume so menu_exit never latches a closed save, and let WorldPollerLoop re-detect!
+    mInWorldActive.store(false, std::memory_order_release);
+    mMenuBaselineNeeded.store(true, std::memory_order_release);
     if (newDimensionId >= 0) {
         mActiveDimId.store(newDimensionId, std::memory_order_release);
     }
     mWorldEpoch.fetch_add(1u, std::memory_order_acq_rel);
     mPendingArenaClear.store(true, std::memory_order_release);
-    const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld();
-    mLastWorldCheckMs.store(::GetTickCount64(), std::memory_order_relaxed);
-    std::string oldName, oldKey;
-    bool keyChanged = false;
+    mForceWorldPoll.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
-        oldName    = mActiveWorld.worldName;
-        oldKey     = mActiveWorld.worldKey;
-        keyChanged = (detected.worldKey != mActiveWorld.worldKey || detected.isLocked != mActiveWorld.isLocked);
         mDatabase.Close();
-        mDbOpenDim   = -999;
-        mActiveWorld = detected;
+        mDbOpenDim = -999;
+        // Clear active world on reset so the background poller detects the next entered world cleanly (never latching closed world!)
+        mActiveWorld = bedrock::ActiveWorldInfo{};
         mDesiredSections.clear();
         mLoadedOrQueued.clear();
         mLoadQueue.clear();
@@ -154,12 +203,6 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         mLastRingTarget = 0.0f;
         mCachedSectionCount.store(0u, std::memory_order_relaxed);
         mSeederQueueDepth.store(0u, std::memory_order_relaxed);
-    }
-    if (keyChanged) {
-        core::LogFormat("INFO", "[LodManager] World switched: \"%s\" (%s) -> \"%s\" (%s) [locked=%d]",
-                        oldName.c_str(), oldKey.c_str(),
-                        detected.worldName.c_str(), detected.worldKey.c_str(),
-                        detected.isLocked ? 1 : 0);
     }
     mWorkerCv.notify_all();
 }
@@ -217,15 +260,9 @@ void LodManager::UpdateCameraAndBudget(
     float       targetLodDistBlocks,
     bool        lowVramTier
 ) noexcept {
+    // O(1) render-thread update: ZERO synchronous filesystem I/O (WorldPollerLoop handles all disk probes!)
     mLowVramTier.store(lowVramTier, std::memory_order_relaxed);
-
-    // Periodically re-check active locked save (every 1.5s, or immediately if no world is latched yet)
-    bool hasWorld = false;
-    {
-        std::lock_guard<std::mutex> lk(mStateMutex);
-        hasWorld = !mActiveWorld.worldKey.empty();
-    }
-    CheckAndSyncActiveWorld(!hasWorld);
+    MarkInWorldActive(true);
 
     const int32_t cx = FloorDivPow2(static_cast<int32_t>(std::floor(camPos[0])), 5); // 32m hysteresis
     const int32_t cz = FloorDivPow2(static_cast<int32_t>(std::floor(camPos[2])), 5);

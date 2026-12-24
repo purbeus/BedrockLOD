@@ -40,6 +40,10 @@ public:
 
     void UpdateFrameInput(const BedrockLodFrameInputV1& input) noexcept;
     void OnWorldReset(int32_t newDimId) noexcept;
+    void SetSwapchainSize(uint32_t w, uint32_t h) noexcept {
+        mSwapW.store(w, std::memory_order_relaxed);
+        mSwapH.store(h, std::memory_order_relaxed);
+    }
 
     // Interop / Shared render path: renders offscreen Reverse-Z LOD color + linear depth + amortized distant shadows.
     bool RecordLodPasses(
@@ -112,6 +116,8 @@ private:
     // Sized screen targets
     uint32_t                                     mOutW = 0u;
     uint32_t                                     mOutH = 0u;
+    std::atomic<uint32_t>                        mSwapW{ 0u };
+    std::atomic<uint32_t>                        mSwapH{ 0u };
     DXGI_FORMAT                                  mColorFmt = DXGI_FORMAT_R11G11B10_FLOAT;
     Microsoft::WRL::ComPtr<ID3D12Resource>       mLodColor;       // State: NON_PIXEL_SHADER_RESOURCE
     Microsoft::WRL::ComPtr<ID3D12Resource>       mLodLinearDepth; // R32_FLOAT, State: NON_PIXEL_SHADER_RESOURCE
