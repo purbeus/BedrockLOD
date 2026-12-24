@@ -2,6 +2,7 @@
 
 #include "bedrock/WorldKeyResolver.h"
 #include "core/Settings.h"
+#include "interop/BedrockHostApiV1.h"
 #include "lod/BedrockLevelDbReader.h"
 #include "lod/ColumnBuilder.h"
 #include "lod/LodDatabase.h"
@@ -54,6 +55,12 @@ public:
     // Returns current visible section keys desired for this frame's quadtree rings.
     void CopyDesiredSections(std::vector<SectionKey>& outKeys) const noexcept;
 
+    // Requests reload of a desired section missing from the GPU arena (e.g. after LRU eviction).
+    void RequestSectionLoad(const SectionKey& key) noexcept;
+
+    // Clears the separate ahead-of-time generated cache (preserves real LevelDB/live sections).
+    void ClearGeneratedCache() noexcept;
+
     [[nodiscard]] bool ConsumePendingArenaClear() noexcept {
         return mPendingArenaClear.exchange(false, std::memory_order_acq_rel);
     }
@@ -61,7 +68,10 @@ public:
     [[nodiscard]] uint32_t SeederQueueDepth() const noexcept { return mSeederQueueDepth.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t SeededChunksTotal() const noexcept { return mSeededChunksTotal.load(std::memory_order_relaxed); }
     [[nodiscard]] uint32_t CachedSectionCount() const noexcept { return mCachedSectionCount.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t CachedGenSectionCount() const noexcept { return mCachedGenSectionCount.load(std::memory_order_relaxed); }
     [[nodiscard]] int32_t  ActiveDimensionId() const noexcept { return mActiveDimId.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool     IsHostApiConnected() const noexcept { return mHostApiConnected.load(std::memory_order_relaxed); }
+    [[nodiscard]] BedrockHostWorldMetaV1 HostWorldMeta() const noexcept;
 
 private:
     LodManager() = default;
@@ -71,7 +81,7 @@ private:
     void SeederLoop();
     void WorldPollerLoop();
     void ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) noexcept;
-    void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch);
+    void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, bool rebuildChangedParents);
     void RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks);
     bool EnsureDatabaseOpenForDim(int32_t dimId);
 
@@ -83,7 +93,9 @@ private:
     std::atomic<bool>     mInWorldActive{ false };
     std::atomic<bool>     mForceWorldPoll{ false };
     std::atomic<bool>     mMenuBaselineNeeded{ false };
+    std::atomic<bool>     mIncrementalSeedNeeded{ false };
     std::atomic<uint64_t> mLastWorldCheckMs{ 0ull };
+    std::atomic<uint64_t> mLastIncrementalSeedMs{ 0ull };
 
     mutable std::mutex    mStateMutex;
     float                 mCamPos[3]{ 0.0f, 80.0f, 0.0f };
@@ -99,7 +111,9 @@ private:
     int32_t                                          mDbOpenDim = -999;
 
     std::vector<SectionKey>                          mDesiredSections;
-    std::unordered_set<SectionKey, SectionKeyHash>   mLoadedOrQueued;
+    std::unordered_set<SectionKey, SectionKeyHash>   mInFlightKeys;
+    std::unordered_set<SectionKey, SectionKeyHash>   mMissingDbKeys;
+    std::unordered_set<SectionKey, SectionKeyHash>   mKnownRealSections;
     std::deque<SectionKey>                           mLoadQueue;
     std::deque<ReadySectionUpload>                   mReadyUploads;
 
@@ -112,6 +126,11 @@ private:
     std::atomic<uint32_t> mSeederQueueDepth{ 0u };
     std::atomic<uint32_t> mSeededChunksTotal{ 0u };
     std::atomic<uint32_t> mCachedSectionCount{ 0u };
+    std::atomic<uint32_t> mCachedGenSectionCount{ 0u };
+    std::atomic<uint32_t> mActiveGenWorkers{ 0u };
+    std::atomic<bool>     mHostApiConnected{ false };
+    std::atomic<uint32_t> mHostSamplerMask{ 0u };
+    BedrockHostWorldMetaV1 mHostMeta{};
 };
 
 } // namespace bedrocklod::lod

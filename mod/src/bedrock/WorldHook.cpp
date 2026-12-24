@@ -1,4 +1,5 @@
 #include "bedrock/WorldHook.h"
+#include "interop/BedrockHostApiV1.h"
 #include "core/LogDir.h"
 #include "core/Logger.h"
 #include "lod/LodManager.h"
@@ -219,6 +220,29 @@ bool TryReadEnvironment(
             // Verified 1.26.7101.0 Dimension::mLevel (+192) & ILevel::vtbl[133]: int64_t(__fastcall*)(const void* level)
             const auto* level = *reinterpret_cast<const uint8_t* const*>(dim + st.dimLevel);
             if (level != nullptr) {
+                static const BedrockHostApiV1* sHostApi = nullptr;
+                static bool sHostQueried = false;
+                if (!sHostQueried) {
+                    sHostQueried = true;
+                    if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+                        if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV1>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV1"))) {
+                            sHostApi = fn(BEDROCK_HOST_API_ABI_V1);
+                        }
+                    }
+                }
+                if (sHostApi != nullptr && sHostApi->NotifyActiveDimension != nullptr) {
+                    static const void* sLastDim = nullptr;
+                    static const void* sLastLvl = nullptr;
+                    static int32_t     sLastDid = -999;
+                    if (dim != sLastDim || level != sLastLvl || outDimId != sLastDid) {
+                        sLastDim = dim; sLastLvl = level; sLastDid = outDimId;
+                        sHostApi->NotifyActiveDimension(
+                            const_cast<void*>(static_cast<const void*>(dim)),
+                            const_cast<void*>(static_cast<const void*>(level)),
+                            outDimId
+                        );
+                    }
+                }
                 using FnGetTime = int64_t(__fastcall*)(const void* level);
                 void* const* lvlVtbl = *reinterpret_cast<void* const* const*>(level);
                 if (lvlVtbl != nullptr && lvlVtbl[st.levelGetTimeVidx] != nullptr) {
@@ -484,6 +508,13 @@ void WorldHook::OnPresentTick() noexcept {
     const uint32_t idle = g_PresentsSinceCam.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (idle > 20u && g_WorldActive.exchange(false, std::memory_order_acq_rel)) {
         g_LastDimId.store(-1, std::memory_order_release);
+        if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+            if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV1>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV1"))) {
+                if (const BedrockHostApiV1* hostApi = fn(BEDROCK_HOST_API_ABI_V1); hostApi && hostApi->NotifyWorldReset) {
+                    hostApi->NotifyWorldReset(-1);
+                }
+            }
+        }
         core::LogInfo("[StandaloneCam] Menu/idle detected (>20 Presents without camera); resetting world cache.");
         render::HorizonRenderer::Instance().OnWorldReset(-1);
     }

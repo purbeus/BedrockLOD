@@ -14,6 +14,9 @@ CPP_LOD_TYPES = REPO_ROOT / "mod" / "src" / "lod" / "LodTypes.h"
 CPP_HORIZON = REPO_ROOT / "mod" / "src" / "render" / "HorizonRenderer.h"
 INTEROP_LOD = REPO_ROOT / "mod" / "src" / "interop" / "BedrockModInteropV1.h"
 INTEROP_VPT = REPO_ROOT.parent / "VibrantPT" / "mod" / "src" / "interop" / "BedrockModInteropV1.h"
+HOST_API_LOD = REPO_ROOT / "mod" / "src" / "interop" / "BedrockHostApiV1.h"
+HOST_API_VPT = REPO_ROOT.parent / "VibrantPT" / "mod" / "src" / "interop" / "BedrockHostApiV1.h"
+HOST_API_INJ = REPO_ROOT.parent / "BedrockInjector" / "src" / "host" / "BedrockHostApiV1.h"
 
 HLSL_SIZES = {
     "uint": 4, "int": 4, "float": 4,
@@ -79,12 +82,19 @@ def main() -> int:
         if INTEROP_LOD.read_bytes() != INTEROP_VPT.read_bytes():
             errors.append("BedrockModInteropV1.h diverged between BedrockLOD and VibrantPT!")
 
+    if HOST_API_LOD.is_file() and HOST_API_VPT.is_file() and HOST_API_INJ.is_file():
+        b_lod = HOST_API_LOD.read_bytes()
+        if b_lod != HOST_API_VPT.read_bytes() or b_lod != HOST_API_INJ.read_bytes():
+            errors.append("BedrockHostApiV1.h diverged across BedrockInjector / VibrantPT / BedrockLOD!")
+    else:
+        errors.append("Missing BedrockHostApiV1.h in one or more repos!")
+
     if errors:
         for e in errors:
             print(f"[ABI ERROR] {e}", file=sys.stderr)
         return 1
 
-    print(f"[BedrockLOD ABI OK] LodQuad={quad_sz}B, LodFrameCB={cb_sz}B, BedrockModInteropV1 parity=OK")
+    print(f"[BedrockLOD ABI OK] LodQuad={quad_sz}B, LodFrameCB={cb_sz}B, BedrockModInteropV1+BedrockHostApiV1 parity=OK")
     return 0
 
 

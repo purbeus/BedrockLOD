@@ -38,7 +38,15 @@ public:
     bool HasSection(const SectionKey& key);
     bool ListSectionsAtLevel(uint8_t detailLevel, std::vector<SectionKey>& outKeys);
 
+    // Separate provenance-isolated cache for ahead-of-time Mojang WorldGenerator sections
+    // (stored in dim_<id>_gen.sqlite with strict disk budget enforcement; real sections always supersede).
+    bool PutGenSection(const LodSection& sec, uint64_t maxDiskBytes);
+    bool GetGenSection(const SectionKey& key, LodSection& outSec);
+    bool DeleteGenSection(const SectionKey& key);
+    void ClearGenSections();
+
     [[nodiscard]] uint64_t TotalSectionCount();
+    [[nodiscard]] uint64_t TotalGenSectionCount();
     [[nodiscard]] std::filesystem::path DbPath() const noexcept { return mDbPath; }
 
 private:
@@ -46,11 +54,17 @@ private:
     static bool DecompressAndDeserialize(const SectionKey& key, const uint8_t* blob, size_t len, LodSection& outSec);
 
     mutable std::mutex    mMutex;
-    sqlite3*              mDb       = nullptr;
-    sqlite3_stmt*         mStmtPut  = nullptr;
-    sqlite3_stmt*         mStmtGet  = nullptr;
-    sqlite3_stmt*         mStmtHas  = nullptr;
+    sqlite3*              mDb          = nullptr;
+    sqlite3_stmt*         mStmtPut     = nullptr;
+    sqlite3_stmt*         mStmtGet     = nullptr;
+    sqlite3_stmt*         mStmtHas     = nullptr;
+    sqlite3*              mGenDb       = nullptr;
+    sqlite3_stmt*         mStmtGenPut  = nullptr;
+    sqlite3_stmt*         mStmtGenGet  = nullptr;
+    sqlite3_stmt*         mStmtGenDel  = nullptr;
+    uint64_t              mGenBytesEst = 0ull;
     std::filesystem::path mDbPath;
+    std::filesystem::path mGenDbPath;
 };
 
 } // namespace bedrocklod::lod

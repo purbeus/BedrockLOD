@@ -22,6 +22,8 @@ struct BedrockLodSettings {
     float fadeWidthChunks          = 1.50f; // [0.5..4.0] radial IGN crossfade band
     float standaloneExposure       = 0.25f; // [0.05..1.50] Standalone Vibrant Visuals pre-exposed linear HDR scale
     bool  enableBackgroundSeeder   = true;  // Live-safe read-only LevelDB seeder
+    bool  enableHostWorldGen       = true;  // Ahead-of-time 1:1 Mojang WorldGenerator via BedrockInjector.dll
+    int   hostGenCacheCapMb        = 0;     // 0=Auto (128MB on 4GB tier, 512MB Desktop), else 32..2048
     bool  simulate4GbLaptopMode    = false; // Forces LowVram4GB budgets on desktop hardware
 };
 
@@ -34,6 +36,7 @@ struct LodTelemetry {
     uint32_t activeQuads           = 0u;
     uint32_t renderedSections      = 0u;
     uint32_t cachedSections        = 0u;
+    uint32_t cachedGenSections     = 0u;
     uint32_t seederQueueDepth      = 0u;
     uint32_t seededChunksTotal     = 0u;
     float    detectedNativeChunks  = 16.0f;
@@ -49,6 +52,11 @@ struct LodTelemetry {
     uint32_t mrtH                  = 0u;
     uint32_t swapW                 = 0u;
     uint32_t swapH                 = 0u;
+    bool     hostApiConnected      = false;
+    uint32_t hostGenSamplerMask    = 0u;
+    int32_t  hostGeneratorType     = -1;
+    int64_t  hostWorldSeed         = 0ll;
+    char     hostWorldName[64]{};
 };
 
 class SettingsManager {

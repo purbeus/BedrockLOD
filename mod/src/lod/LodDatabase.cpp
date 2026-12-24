@@ -112,6 +112,14 @@ bool LodDatabase::Open(
         sqlite3_close(mDb);
         mDb = nullptr;
     }
+    if (mGenDb != nullptr) {
+        if (mStmtGenPut) { sqlite3_finalize(mStmtGenPut); mStmtGenPut = nullptr; }
+        if (mStmtGenGet) { sqlite3_finalize(mStmtGenGet); mStmtGenGet = nullptr; }
+        if (mStmtGenDel) { sqlite3_finalize(mStmtGenDel); mStmtGenDel = nullptr; }
+        sqlite3_close(mGenDb);
+        mGenDb = nullptr;
+    }
+    mGenBytesEst = 0ull;
 
     std::error_code ec;
     const auto worldCacheDir = cacheRootDir / SanitizeKey(worldKey);
@@ -161,6 +169,31 @@ bool LodDatabase::Open(
     sqlite3_prepare_v2(mDb, "INSERT OR REPLACE INTO sections (dl, sx, sz, data) VALUES (?, ?, ?, ?);", -1, &mStmtPut, nullptr);
     sqlite3_prepare_v2(mDb, "SELECT data FROM sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtGet, nullptr);
     sqlite3_prepare_v2(mDb, "SELECT 1 FROM sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtHas, nullptr);
+
+    // Separate provenance-isolated DB for ahead-of-time Mojang WorldGenerator sections
+    char gfn[64]{};
+    std::snprintf(gfn, sizeof(gfn), "dim_%d_gen.sqlite", dimensionId);
+    mGenDbPath = worldCacheDir / gfn;
+    const std::string utf8GenPath = mGenDbPath.string();
+    if (sqlite3_open_v2(utf8GenPath.c_str(), &mGenDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(mGenDb, 2000);
+        const char* genSql = lowVramMemoryProfile
+            ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA temp_store=MEMORY;"
+              "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;"
+            : "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
+              "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;";
+        if (sqlite3_exec(mGenDb, genSql, nullptr, nullptr, nullptr) == SQLITE_OK) {
+            sqlite3_prepare_v2(mGenDb, "INSERT OR REPLACE INTO gen_sections (dl, sx, sz, data) VALUES (?, ?, ?, ?);", -1, &mStmtGenPut, nullptr);
+            sqlite3_prepare_v2(mGenDb, "SELECT data FROM gen_sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtGenGet, nullptr);
+            sqlite3_prepare_v2(mGenDb, "DELETE FROM gen_sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtGenDel, nullptr);
+            if (std::filesystem::is_regular_file(mGenDbPath, ec)) {
+                mGenBytesEst = std::filesystem::file_size(mGenDbPath, ec);
+            }
+        } else {
+            sqlite3_close(mGenDb);
+            mGenDb = nullptr;
+        }
+    }
     return (mStmtPut != nullptr && mStmtGet != nullptr && mStmtHas != nullptr);
 }
 
@@ -173,6 +206,14 @@ void LodDatabase::Close() noexcept {
         sqlite3_close(mDb);
         mDb = nullptr;
     }
+    if (mStmtGenPut) { sqlite3_finalize(mStmtGenPut); mStmtGenPut = nullptr; }
+    if (mStmtGenGet) { sqlite3_finalize(mStmtGenGet); mStmtGenGet = nullptr; }
+    if (mStmtGenDel) { sqlite3_finalize(mStmtGenDel); mStmtGenDel = nullptr; }
+    if (mGenDb) {
+        sqlite3_close(mGenDb);
+        mGenDb = nullptr;
+    }
+    mGenBytesEst = 0ull;
 }
 
 bool LodDatabase::PutSection(const LodSection& sec) {
@@ -264,6 +305,83 @@ uint64_t LodDatabase::TotalSectionCount() {
     sqlite3_stmt* st = nullptr;
     uint64_t cnt = 0ull;
     if (sqlite3_prepare_v2(mDb, "SELECT COUNT(*) FROM sections;", -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            cnt = static_cast<uint64_t>(sqlite3_column_int64(st, 0));
+        }
+        sqlite3_finalize(st);
+    }
+    return cnt;
+}
+
+bool LodDatabase::PutGenSection(const LodSection& sec, uint64_t maxDiskBytes) {
+    std::vector<uint8_t> blob;
+    if (!SerializeAndCompress(sec, blob)) return false;
+
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mGenDb || !mStmtGenPut) return false;
+    if (maxDiskBytes > 0ull && (mGenBytesEst + blob.size()) > maxDiskBytes) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(mGenDbPath, ec)) {
+            mGenBytesEst = std::filesystem::file_size(mGenDbPath, ec);
+        }
+        if ((mGenBytesEst + blob.size()) > maxDiskBytes) {
+            return false; // Strictly enforce disk cache cap
+        }
+    }
+    sqlite3_reset(mStmtGenPut);
+    sqlite3_clear_bindings(mStmtGenPut);
+    sqlite3_bind_int(mStmtGenPut, 1, sec.key.detailLevel);
+    sqlite3_bind_int(mStmtGenPut, 2, sec.key.secX);
+    sqlite3_bind_int(mStmtGenPut, 3, sec.key.secZ);
+    sqlite3_bind_blob(mStmtGenPut, 4, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+    const bool ok = (sqlite3_step(mStmtGenPut) == SQLITE_DONE);
+    if (ok) mGenBytesEst += blob.size();
+    return ok;
+}
+
+bool LodDatabase::GetGenSection(const SectionKey& key, LodSection& outSec) {
+    std::vector<uint8_t> blob;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (!mGenDb || !mStmtGenGet) return false;
+        sqlite3_reset(mStmtGenGet);
+        sqlite3_clear_bindings(mStmtGenGet);
+        sqlite3_bind_int(mStmtGenGet, 1, key.detailLevel);
+        sqlite3_bind_int(mStmtGenGet, 2, key.secX);
+        sqlite3_bind_int(mStmtGenGet, 3, key.secZ);
+        if (sqlite3_step(mStmtGenGet) != SQLITE_ROW) return false;
+        const void* ptr = sqlite3_column_blob(mStmtGenGet, 0);
+        const int   sz  = sqlite3_column_bytes(mStmtGenGet, 0);
+        if (ptr == nullptr || sz <= 0) return false;
+        blob.assign(static_cast<const uint8_t*>(ptr), static_cast<const uint8_t*>(ptr) + sz);
+    }
+    return DecompressAndDeserialize(key, blob.data(), blob.size(), outSec);
+}
+
+bool LodDatabase::DeleteGenSection(const SectionKey& key) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mGenDb || !mStmtGenDel) return false;
+    sqlite3_reset(mStmtGenDel);
+    sqlite3_clear_bindings(mStmtGenDel);
+    sqlite3_bind_int(mStmtGenDel, 1, key.detailLevel);
+    sqlite3_bind_int(mStmtGenDel, 2, key.secX);
+    sqlite3_bind_int(mStmtGenDel, 3, key.secZ);
+    return sqlite3_step(mStmtGenDel) == SQLITE_DONE;
+}
+
+void LodDatabase::ClearGenSections() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mGenDb) return;
+    sqlite3_exec(mGenDb, "DELETE FROM gen_sections; PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+    mGenBytesEst = 0ull;
+}
+
+uint64_t LodDatabase::TotalGenSectionCount() {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (!mGenDb) return 0ull;
+    sqlite3_stmt* st = nullptr;
+    uint64_t cnt = 0ull;
+    if (sqlite3_prepare_v2(mGenDb, "SELECT COUNT(*) FROM gen_sections;", -1, &st, nullptr) == SQLITE_OK) {
         if (sqlite3_step(st) == SQLITE_ROW) {
             cnt = static_cast<uint64_t>(sqlite3_column_int64(st, 0));
         }

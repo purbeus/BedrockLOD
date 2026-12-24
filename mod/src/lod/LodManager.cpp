@@ -22,6 +22,89 @@ inline int32_t FloorDivPow2(int32_t v, int shift) noexcept {
 inline int32_t FloorDiv4(int32_t v) noexcept { return FloorDivPow2(v, 2); }
 inline int32_t FloorDiv2(int32_t v) noexcept { return FloorDivPow2(v, 1); }
 
+const BedrockHostApiV1* QueryHostApi() noexcept {
+    static std::atomic<const BedrockHostApiV1*> sCached{ nullptr };
+    static std::atomic<bool>                    sResolved{ false };
+    if (const auto* p = sCached.load(std::memory_order_acquire)) return p;
+    if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+        if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV1>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV1"))) {
+            if (const BedrockHostApiV1* api = fn(BEDROCK_HOST_API_ABI_V1)) {
+                sCached.store(api, std::memory_order_release);
+                if (!sResolved.exchange(true, std::memory_order_acq_rel)) {
+                    core::LogInfo("[LodManager] Connected to priority-5 BedrockInjector.dll (BedrockHostApiV1)");
+                }
+                return api;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void BuildSectionFromHostSamples(
+    const SectionKey&                 key,
+    const BedrockHostTerrainSampleV1* samples,
+    LodSection&                       outSec
+) noexcept {
+    outSec = {};
+    outSec.key = key;
+    outSec.spans.reserve(kSectionColumns * 2u);
+
+    for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+        for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+            const uint32_t col = z * kSectionGridDim + x;
+            outSec.colOffsets[col] = static_cast<uint32_t>(outSec.spans.size());
+            const BedrockHostTerrainSampleV1& s = samples[col];
+            if ((s.flags & BEDROCK_SAMPLE_FLAG_VALID) == 0u) {
+                outSec.maxHeightMap[col] = 0u;
+                continue;
+            }
+
+            const int32_t surfY = std::clamp<int32_t>(s.surfaceY, kWorldMinY, 384);
+            const int32_t seaY  = std::clamp<int32_t>(s.seaLevel, kWorldMinY, 384);
+            const uint8_t r = static_cast<uint8_t>((s.rgb24 >> 16u) & 0xFFu);
+            const uint8_t g = static_cast<uint8_t>((s.rgb24 >> 8u)  & 0xFFu);
+            const uint8_t b = static_cast<uint8_t>( s.rgb24         & 0xFFu);
+
+            if ((s.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u && surfY < seaY) {
+                // Seafloor solid span + translucent water column up to seaLevel
+                const int32_t depth = std::clamp(seaY - surfY, 1, 255);
+                const uint32_t bedH = static_cast<uint32_t>(std::clamp(surfY - kWorldMinY + 1, 1, 10));
+                outSec.spans.push_back(ColumnSpan::Make(
+                    surfY, bedH, 4u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                    92u, 90u, 78u, 0u
+                ));
+                const uint8_t wMeta = static_cast<uint8_t>(std::min(255, depth * 8));
+                outSec.spans.push_back(ColumnSpan::Make(
+                    seaY, static_cast<uint32_t>(depth), 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
+                    r, g, b, wMeta
+                ));
+                outSec.maxHeightMap[col] = static_cast<uint16_t>(std::clamp(seaY - kWorldMinY, 0, 1023));
+            } else {
+                // Dry surface cap (top 2 blocks with exact biome RGB) + subsurface solid cliff skirt
+                const int32_t skirtBot = ((s.flags & BEDROCK_SAMPLE_FLAG_FLAT) != 0u)
+                    ? kWorldMinY
+                    : std::max(kWorldMinY, std::min(surfY - 14, seaY - 12));
+                const int32_t totalH = std::max(1, surfY - skirtBot + 1);
+                if (totalH > 2) {
+                    const uint8_t sr = static_cast<uint8_t>((static_cast<uint32_t>(r) * 55u + 115u * 45u) / 100u);
+                    const uint8_t sg = static_cast<uint8_t>((static_cast<uint32_t>(g) * 55u + 112u * 45u) / 100u);
+                    const uint8_t sb = static_cast<uint8_t>((static_cast<uint32_t>(b) * 55u + 108u * 45u) / 100u);
+                    outSec.spans.push_back(ColumnSpan::Make(
+                        surfY - 2, static_cast<uint32_t>(totalH - 2), 11u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                        sr, sg, sb, 1u
+                    ));
+                }
+                outSec.spans.push_back(ColumnSpan::Make(
+                    surfY, static_cast<uint32_t>(std::min(totalH, 2)), 15u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                    r, g, b, (s.surfaceClass == BEDROCK_SURFACE_GRASS) ? 2u : 0u
+                ));
+                outSec.maxHeightMap[col] = static_cast<uint16_t>(std::clamp(surfY - kWorldMinY, 0, 1023));
+            }
+        }
+    }
+    outSec.colOffsets[kSectionColumns] = static_cast<uint32_t>(outSec.spans.size());
+}
+
 } // namespace
 
 LodManager& LodManager::Instance() noexcept {
@@ -85,9 +168,32 @@ bool LodManager::EnsureDatabaseOpenForDim(int32_t dimId) {
     if (mDatabase.Open(core::GetLodCacheDir(), mActiveWorld.worldKey, dimId, lowMem)) {
         mDbOpenDim = dimId;
         mCachedSectionCount.store(static_cast<uint32_t>(mDatabase.TotalSectionCount()), std::memory_order_relaxed);
+        mCachedGenSectionCount.store(static_cast<uint32_t>(mDatabase.TotalGenSectionCount()), std::memory_order_relaxed);
         return true;
     }
     return false;
+}
+
+BedrockHostWorldMetaV1 LodManager::HostWorldMeta() const noexcept {
+    std::lock_guard<std::mutex> lk(mStateMutex);
+    return mHostMeta;
+}
+
+void LodManager::ClearGeneratedCache() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(mStateMutex);
+        mDatabase.ClearGenSections();
+        mCachedGenSectionCount.store(0u, std::memory_order_relaxed);
+        mMissingDbKeys.clear();
+        mInFlightKeys.clear();
+        mLoadQueue.clear();
+        mReadyUploads.clear();
+        mLastRingCx = 0x7FFFFFFF;
+        mLastRingCz = 0x7FFFFFFF;
+    }
+    mPendingArenaClear.store(true, std::memory_order_release);
+    mWorkerCv.notify_all();
+    core::LogInfo("[LodManager] Cleared ahead-of-time generated worldgen cache.");
 }
 
 void LodManager::MarkInWorldActive(bool active) noexcept {
@@ -113,7 +219,9 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
                 mDatabase.Close();
                 mDbOpenDim = -999;
                 mDesiredSections.clear();
-                mLoadedOrQueued.clear();
+                mInFlightKeys.clear();
+                mMissingDbKeys.clear();
+                mKnownRealSections.clear();
                 mLoadQueue.clear();
                 mReadyUploads.clear();
                 mLastRingCx     = 0x7FFFFFFF;
@@ -122,6 +230,7 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
                 mLastRingTarget = 0.0f;
                 mCachedSectionCount.store(0u, std::memory_order_relaxed);
                 mSeederQueueDepth.store(0u, std::memory_order_relaxed);
+                mIncrementalSeedNeeded.store(false, std::memory_order_relaxed);
             }
             mActiveWorld = detected;
             switched     = keyChanged;
@@ -159,8 +268,48 @@ void LodManager::WorldPollerLoop() {
 
         if (forced || prevMs == 0ull || (nowMs - prevMs) >= intervalMs) {
             mLastWorldCheckMs.store(nowMs, std::memory_order_relaxed);
+
+            // Poll priority-5 BedrockInjector.dll host runtime metadata (seed, generatorType, levelName, samplerMask)
+            BedrockHostWorldMetaV1 hostMeta{};
+            hostMeta.structSize = sizeof(hostMeta);
+            bool haveHostMeta = false;
+            if (const BedrockHostApiV1* hostApi = QueryHostApi()) {
+                mHostApiConnected.store(true, std::memory_order_relaxed);
+                if (hostApi->GetWorldMetadata != nullptr && hostApi->GetWorldMetadata(&hostMeta) != 0) {
+                    haveHostMeta = true;
+                    const uint32_t prevMask = mHostSamplerMask.exchange(hostMeta.hasGeneratorSampler, std::memory_order_acq_rel);
+                    {
+                        std::lock_guard<std::mutex> lk(mStateMutex);
+                        mHostMeta = hostMeta;
+                        if (prevMask == 0u && hostMeta.hasGeneratorSampler != 0u) {
+                            // Host worldgen sampler just became live: allow previously missing DB keys to generate!
+                            mMissingDbKeys.clear();
+                            mLastRingCx = 0x7FFFFFFF;
+                            mLastRingCz = 0x7FFFFFFF;
+                        }
+                    }
+                    if (prevMask == 0u && hostMeta.hasGeneratorSampler != 0u) {
+                        core::LogFormat("INFO", "[LodManager] BedrockHostApiV1 worldgen ACTIVE: world=\"%s\" seed=%lld gen=%d samplerMask=0x%X",
+                                        hostMeta.levelName, static_cast<long long>(hostMeta.randomSeed),
+                                        hostMeta.generatorType, hostMeta.hasGeneratorSampler);
+                        mWorkerCv.notify_all();
+                    }
+                }
+            }
+
             if (inWorld) {
-                const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(true);
+                auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(true);
+                if (detected.worldKey.empty() && haveHostMeta && hostMeta.levelName[0] != '\0') {
+                    // Realm / remote server / unindexed world identity from BedrockHostApiV1
+                    char keyBuf[160]{};
+                    std::snprintf(keyBuf, sizeof(keyBuf), "host_%s_%llX",
+                                  hostMeta.levelName, static_cast<unsigned long long>(hostMeta.randomSeed));
+                    detected.worldKey     = keyBuf;
+                    detected.worldName    = hostMeta.levelName;
+                    detected.detectMethod = "host_api";
+                    detected.isLocalSave  = false;
+                    detected.isLocked     = true;
+                }
                 if (!detected.worldKey.empty()) {
                     ApplyDetectedWorld(detected);
                 }
@@ -194,7 +343,9 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         // Clear active world on reset so the background poller detects the next entered world cleanly (never latching closed world!)
         mActiveWorld = bedrock::ActiveWorldInfo{};
         mDesiredSections.clear();
-        mLoadedOrQueued.clear();
+        mInFlightKeys.clear();
+        mMissingDbKeys.clear();
+        mKnownRealSections.clear();
         mLoadQueue.clear();
         mReadyUploads.clear();
         mLastRingCx     = 0x7FFFFFFF;
@@ -203,6 +354,7 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         mLastRingTarget = 0.0f;
         mCachedSectionCount.store(0u, std::memory_order_relaxed);
         mSeederQueueDepth.store(0u, std::memory_order_relaxed);
+        mIncrementalSeedNeeded.store(false, std::memory_order_relaxed);
     }
     mWorkerCv.notify_all();
 }
@@ -210,18 +362,20 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
 void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks) {
     mDesiredSections.clear();
 
-    // Quadtree concentric rings (DL 0..6):
-    //   DL 0: 64m sections covering [nativeBlocks*0.75 .. min(targetLod, 512m)]
-    //   DL 1: 128m sections covering [512m .. min(targetLod, 1024m)]
-    //   DL 2: 256m sections covering [1024m .. min(targetLod, 2048m)]
-    //   DL 3: 512m sections covering [2048m .. min(targetLod, 4096m)]
-    //   DL 4: 1024m sections covering [4096m .. min(targetLod, 8192m)]
+    // Quadtree concentric rings (DL 0..5), nearest-first priority per ring with wider inner overlap
+    // so forward-flight native chunk edges never show an empty moat.
     const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
     const float maxR   = std::clamp(targetLodBlocks, 256.0f, lowVram ? 4096.0f : 8192.0f);
-    const float minInnerR = std::max(0.0f, nativeBlocks - 64.0f);
+    const float minInnerR = std::max(0.0f, nativeBlocks - 128.0f);
 
     static constexpr float kRingOuter[6] = { 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f, 16384.0f };
-    const size_t maxSections = lowVram ? 512u : 1536u;
+    const size_t maxSections = lowVram ? 512u : 2048u;
+
+    struct RingCand {
+        float      dist;
+        SectionKey key;
+    };
+    std::vector<RingCand> ringCands;
 
     for (uint8_t dl = 0u; dl < 6u && mDesiredSections.size() < maxSections; ++dl) {
         const float rOuter = std::min(kRingOuter[dl], maxR);
@@ -233,6 +387,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
         const int32_t cSz = FloorDivPow2(static_cast<int32_t>(std::floor(camPos[2])), 6 + dl);
         const int32_t rad = static_cast<int32_t>(std::ceil(rOuter / static_cast<float>(secBlocks))) + 1;
 
+        ringCands.clear();
         for (int32_t dz = -rad; dz <= rad; ++dz) {
             for (int32_t dx = -rad; dx <= rad; ++dx) {
                 const float cxW = (static_cast<float>(cSx + dx) + 0.5f) * static_cast<float>(secBlocks);
@@ -240,14 +395,21 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
                 const float dist = std::hypot(cxW - camPos[0], czW - camPos[2]);
                 if (dist + static_cast<float>(secBlocks) * 0.72f < rInner) continue;
                 if (dist - static_cast<float>(secBlocks) * 0.72f > rOuter) continue;
+                ringCands.push_back(RingCand{ dist, SectionKey{ dl, cSx + dx, cSz + dz } });
+            }
+        }
 
-                const SectionKey k{ dl, cSx + dx, cSz + dz };
-                mDesiredSections.push_back(k);
-                if (mLoadedOrQueued.find(k) == mLoadedOrQueued.end()) {
-                    mLoadedOrQueued.insert(k);
-                    mLoadQueue.push_back(k);
-                }
-                if (mDesiredSections.size() >= maxSections) break;
+        std::sort(ringCands.begin(), ringCands.end(), [](const RingCand& a, const RingCand& b) {
+            return a.dist < b.dist;
+        });
+
+        for (const auto& rc : ringCands) {
+            mDesiredSections.push_back(rc.key);
+            if (mInFlightKeys.find(rc.key) == mInFlightKeys.end() &&
+                mMissingDbKeys.find(rc.key) == mMissingDbKeys.end() &&
+                mLoadQueue.size() < 4096u) {
+                mInFlightKeys.insert(rc.key);
+                mLoadQueue.push_back(rc.key);
             }
             if (mDesiredSections.size() >= maxSections) break;
         }
@@ -292,24 +454,56 @@ void LodManager::UpdateCameraAndBudget(
 }
 
 void LodManager::NotifyLiveChunkBuilt(int32_t cx, int32_t /*cy*/, int32_t cz) noexcept {
-    // Mark DL0 section for refresh once background seeder or DB updates
+    // Track newly built DL0 section coords; trigger debounced incremental LevelDB re-scan if absent from real SQLite.
     const SectionKey k{ 0u, FloorDiv4(cx), FloorDiv4(cz) };
-    std::lock_guard<std::mutex> lk(mStateMutex);
-    if (mLoadedOrQueued.find(k) == mLoadedOrQueued.end() && mLoadQueue.size() < 2048u) {
-        mLoadedOrQueued.insert(k);
-        mLoadQueue.push_front(k);
-        mWorkerCv.notify_one();
+    bool needWake = false;
+    {
+        std::lock_guard<std::mutex> lk(mStateMutex);
+        if (mKnownRealSections.find(k) == mKnownRealSections.end()) {
+            mIncrementalSeedNeeded.store(true, std::memory_order_release);
+        }
+        if (mInFlightKeys.find(k) == mInFlightKeys.end() &&
+            mMissingDbKeys.find(k) == mMissingDbKeys.end() &&
+            mLoadQueue.size() < 2048u) {
+            mInFlightKeys.insert(k);
+            mLoadQueue.push_front(k);
+            needWake = true;
+        }
     }
+    if (needWake) mWorkerCv.notify_one();
 }
 
 void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t /*by*/, int32_t bz) noexcept {
+    const SectionKey k{ 0u, FloorDiv4(bx >> 4), FloorDiv4(bz >> 4) };
+    {
+        std::lock_guard<std::mutex> lk(mStateMutex);
+        mKnownRealSections.erase(k);
+        mMissingDbKeys.erase(k);
+    }
+    mIncrementalSeedNeeded.store(true, std::memory_order_release);
     NotifyLiveChunkBuilt(bx >> 4, 0, bz >> 4);
+}
+
+void LodManager::RequestSectionLoad(const SectionKey& key) noexcept {
+    bool needWake = false;
+    {
+        std::lock_guard<std::mutex> lk(mStateMutex);
+        if (mActiveWorld.worldKey.empty()) return;
+        if (mInFlightKeys.find(key) != mInFlightKeys.end()) return;
+        if (mMissingDbKeys.find(key) != mMissingDbKeys.end()) return;
+        if (mLoadQueue.size() >= 4096u) return;
+        mInFlightKeys.insert(key);
+        mLoadQueue.push_back(key);
+        needWake = true;
+    }
+    if (needWake) mWorkerCv.notify_one();
 }
 
 void LodManager::DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept {
     outUploads.clear();
     std::lock_guard<std::mutex> lk(mStateMutex);
     while (!mReadyUploads.empty() && outUploads.size() < maxCount) {
+        mInFlightKeys.erase(mReadyUploads.front().key);
         outUploads.push_back(std::move(mReadyUploads.front()));
         mReadyUploads.pop_front();
     }
@@ -340,17 +534,69 @@ void LodManager::WorkerLoop() {
             key = mLoadQueue.front();
             mLoadQueue.pop_front();
             dimId = mActiveDimId.load(std::memory_order_relaxed);
-            if (!EnsureDatabaseOpenForDim(dimId)) continue;
+            if (!EnsureDatabaseOpenForDim(dimId)) {
+                mInFlightKeys.erase(key);
+                continue;
+            }
         }
 
         LodSection sec{};
-        if (!mDatabase.GetSection(key, sec) || sec.Empty()) {
+        bool fromRealDb = mDatabase.GetSection(key, sec) && !sec.Empty();
+        bool haveSection = fromRealDb;
+
+        if (!haveSection) {
+            const auto cfg = core::SettingsManager::Instance().Snapshot();
+            const bool allowHostGen = cfg.enableHostWorldGen && (dimId == 0) &&
+                ((mHostSamplerMask.load(std::memory_order_acquire) & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) != 0u);
+            if (allowHostGen) {
+                if (mDatabase.GetGenSection(key, sec) && !sec.Empty()) {
+                    haveSection = true;
+                } else if (const BedrockHostApiV1* hostApi = QueryHostApi(); hostApi != nullptr && hostApi->SampleTerrainGrid != nullptr) {
+                    const bool lowVram = mLowVramTier.load(std::memory_order_relaxed);
+                    const uint32_t maxGenThreads = lowVram ? 2u : 4u;
+                    const uint32_t prevActive = mActiveGenWorkers.fetch_add(1u, std::memory_order_acq_rel);
+                    if (prevActive < maxGenThreads) {
+                        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                        std::vector<BedrockHostTerrainSampleV1> samples(kSectionColumns);
+                        const uint32_t stepBlocks = 1u << key.detailLevel;
+                        const int32_t  originX    = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+                        const int32_t  originZ    = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+                        if (hostApi->SampleTerrainGrid(dimId, originX, originZ, stepBlocks, kSectionGridDim, samples.data()) != 0) {
+                            BuildSectionFromHostSamples(key, samples.data(), sec);
+                            if (!sec.Empty()) {
+                                const uint64_t capMb = (cfg.hostGenCacheCapMb > 0)
+                                    ? static_cast<uint64_t>(cfg.hostGenCacheCapMb)
+                                    : (lowVram ? 128ull : 512ull);
+                                if (mDatabase.PutGenSection(sec, capMb * 1024ull * 1024ull)) {
+                                    mCachedGenSectionCount.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                                haveSection = true;
+                            }
+                        }
+                        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    mActiveGenWorkers.fetch_sub(1u, std::memory_order_acq_rel);
+                }
+            }
+        }
+
+        if (!haveSection) {
+            std::lock_guard<std::mutex> slk(mStateMutex);
+            mInFlightKeys.erase(key);
+            if ((mHostSamplerMask.load(std::memory_order_acquire) & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) == 0u || dimId != 0) {
+                mMissingDbKeys.insert(key);
+            }
             continue;
         }
 
         SectionMeshResult mesh{};
         LodMesher::BuildSectionMesh(sec, mesh);
-        if (mesh.opaqueQuads.empty() && mesh.waterQuads.empty()) continue;
+        if (mesh.opaqueQuads.empty() && mesh.waterQuads.empty()) {
+            std::lock_guard<std::mutex> slk(mStateMutex);
+            mInFlightKeys.erase(key);
+            if (fromRealDb) mKnownRealSections.insert(key);
+            continue;
+        }
 
         ReadySectionUpload up{};
         up.key = key;
@@ -361,15 +607,18 @@ void LodManager::WorkerLoop() {
 
         {
             std::lock_guard<std::mutex> slk(mStateMutex);
+            if (fromRealDb) mKnownRealSections.insert(key);
             const size_t maxReady = mLowVramTier.load(std::memory_order_relaxed) ? 64u : 256u;
             if (mReadyUploads.size() < maxReady) {
                 mReadyUploads.push_back(std::move(up));
+            } else {
+                mInFlightKeys.erase(key);
             }
         }
     }
 }
 
-void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch) {
+void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, bool rebuildChangedParents) {
     // Downsample DL0 -> DL1 -> DL2 -> DL3 -> DL4 so distant rings beyond 512m populate automatically in-game!
     for (uint8_t childDl = 0u; childDl <= 3u; ++childDl) {
         if (!mRunning.load(std::memory_order_acquire) ||
@@ -393,7 +642,7 @@ void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch) {
                 return;
             }
             const SectionKey pk{ parentDl, pCoord.first, pCoord.second };
-            if (bgDb.HasSection(pk)) continue;
+            if (!rebuildChangedParents && bgDb.HasSection(pk)) continue;
 
             LodSection childSecs[4];
             const LodSection* childPtrs[4]{};
@@ -413,11 +662,15 @@ void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch) {
                 parentBatch.push_back(std::move(pSec));
                 if (parentBatch.size() >= 16u) {
                     bgDb.PutSectionsBatch(parentBatch);
+                    for (const auto& s : parentBatch) bgDb.DeleteGenSection(s.key);
                     {
                         std::lock_guard<std::mutex> slk(mStateMutex);
                         for (const auto& s : parentBatch) {
-                            mLoadedOrQueued.insert(s.key);
-                            mLoadQueue.push_front(s.key);
+                            mMissingDbKeys.erase(s.key);
+                            mKnownRealSections.insert(s.key);
+                            if (mInFlightKeys.insert(s.key).second) {
+                                mLoadQueue.push_front(s.key);
+                            }
                         }
                     }
                     parentBatch.clear();
@@ -428,11 +681,15 @@ void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch) {
         }
         if (!parentBatch.empty()) {
             bgDb.PutSectionsBatch(parentBatch);
+            for (const auto& s : parentBatch) bgDb.DeleteGenSection(s.key);
             {
                 std::lock_guard<std::mutex> slk(mStateMutex);
                 for (const auto& s : parentBatch) {
-                    mLoadedOrQueued.insert(s.key);
-                    mLoadQueue.push_front(s.key);
+                    mMissingDbKeys.erase(s.key);
+                    mKnownRealSections.insert(s.key);
+                    if (mInFlightKeys.insert(s.key).second) {
+                        mLoadQueue.push_front(s.key);
+                    }
                 }
             }
             parentBatch.clear();
@@ -443,7 +700,8 @@ void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch) {
 
 void LodManager::SeederLoop() {
     // Live-safe background LevelDB seeder: reads local save read-only (zero LOCK) in outward concentric
-    // spirals around the player and fills any missing DL0..4 sections in SQLite WAL!
+    // spirals around the player and fills any missing DL0..4 sections in SQLite WAL, plus debounced
+    // 4-second incremental re-scans as new chunks are generated in-game!
     uint32_t lastEpoch = 0u;
     while (mRunning.load(std::memory_order_acquire)) {
         const auto cfg = core::SettingsManager::Instance().Snapshot();
@@ -453,11 +711,17 @@ void LodManager::SeederLoop() {
         }
 
         const uint32_t curEpoch = mWorldEpoch.load(std::memory_order_acquire);
-        if (curEpoch == lastEpoch) {
-            ::Sleep(500u);
+        const uint64_t nowMs    = ::GetTickCount64();
+        const bool epochChanged = (curEpoch != lastEpoch);
+        const bool incDue       = mIncrementalSeedNeeded.load(std::memory_order_acquire) &&
+                                  (nowMs - mLastIncrementalSeedMs.load(std::memory_order_relaxed) >= 4000ull);
+        if (!epochChanged && !incDue) {
+            ::Sleep(400u);
             continue;
         }
         lastEpoch = curEpoch;
+        mIncrementalSeedNeeded.store(false, std::memory_order_release);
+        mLastIncrementalSeedMs.store(nowMs, std::memory_order_relaxed);
 
         bedrock::ActiveWorldInfo world{};
         int32_t dimId = 0;
@@ -499,6 +763,7 @@ void LodManager::SeederLoop() {
         mSeederQueueDepth.store(static_cast<uint32_t>(spiral.size()), std::memory_order_relaxed);
         std::vector<LodSection> batchWrite;
         uint32_t seededDl0SinceDownsample = 0u;
+        uint32_t totalNewDl0ThisRun = 0u;
         for (size_t si = 0u; si < spiral.size() && mRunning.load(std::memory_order_acquire); ++si) {
             if (mWorldEpoch.load(std::memory_order_acquire) != curEpoch) break;
             mSeederQueueDepth.store(static_cast<uint32_t>(spiral.size() - si), std::memory_order_relaxed);
@@ -528,13 +793,18 @@ void LodManager::SeederLoop() {
             if (!sec0.Empty()) {
                 batchWrite.push_back(std::move(sec0));
                 ++seededDl0SinceDownsample;
+                ++totalNewDl0ThisRun;
                 if (batchWrite.size() >= 16u) {
                     bgDb.PutSectionsBatch(batchWrite);
+                    for (const auto& s : batchWrite) bgDb.DeleteGenSection(s.key);
                     {
                         std::lock_guard<std::mutex> slk(mStateMutex);
                         for (const auto& s : batchWrite) {
-                            mLoadedOrQueued.insert(s.key);
-                            mLoadQueue.push_front(s.key);
+                            mMissingDbKeys.erase(s.key);
+                            mKnownRealSections.insert(s.key);
+                            if (mInFlightKeys.insert(s.key).second) {
+                                mLoadQueue.push_front(s.key);
+                            }
                         }
                     }
                     batchWrite.clear();
@@ -542,28 +812,34 @@ void LodManager::SeederLoop() {
                 }
                 if (seededDl0SinceDownsample >= 64u) {
                     seededDl0SinceDownsample = 0u;
-                    BuildParentDetailLevels(bgDb, curEpoch);
+                    BuildParentDetailLevels(bgDb, curEpoch, true);
                 }
             }
             ::Sleep(2u); // Gentle CPU pacing so Minecraft maintains 100% smooth frametimes
         }
         if (!batchWrite.empty()) {
             bgDb.PutSectionsBatch(batchWrite);
+            for (const auto& s : batchWrite) bgDb.DeleteGenSection(s.key);
             {
                 std::lock_guard<std::mutex> slk(mStateMutex);
                 for (const auto& s : batchWrite) {
-                    mLoadedOrQueued.insert(s.key);
-                    mLoadQueue.push_front(s.key);
+                    mMissingDbKeys.erase(s.key);
+                    mKnownRealSections.insert(s.key);
+                    if (mInFlightKeys.insert(s.key).second) {
+                        mLoadQueue.push_front(s.key);
+                    }
                 }
             }
             batchWrite.clear();
             mWorkerCv.notify_all();
         }
         if (mRunning.load(std::memory_order_acquire) && mWorldEpoch.load(std::memory_order_acquire) == curEpoch) {
-            BuildParentDetailLevels(bgDb, curEpoch);
+            BuildParentDetailLevels(bgDb, curEpoch, totalNewDl0ThisRun > 0u);
         }
         mSeederQueueDepth.store(0u, std::memory_order_relaxed);
         mCachedSectionCount.store(static_cast<uint32_t>(bgDb.TotalSectionCount()), std::memory_order_relaxed);
+        mCachedGenSectionCount.store(static_cast<uint32_t>(bgDb.TotalGenSectionCount()), std::memory_order_relaxed);
+        mLastIncrementalSeedMs.store(::GetTickCount64(), std::memory_order_relaxed);
         bgDb.Close();
     }
 }

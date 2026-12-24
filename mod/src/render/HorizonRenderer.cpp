@@ -370,6 +370,8 @@ void HorizonRenderer::OnBeforeResize() noexcept {
     mLodReverseZ.Reset();
     mOutW = 0u;
     mOutH = 0u;
+    mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
+    mShadowDirty      = true;
 }
 
 void HorizonRenderer::Shutdown(bool processTerminating) noexcept {
@@ -642,13 +644,17 @@ bool HorizonRenderer::RecordLodPasses(
     mArena.TransitionForRead(cmdList);
     UploadHeightClipmapIfDirty(cmdList);
 
-    // 2. Gather resident sections to draw
+    // 2. Gather resident sections to draw; re-request any desired section evicted from GPU arena
     lod::LodManager::Instance().CopyDesiredSections(mDesiredKeysScratch);
     std::vector<const SectionGpuSlice*> drawList;
     drawList.reserve(mDesiredKeysScratch.size());
+    uint32_t reloadedThisFrame = 0u;
     for (const auto& k : mDesiredKeysScratch) {
         if (const auto* sl = mArena.FindSlice(k, mFrameCounter)) {
             drawList.push_back(sl);
+        } else if (reloadedThisFrame < 32u) {
+            lod::LodManager::Instance().RequestSectionLoad(k);
+            ++reloadedThisFrame;
         }
     }
 
@@ -766,6 +772,8 @@ bool HorizonRenderer::RecordLodPasses(
         cmdList->ResourceBarrier(1u, &bToSrv);
         QueryPerformanceCounter(&sT1);
         if (qpcFreq.QuadPart > 0) shadowCpuMs = static_cast<double>(sT1.QuadPart - sT0.QuadPart) * 1000.0 / static_cast<double>(qpcFreq.QuadPart);
+        core::LogFormat("INFO", "[HorizonShadow] Tier-1 shadow map refreshed: shadowDraws=%u shadowMs=%.2f res=%ux%u radius=%.0fm",
+                        shadowDraws, shadowCpuMs, mShadowMapRes, mShadowMapRes, mShadowRadius);
     }
 
     // 6. Main Reverse-Z Terrain + Water Pass (2 MRTs: Color + R32F Linear Distance)
@@ -843,8 +851,15 @@ bool HorizonRenderer::RecordLodPasses(
     tel.activeQuads           = mArena.ActiveQuadCount();
     tel.renderedSections      = static_cast<uint32_t>(drawList.size());
     tel.cachedSections        = lod::LodManager::Instance().CachedSectionCount();
+    tel.cachedGenSections     = lod::LodManager::Instance().CachedGenSectionCount();
     tel.seederQueueDepth      = lod::LodManager::Instance().SeederQueueDepth();
     tel.seededChunksTotal     = lod::LodManager::Instance().SeededChunksTotal();
+    tel.hostApiConnected      = lod::LodManager::Instance().IsHostApiConnected();
+    const auto hMeta          = lod::LodManager::Instance().HostWorldMeta();
+    tel.hostGenSamplerMask    = hMeta.hasGeneratorSampler;
+    tel.hostGeneratorType     = hMeta.generatorType;
+    tel.hostWorldSeed         = hMeta.randomSeed;
+    std::snprintf(tel.hostWorldName, sizeof(tel.hostWorldName), "%s", hMeta.levelName);
     tel.detectedNativeChunks  = nativeBlocks / 16.0f;
     tel.targetLodChunks       = static_cast<float>(effLodCh);
     tel.cpuSubmitMs           = cpuMs;
@@ -862,8 +877,8 @@ bool HorizonRenderer::RecordLodPasses(
     if (mLastStatsLogMs == 0ull || (nowMs - mLastStatsLogMs) >= 5000ull) {
         mLastStatsLogMs = nowMs;
         const double vramMbF = static_cast<double>(mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024.0 * 1024.0);
-        core::LogFormat("INFO", "[HorizonStats] sections=%u quads=%u drawCalls=%u lodMs=%.2f shadowMs=%.2f vramMB=%.1f (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch)",
-                        terrainDraws, drawnQuads, terrainDraws + shadowDraws, cpuMs, shadowCpuMs, vramMbF,
+        core::LogFormat("INFO", "[HorizonStats] sections=%u quads=%u drawCalls=%u shadowDraws=%u lodMs=%.2f shadowMs=%.2f vramMB=%.1f (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch)",
+                        terrainDraws, drawnQuads, terrainDraws + shadowDraws, shadowDraws, cpuMs, shadowCpuMs, vramMbF,
                         vibrantPtInterop ? "interop" : "standalone", ctx.outputWidth, ctx.outputHeight,
                         nativeBlocks / 16.0f, effLodCh);
     }
@@ -995,11 +1010,32 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     const float vFrac = (tel.lodVramCapMb > 0u) ? std::clamp(static_cast<float>(tel.lodVramUsedMb) / static_cast<float>(tel.lodVramCapMb), 0.0f, 1.0f) : 0.0f;
     ui->ProgressBar(vFrac, vramBuf);
 
-    char statBuf[224]{};
+    char statBuf[256]{};
     std::snprintf(statBuf, sizeof(statBuf),
-                  "Quads: %u  |  Sections: %u rendered / %u cached  |  R_native: %.1fch -> R_lod: %.0fch",
-                  tel.activeQuads, tel.renderedSections, tel.cachedSections, tel.detectedNativeChunks, tel.targetLodChunks);
+                  "Quads: %u  |  Sections: %u rendered (real=%u gen=%u)  |  R_native: %.1fch -> R_lod: %.0fch",
+                  tel.activeQuads, tel.renderedSections, tel.cachedSections, tel.cachedGenSections,
+                  tel.detectedNativeChunks, tel.targetLodChunks);
     ui->Text(statBuf);
+
+    char hostBuf[224]{};
+    const char* hostModeStr = "Off";
+    if (!tel.hostApiConnected) {
+        hostModeStr = "Not Loaded (BedrockInjector.dll)";
+    } else if (!s.enableHostWorldGen) {
+        hostModeStr = "Disabled";
+    } else if ((tel.hostGenSamplerMask & BEDROCK_HOST_SAMPLER_FLAT) != 0u) {
+        hostModeStr = "ACTIVE (Bedrock 1:1 Flat)";
+    } else if ((tel.hostGenSamplerMask & BEDROCK_HOST_SAMPLER_OVERWORLD) != 0u) {
+        hostModeStr = "ACTIVE (Bedrock 1:1 Overworld)";
+    } else {
+        hostModeStr = "Standby (Metadata Only)";
+    }
+    std::snprintf(hostBuf, sizeof(hostBuf),
+                  "HostGen: %s  |  Seed: %lld",
+                  hostModeStr, static_cast<long long>(tel.hostWorldSeed));
+    ui->TextColored(((tel.hostGenSamplerMask != 0u) && s.enableHostWorldGen) ? 0.45f : 0.75f,
+                    ((tel.hostGenSamplerMask != 0u) && s.enableHostWorldGen) ? 0.95f : 0.75f,
+                    0.55f, 1.0f, hostBuf);
 
     char perfBuf[192]{};
     std::snprintf(perfBuf, sizeof(perfBuf),
@@ -1041,6 +1077,12 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     int bgSeed = s.enableBackgroundSeeder ? 1 : 0;
     if (ui->Checkbox("Live-Safe Background LevelDB Seeder", &bgSeed)) { s.enableBackgroundSeeder = (bgSeed != 0); changed = true; }
 
+    int hostWg = s.enableHostWorldGen ? 1 : 0;
+    if (ui->Checkbox("Bedrock 1:1 Host WorldGen (Unexplored Terrain)", &hostWg)) {
+        s.enableHostWorldGen = (hostWg != 0);
+        changed = true;
+    }
+
     int sim4 = s.simulate4GbLaptopMode ? 1 : 0;
     if (ui->Checkbox("4 GB Laptop Simulation Mode (RTX 3050 Tier)", &sim4)) {
         s.simulate4GbLaptopMode = (sim4 != 0);
@@ -1050,6 +1092,8 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     if (ui->Button("Refresh Shadows")) { mShadowDirty = true; }
     ui->SameLine();
     if (ui->Button("Reload World Cache")) { OnWorldReset(tel.activeDimensionId); }
+    ui->SameLine();
+    if (ui->Button("Clear Generated Cache")) { lod::LodManager::Instance().ClearGeneratedCache(); }
 
     if (changed) {
         core::SettingsManager::Instance().Update(s, true);
