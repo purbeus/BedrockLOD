@@ -139,39 +139,50 @@ PSOut PSLodTerrain(VSOut i) {
         }
     }
 
-    float3 lit = float3(0.0, 0.0, 0.0);
+    // Match VibrantPT linear HDR radiance (0.31x ~ 1/pi) or standalone Vibrant Visuals pre-exposure (~0.25x tunable)
+    const bool  isInterop = (g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u;
+    const float scale     = (g_CamPos.w > 0.001) ? g_CamPos.w : (isInterop ? 0.31 : 0.25);
+    const float rain      = saturate(g_SkyZenith.w);
+
+    float3 outRgb = float3(0.0, 0.0, 0.0);
     if (dimId == 0u) {
-        // Overworld: matches VibrantPT / Vibrant Visuals linear HDR scale
-        float3 sunRad  = max(g_SunRadiance.rgb, float3(0.02, 0.02, 0.03));
-        float3 skyAmb  = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, 0.45) * (0.28 + 0.72 * skyL);
-        float3 direct  = i.albedo * sunRad * (ndotl * shadowVis * 0.95);
-        float3 ambient = i.albedo * skyAmb * (faceShade * ao * 0.55);
-        lit = direct + ambient;
+        // Overworld: exact rain/overcast sun attenuation + sky ambient matching VibrantPT
+        float3 sunRad   = max(g_SunRadiance.rgb, float3(0.02, 0.02, 0.03)) * (1.0 - 0.72 * rain);
+        float3 skyBase  = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, 0.45);
+        float  skyLuma  = dot(skyBase, float3(0.2126, 0.7152, 0.0722));
+        float3 overcast = lerp(skyBase, float3(skyLuma * 0.90, skyLuma * 0.95, skyLuma * 1.04), 0.55 * rain) * (1.0 - 0.32 * rain);
+        float3 skyAmb   = overcast * (0.28 + 0.72 * skyL);
+        float3 direct   = i.albedo * sunRad * (ndotl * shadowVis * 0.95);
+        float3 ambient  = i.albedo * skyAmb * (faceShade * ao * 0.58);
+        outRgb = (direct + ambient) * scale;
 
         if (isWater) {
-            float3 H = normalize(L + V);
-            float  fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
-            float  spec = pow(max(dot(N, H), 0.0), 64.0) * shadowVis;
-            float3 skyRefl = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, saturate(V.y * 1.4));
-            lit = lerp(lit, skyRefl * 0.85, fresnel * 0.72) + sunRad * (spec * 0.45);
+            // Physically balanced Schlick Fresnel sky reflection in true linear HDR radiance space
+            // (do NOT divide sky radiance by pi/0.31 in VibrantPT interop — matches native sky-reflecting water!)
+            float3 R       = reflect(-V, N);
+            float3 H       = normalize(L + V);
+            float  fresnel = 0.04 + 0.96 * pow(1.0 - saturate(dot(N, V)), 4.0);
+            float  spec    = pow(max(dot(N, H), 0.0), 64.0) * shadowVis * (1.0 - 0.78 * rain);
+            float3 skyRefl = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, saturate(R.y * 0.65 + 0.15));
+            float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
+            skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
+            float  reflExp = isInterop ? 0.88 : scale;
+            outRgb = lerp(outRgb, skyRefl * reflExp, fresnel * 0.85) + sunRad * (spec * 0.40 * scale);
         }
     } else if (dimId == 1u) {
         // Nether warm cavern bounce + directional rock relief
         float3 netherAmb = float3(0.28, 0.10, 0.08) * (0.55 + 0.45 * faceShade) * ao;
-        lit = i.albedo * netherAmb;
+        outRgb = (i.albedo * netherAmb) * scale;
     } else {
         // End pale violet skylight + crisp island silhouettes
         float3 endAmb = float3(0.22, 0.19, 0.28) * (0.50 + 0.50 * faceShade) * ao * shadowVis;
-        lit = i.albedo * endAmb;
+        outRgb = (i.albedo * endAmb) * scale;
     }
 
     if (isEmissive || blkL > 0.05) {
-        lit += i.albedo * (isEmissive ? 1.85 : (blkL * 0.55));
+        outRgb += (i.albedo * (isEmissive ? 1.85 : (blkL * 0.55))) * scale;
     }
 
-    // Match VibrantPT linear HDR radiance (0.31x ~ 1/pi) or standalone Vibrant Visuals pre-exposure (~0.25x tunable)
-    float scale = (g_CamPos.w > 0.001) ? g_CamPos.w
-        : (((g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u) ? 0.31 : 0.25);
-    o.color = float4(max(lit * scale, 0.0), 1.0);
+    o.color = float4(max(outRgb, 0.0), 1.0);
     return o;
 }

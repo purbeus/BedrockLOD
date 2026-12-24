@@ -542,6 +542,7 @@ void LodManager::OnTierChanged(bool lowVramTier) noexcept {
     mAllowedGenWorkers.store(lowVramTier ? 2u : genPoolMax, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
+        mResidentGpuKeys.clear();
         mInFlightKeys.clear();
         mLoadQueue.clear();
         mReadyUploads.clear();
@@ -582,6 +583,7 @@ void LodManager::ClearGeneratedCache() noexcept {
         std::lock_guard<std::mutex> lk(mStateMutex);
         mDatabase.ClearGenSections();
         mCachedGenSectionCount.store(0u, std::memory_order_relaxed);
+        mResidentGpuKeys.clear();
         mMissingDbKeys.clear();
         mInFlightKeys.clear();
         mHostGenQueuedKeys.clear();
@@ -622,6 +624,7 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
                 mDatabase.Close();
                 mDbOpenDim = -999;
                 mDesiredSections.clear();
+                mResidentGpuKeys.clear();
                 mInFlightKeys.clear();
                 mHostGenQueuedKeys.clear();
                 mMissingDbKeys.clear();
@@ -764,6 +767,7 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         // Clear active world on reset so the background poller detects the next entered world cleanly (never latching closed world!)
         mActiveWorld = bedrock::ActiveWorldInfo{};
         mDesiredSections.clear();
+        mResidentGpuKeys.clear();
         mInFlightKeys.clear();
         mHostGenQueuedKeys.clear();
         mMissingDbKeys.clear();
@@ -849,6 +853,8 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     for (size_t i = 0u; i < cap; ++i) {
         const SectionKey& k = allCands[i].key;
         mDesiredSections.push_back(k);
+        // Skip any section already resident in LodGpuArena (eliminates qDb=897 redundant reload thrash every 32m!)
+        if (mResidentGpuKeys.find(k) != mResidentGpuKeys.end()) continue;
         if (mInFlightKeys.find(k) == mInFlightKeys.end() &&
             mHostGenQueuedKeys.find(k) == mHostGenQueuedKeys.end() &&
             mMissingDbKeys.find(k) == mMissingDbKeys.end() &&
@@ -955,6 +961,7 @@ void LodManager::RequestSectionLoad(const SectionKey& key) noexcept {
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
         if (mActiveWorld.worldKey.empty()) return;
+        mResidentGpuKeys.erase(key); // Caller verified section is absent from GPU arena
         if (mInFlightKeys.find(key) != mInFlightKeys.end()) return;
         if (mHostGenQueuedKeys.find(key) != mHostGenQueuedKeys.end()) return;
         if (mMissingDbKeys.find(key) != mMissingDbKeys.end()) return;
@@ -965,6 +972,16 @@ void LodManager::RequestSectionLoad(const SectionKey& key) noexcept {
         needWake = true;
     }
     if (needWake) mWorkerCv.notify_one();
+}
+
+void LodManager::NotifySectionUploaded(const SectionKey& key) noexcept {
+    std::lock_guard<std::mutex> lk(mStateMutex);
+    mResidentGpuKeys.insert(key);
+}
+
+void LodManager::NotifySectionEvicted(const SectionKey& key) noexcept {
+    std::lock_guard<std::mutex> lk(mStateMutex);
+    mResidentGpuKeys.erase(key);
 }
 
 void LodManager::DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept {
@@ -988,6 +1005,7 @@ void LodManager::RequeueReadyUpload(ReadySectionUpload&& up) noexcept {
 
 void LodManager::EnqueueRealUpgradeLocked(const SectionKey& key, bool isCompleteReal) noexcept {
     mMissingDbKeys.erase(key);
+    mResidentGpuKeys.erase(key); // Allow freshly committed real chunks to upgrade existing gen/partial GPU slices!
     if (isCompleteReal) {
         mKnownRealSections.insert(key);
     }
@@ -1488,8 +1506,14 @@ void LodManager::SeederLoop() {
         const uint32_t curEpoch = mWorldEpoch.load(std::memory_order_acquire);
         const uint64_t nowMs    = ::GetTickCount64();
         const bool epochChanged = (curEpoch != lastEpoch);
-        const bool incDue       = mIncrementalSeedNeeded.load(std::memory_order_acquire) &&
-                                  (nowMs - mLastIncrementalSeedMs.load(std::memory_order_relaxed) >= 4000ull);
+        size_t dirtyCount = 0u;
+        {
+            std::lock_guard<std::mutex> slk(mStateMutex);
+            dirtyCount = mDirtyLiveDl0Sections.size();
+        }
+        const uint64_t incDebounceMs = (dirtyCount > 0u && dirtyCount <= 16u) ? 1500ull : 4000ull;
+        const bool incDue            = mIncrementalSeedNeeded.load(std::memory_order_acquire) &&
+                                       (nowMs - mLastIncrementalSeedMs.load(std::memory_order_relaxed) >= incDebounceMs);
         if (!epochChanged && !incDue) {
             ::Sleep(400u);
             continue;

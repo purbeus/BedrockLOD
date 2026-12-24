@@ -109,6 +109,7 @@ void LodGpuArena::Shutdown() noexcept {
     mSlices.clear();
     mFreeBlocks.clear();
     mRetired.clear();
+    mEvictedKeys.clear();
     mActiveQuads = 0u;
     mInitialized = false;
 }
@@ -116,11 +117,17 @@ void LodGpuArena::Shutdown() noexcept {
 void LodGpuArena::ClearAllSections() noexcept {
     mSlices.clear();
     mRetired.clear();
+    mEvictedKeys.clear();
     mFreeBlocks.clear();
     if (mArenaBytes > 0ull) {
         mFreeBlocks.push_back(FreeBlock{ 0u, static_cast<uint32_t>(mArenaBytes) });
     }
     mActiveQuads = 0u;
+}
+
+void LodGpuArena::DrainEvictedKeys(std::vector<lod::SectionKey>& outEvicted) noexcept {
+    outEvicted.clear();
+    outEvicted.swap(mEvictedKeys);
 }
 
 void LodGpuArena::BeginFrame(uint64_t frameIndex) noexcept {
@@ -197,6 +204,7 @@ void LodGpuArena::PruneUndesiredSections(uint64_t frameIndex, const ArenaEvictCo
         } else {
             mRetired.push_back(RetiredBlock{ sl.byteOffset, sl.byteSize, frameIndex });
         }
+        mEvictedKeys.push_back(k);
         mSlices.erase(it);
     }
 }
@@ -249,6 +257,7 @@ bool LodGpuArena::EvictLowestPrioritySection(
         mRetired.push_back(RetiredBlock{ victim.byteOffset, victim.byteSize, currentFrame });
         outFreedImmediately = false;
     }
+    mEvictedKeys.push_back(victim.key);
     mSlices.erase(bestIt);
     return true;
 }

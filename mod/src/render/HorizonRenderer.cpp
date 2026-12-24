@@ -680,13 +680,13 @@ bool HorizonRenderer::RecordLodPasses(
     const int  effLodCh   = core::SettingsManager::Instance().EffectiveLodChunks(cfg, activeTier);
     const float targetLodBlocks = static_cast<float>(effLodCh) * 16.0f;
 
-    // Live Variable Render Distance coupling
+    // Live Variable Render Distance coupling (clean 8-chunk crossfade inside Mojang's loaded perimeter)
     float nativeBlocks = (cfg.nativeDistOverrideChunks > 0)
         ? (static_cast<float>(cfg.nativeDistOverrideChunks) * 16.0f)
         : std::clamp(mFrameIn.detectedNativeRenderDistBlocks, 96.0f, 1024.0f);
-    const float fadeWidth = cfg.fadeWidthChunks * 16.0f;
-    const float fadeStart = std::max(32.0f, nativeBlocks - fadeWidth - 8.0f);
-    const float fadeEnd   = std::max(fadeStart + 12.0f, nativeBlocks - 8.0f);
+    const float fadeWidth = std::clamp(cfg.fadeWidthChunks * 16.0f, 24.0f, 40.0f);
+    const float fadeEnd   = std::max(nativeBlocks - 4.0f, 64.0f);
+    const float fadeStart = std::max(fadeEnd - fadeWidth, 32.0f);
 
     // Re-center Tier-2 Heightfield Clipmap if player moved > 256 blocks
     if (std::fabs(mFrameIn.cameraPos[0] - (mClipOriginX + mClipSizeBlocks * 0.5f)) > 256.0f ||
@@ -732,6 +732,7 @@ bool HorizonRenderer::RecordLodPasses(
     lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, 24u);
     for (auto& up : mPendingUploadsScratch) {
         if (mArena.UploadSection(cmdList, up.key, up.quads, mFrameCounter, evictCtx)) {
+            lod::LodManager::Instance().NotifySectionUploaded(up.key);
             SplatSectionHeightmap(up.key, up.maxHeightMap);
             const float ox = static_cast<float>(up.key.secX * (64 << up.key.detailLevel));
             const float oz = static_cast<float>(up.key.secZ * (64 << up.key.detailLevel));
@@ -741,6 +742,13 @@ bool HorizonRenderer::RecordLodPasses(
         } else {
             // Re-queue cleanly if per-frame staging cap or 3-frame GPU retirement deferred this tile
             lod::LodManager::Instance().RequeueReadyUpload(std::move(up));
+        }
+    }
+    {
+        std::vector<lod::SectionKey> evictedKeys;
+        mArena.DrainEvictedKeys(evictedKeys);
+        for (const auto& ek : evictedKeys) {
+            lod::LodManager::Instance().NotifySectionEvicted(ek);
         }
     }
     mArena.TransitionForRead(cmdList);

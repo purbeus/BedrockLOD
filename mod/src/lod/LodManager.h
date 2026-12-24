@@ -63,6 +63,10 @@ public:
     // Requests reload of a desired section missing from the GPU arena (e.g. after LRU eviction).
     void RequestSectionLoad(const SectionKey& key) noexcept;
 
+    // Tracks sections currently resident in LodGpuArena so RebuildDesiredRingSetLocked skips redundant DB reloads.
+    void NotifySectionUploaded(const SectionKey& key) noexcept;
+    void NotifySectionEvicted(const SectionKey& key) noexcept;
+
     // Clears the separate ahead-of-time generated cache (preserves real LevelDB/live sections).
     void ClearGeneratedCache() noexcept;
 
@@ -125,6 +129,7 @@ private:
     int32_t                                          mDbOpenDim = -999;
 
     std::vector<SectionKey>                          mDesiredSections;
+    std::unordered_set<SectionKey, SectionKeyHash>   mResidentGpuKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mInFlightKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mHostGenQueuedKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mMissingDbKeys;

@@ -59,6 +59,7 @@ public:
     [[nodiscard]] uint32_t ActiveQuadCount() const noexcept { return mActiveQuads; }
     [[nodiscard]] uint64_t FreeByteCount() const noexcept;
     [[nodiscard]] const SectionGpuSlice* FindSlice(const lod::SectionKey& key, uint64_t frameIndex) noexcept;
+    void DrainEvictedKeys(std::vector<lod::SectionKey>& outEvicted) noexcept;
 
 private:
     struct FreeBlock { uint32_t offset; uint32_t size; };
@@ -90,6 +91,7 @@ private:
 
     std::vector<FreeBlock>                                     mFreeBlocks;
     std::deque<RetiredBlock>                                   mRetired;
+    std::vector<lod::SectionKey>                               mEvictedKeys;
     std::unordered_map<lod::SectionKey, SectionGpuSlice, lod::SectionKeyHash> mSlices;
 };
 
