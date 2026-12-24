@@ -2,6 +2,7 @@
 #include "core/Logger.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace bedrocklod::render {
@@ -13,6 +14,30 @@ inline uint32_t AlignUpPow2(uint32_t v, uint32_t a) noexcept {
 
 inline uint32_t AlignUpMultiple32(uint32_t v, uint32_t a) noexcept {
     return ((v + a - 1u) / a) * a;
+}
+
+struct EvictRank {
+    uint8_t tier = 0u; // 0=undesired (evict first), 1=behind DL1..DL3, 2=front DL1..DL3, 3=near DL0 / coarse DL4..DL5 backdrop
+    float   dist = 0.0f;
+};
+
+EvictRank ComputeEvictRank(const lod::SectionKey& key, const ArenaEvictContext& ctx) noexcept {
+    const float secBlocks = static_cast<float>(lod::kSectionGridDim << key.detailLevel);
+    const float cxW       = (static_cast<float>(key.secX) + 0.5f) * secBlocks;
+    const float czW       = (static_cast<float>(key.secZ) + 0.5f) * secBlocks;
+    const float dx        = cxW - ctx.camX;
+    const float dz        = czW - ctx.camZ;
+    const float dist      = std::hypot(dx, dz);
+
+    const bool isDesired = (ctx.desiredSet == nullptr) || (ctx.desiredSet->find(key) != ctx.desiredSet->end());
+    if (!isDesired) {
+        return EvictRank{ 0u, dist };
+    }
+    if (key.detailLevel >= 4u || (key.detailLevel == 0u && dist <= ctx.nativeBlocks + 192.0f)) {
+        return EvictRank{ 3u, dist };
+    }
+    const float ndot = (dist > 1e-3f) ? ((dx * ctx.fwdX + dz * ctx.fwdZ) / dist) : 1.0f;
+    return EvictRank{ static_cast<uint8_t>((ndot < 0.0f) ? 1u : 2u), dist };
 }
 
 } // namespace
@@ -142,18 +167,89 @@ void LodGpuArena::FreeBytes(uint32_t offset, uint32_t size) noexcept {
     mFreeBlocks.swap(merged);
 }
 
-bool LodGpuArena::EvictOldestSection(uint64_t currentFrame) noexcept {
-    if (mSlices.empty()) return false;
-    auto oldest = mSlices.begin();
-    for (auto it = mSlices.begin(); it != mSlices.end(); ++it) {
-        if (it->second.lastUsedFrame < oldest->second.lastUsedFrame) {
-            oldest = it;
+uint64_t LodGpuArena::FreeByteCount() const noexcept {
+    uint64_t total = 0ull;
+    for (const auto& b : mFreeBlocks) total += b.size;
+    return total;
+}
+
+void LodGpuArena::PruneUndesiredSections(uint64_t frameIndex, const ArenaEvictContext& ctx) noexcept {
+    if (!mInitialized || ctx.desiredSet == nullptr || mSlices.empty()) return;
+    const uint64_t lowWater = (mArenaBytes * 15ull) / 100ull; // Keep >= 15% free headroom
+    if (FreeByteCount() >= lowWater) return;
+
+    std::vector<lod::SectionKey> toEvict;
+    toEvict.reserve(32u);
+    for (const auto& [k, sl] : mSlices) {
+        if (ctx.desiredSet->find(k) == ctx.desiredSet->end()) {
+            toEvict.push_back(k);
+            if (toEvict.size() >= 32u) break;
         }
     }
-    if (oldest->second.lastUsedFrame + 2ull >= currentFrame) return false;
-    mActiveQuads = (mActiveQuads >= oldest->second.quadCount) ? (mActiveQuads - oldest->second.quadCount) : 0u;
-    mRetired.push_back(RetiredBlock{ oldest->second.byteOffset, oldest->second.byteSize, currentFrame });
-    mSlices.erase(oldest);
+    for (const auto& k : toEvict) {
+        auto it = mSlices.find(k);
+        if (it == mSlices.end()) continue;
+        const SectionGpuSlice sl = it->second;
+        mActiveQuads = (mActiveQuads >= sl.quadCount) ? (mActiveQuads - sl.quadCount) : 0u;
+        // GPU-idle slices (not referenced in the last kRingSlots frames) can be freed immediately!
+        if (sl.lastUsedFrame + kRingSlots < frameIndex) {
+            FreeBytes(sl.byteOffset, sl.byteSize);
+        } else {
+            mRetired.push_back(RetiredBlock{ sl.byteOffset, sl.byteSize, frameIndex });
+        }
+        mSlices.erase(it);
+    }
+}
+
+bool LodGpuArena::EvictLowestPrioritySection(
+    uint64_t                 currentFrame,
+    const lod::SectionKey&   incomingKey,
+    const ArenaEvictContext& ctx,
+    bool&                    outFreedImmediately
+) noexcept {
+    outFreedImmediately = false;
+    if (mSlices.empty()) return false;
+
+    const EvictRank incRank = ComputeEvictRank(incomingKey, ctx);
+    auto bestIt = mSlices.end();
+    EvictRank bestRank{ 255u, -1.0f };
+    bool bestGpuIdle = false;
+
+    for (auto it = mSlices.begin(); it != mSlices.end(); ++it) {
+        const EvictRank r = ComputeEvictRank(it->first, ctx);
+        // Never evict a strictly higher-priority slice (e.g. near DL0 or DL4..DL5 backdrop) for a lower-priority tile!
+        if (r.tier > incRank.tier) continue;
+        if (r.tier == incRank.tier && r.tier >= 3u) continue; // Never thrash protected Wave 0/1 slices against each other
+
+        const bool gpuIdle = (it->second.lastUsedFrame + kRingSlots < currentFrame);
+        bool better = false;
+        if (bestIt == mSlices.end()) {
+            better = true;
+        } else if (r.tier != bestRank.tier) {
+            better = (r.tier < bestRank.tier); // Evict undesired first, then behind-camera, then far in-front
+        } else if (gpuIdle != bestGpuIdle) {
+            better = gpuIdle; // Strongly prefer 100% GPU-idle slices (reclaimable immediately without 3-frame wait!)
+        } else {
+            better = (r.dist > bestRank.dist); // Farthest first within same tier
+        }
+        if (better) {
+            bestIt      = it;
+            bestRank    = r;
+            bestGpuIdle = gpuIdle;
+        }
+    }
+
+    if (bestIt == mSlices.end()) return false;
+    const SectionGpuSlice victim = bestIt->second;
+    mActiveQuads = (mActiveQuads >= victim.quadCount) ? (mActiveQuads - victim.quadCount) : 0u;
+    if (bestGpuIdle) {
+        FreeBytes(victim.byteOffset, victim.byteSize);
+        outFreedImmediately = true;
+    } else {
+        mRetired.push_back(RetiredBlock{ victim.byteOffset, victim.byteSize, currentFrame });
+        outFreedImmediately = false;
+    }
+    mSlices.erase(bestIt);
     return true;
 }
 
@@ -161,7 +257,8 @@ bool LodGpuArena::UploadSection(
     ID3D12GraphicsCommandList*       cmdList,
     const lod::SectionKey&           key,
     const std::vector<lod::LodQuad>& quads,
-    uint64_t                         frameIndex
+    uint64_t                         frameIndex,
+    const ArenaEvictContext&         ctx
 ) noexcept {
     if (!mInitialized || cmdList == nullptr || quads.empty()) return false;
     const uint32_t rawBytes    = static_cast<uint32_t>(quads.size() * sizeof(lod::LodQuad));
@@ -171,16 +268,33 @@ bool LodGpuArena::UploadSection(
     // Enforce per-frame upload staging cap (< 0.5 ms budget)
     if (mStagingCursor + stagedBytes > mStagingSlotBytes) return false;
 
-    // Retire old slice if replacing
+    // Retire old slice if replacing (free immediately if GPU-idle)
     if (auto it = mSlices.find(key); it != mSlices.end()) {
-        mActiveQuads = (mActiveQuads >= it->second.quadCount) ? (mActiveQuads - it->second.quadCount) : 0u;
-        mRetired.push_back(RetiredBlock{ it->second.byteOffset, it->second.byteSize, frameIndex });
+        const SectionGpuSlice oldSl = it->second;
+        mActiveQuads = (mActiveQuads >= oldSl.quadCount) ? (mActiveQuads - oldSl.quadCount) : 0u;
+        if (oldSl.lastUsedFrame + kRingSlots < frameIndex) {
+            FreeBytes(oldSl.byteOffset, oldSl.byteSize);
+        } else {
+            mRetired.push_back(RetiredBlock{ oldSl.byteOffset, oldSl.byteSize, frameIndex });
+        }
         mSlices.erase(it);
     }
 
     uint32_t dstOff = 0u;
+    uint32_t deferredEvictions = 0u;
+    uint32_t immediateEvictions = 0u;
     while (!AllocBytes(allocSz, dstOff)) {
-        if (!EvictOldestSection(frameIndex)) return false;
+        bool freedNow = false;
+        if (!EvictLowestPrioritySection(frameIndex, key, ctx, freedNow)) {
+            return false;
+        }
+        if (freedNow) {
+            if (++immediateEvictions >= 64u) return false;
+        } else {
+            // Cap deferred (in-flight) evictions per failed upload so we NEVER cascade-evict the whole arena
+            // while waiting kRingSlots frames for mRetired memory to recycle!
+            if (++deferredEvictions >= 2u) return false;
+        }
     }
     if ((dstOff % static_cast<uint32_t>(sizeof(lod::LodQuad))) != 0u) {
         core::LogFormat("ERROR", "[LodGpuArena] Misaligned dstOff=%u (not multiple of 12)!", dstOff);

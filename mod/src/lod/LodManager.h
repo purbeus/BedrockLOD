@@ -54,6 +54,9 @@ public:
     // Drains ready greedy-meshed sections to upload on the GPU render thread (bounded per frame).
     void DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept;
 
+    // Pushes an upload back to the front of the ready queue if GPU staging or arena retirement deferred it.
+    void RequeueReadyUpload(ReadySectionUpload&& up) noexcept;
+
     // Returns current visible section keys desired for this frame's quadtree rings.
     void CopyDesiredSections(std::vector<SectionKey>& outKeys) const noexcept;
 
@@ -90,6 +93,7 @@ private:
     void ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) noexcept;
     void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, bool rebuildChangedParents);
     void RebuildAncestorParents(LodDatabase& bgDb, uint32_t curEpoch, const std::vector<SectionKey>& changedDl0);
+    void EnqueueRealUpgradeLocked(const SectionKey& key, bool isCompleteReal) noexcept;
     void RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks);
     bool EnsureDatabaseOpenForDim(int32_t dimId);
 

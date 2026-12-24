@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace bedrocklod::render {
 namespace {
@@ -709,35 +711,151 @@ bool HorizonRenderer::RecordLodPasses(
         mHeightClipDirty  = true;
     }
 
-    // 1. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (< 0.5 ms budget)
+    // 1. Copy desired sections first so GPU arena eviction & pruning know exact active priorities
+    lod::LodManager::Instance().CopyDesiredSections(mDesiredKeysScratch);
+    std::unordered_set<lod::SectionKey, lod::SectionKeyHash> desiredSet;
+    desiredSet.reserve(mDesiredKeysScratch.size() * 2u + 16u);
+    for (const auto& k : mDesiredKeysScratch) desiredSet.insert(k);
+
+    const float fwdLen = std::hypot(camFwdXZ[0], camFwdXZ[1]);
+    const ArenaEvictContext evictCtx{
+        mFrameIn.cameraPos[0], mFrameIn.cameraPos[2],
+        (fwdLen > 1e-4f) ? (camFwdXZ[0] / fwdLen) : 0.0f,
+        (fwdLen > 1e-4f) ? (camFwdXZ[1] / fwdLen) : -1.0f,
+        nativeBlocks,
+        &desiredSet
+    };
+
+    // 2. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (up to 24 sections, capped by 4MB/8MB staging!)
     mArena.BeginFrame(mFrameCounter);
-    lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, isLowTier ? 8u : 24u);
-    for (const auto& up : mPendingUploadsScratch) {
-        if (mArena.UploadSection(cmdList, up.key, up.quads, mFrameCounter)) {
+    mArena.PruneUndesiredSections(mFrameCounter, evictCtx);
+    lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, 24u);
+    for (auto& up : mPendingUploadsScratch) {
+        if (mArena.UploadSection(cmdList, up.key, up.quads, mFrameCounter, evictCtx)) {
             SplatSectionHeightmap(up.key, up.maxHeightMap);
             const float ox = static_cast<float>(up.key.secX * (64 << up.key.detailLevel));
             const float oz = static_cast<float>(up.key.secZ * (64 << up.key.detailLevel));
             if (std::hypot(ox - mFrameIn.cameraPos[0], oz - mFrameIn.cameraPos[2]) < mShadowRadius + 256.0f) {
                 ++mShadowPendingUploads;
             }
+        } else {
+            // Re-queue cleanly if per-frame staging cap or 3-frame GPU retirement deferred this tile
+            lod::LodManager::Instance().RequeueReadyUpload(std::move(up));
         }
     }
     mArena.TransitionForRead(cmdList);
     UploadHeightClipmapIfDirty(cmdList);
 
-    // 2. Gather resident sections to draw; re-request any desired section evicted from GPU arena
-    lod::LodManager::Instance().CopyDesiredSections(mDesiredKeysScratch);
-    std::vector<const SectionGpuSlice*> drawList;
-    drawList.reserve(mDesiredKeysScratch.size());
+    // 3. Distant-Horizons-style Quadtree Parent-Child Render Fallback:
+    //    - Resident desired sections draw directly.
+    //    - Missing desired sections trigger reload AND walk up ancestors (DL+1..DL5) to draw any resident parent!
+    //    - Completely covered ancestors (all 4 children resident/covered) are suppressed to eliminate overdraw.
+    //    - Draw list is sorted front-to-back by detailLevel (DL0 first -> DL5 last) with Reverse-Z fallback bias.
+    auto floorDiv2 = [](int32_t v) noexcept -> int32_t {
+        return (v >= 0) ? (v >> 1) : -(((-v) + 1) >> 1);
+    };
+
+    std::unordered_map<lod::SectionKey, const SectionGpuSlice*, lod::SectionKeyHash> residentDesired;
+    residentDesired.reserve(mDesiredKeysScratch.size() + 32u);
+    std::vector<lod::SectionKey> missingDesired;
+    missingDesired.reserve(mDesiredKeysScratch.size() / 2u + 16u);
+
     uint32_t reloadedThisFrame = 0u;
     for (const auto& k : mDesiredKeysScratch) {
         if (const auto* sl = mArena.FindSlice(k, mFrameCounter)) {
-            drawList.push_back(sl);
-        } else if (reloadedThisFrame < 32u) {
-            lod::LodManager::Instance().RequestSectionLoad(k);
-            ++reloadedThisFrame;
+            residentDesired.emplace(k, sl);
+        } else {
+            missingDesired.push_back(k);
+            if (reloadedThisFrame < 48u) {
+                lod::LodManager::Instance().RequestSectionLoad(k);
+                ++reloadedThisFrame;
+            }
         }
     }
+
+    // Bottom-up complete-coverage propagation (DL0 -> DL4): a parent p is completely covered if all 4 children are covered
+    std::unordered_set<lod::SectionKey, lod::SectionKeyHash> coveredSet;
+    coveredSet.reserve(residentDesired.size() * 2u + 32u);
+    for (const auto& [k, _] : residentDesired) {
+        if (k.detailLevel < 4u) coveredSet.insert(k);
+    }
+    for (uint8_t pdl = 1u; pdl <= 5u; ++pdl) {
+        std::unordered_set<lod::SectionKey, lod::SectionKeyHash> candidateParents;
+        for (const auto& ck : coveredSet) {
+            if (ck.detailLevel == static_cast<uint8_t>(pdl - 1u)) {
+                candidateParents.insert(lod::SectionKey{ pdl, floorDiv2(ck.secX), floorDiv2(ck.secZ) });
+            }
+        }
+        for (const auto& pk : candidateParents) {
+            const int32_t bx = pk.secX * 2;
+            const int32_t bz = pk.secZ * 2;
+            if (coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz     }) &&
+                coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz     }) &&
+                coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz + 1 }) &&
+                coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz + 1 })) {
+                coveredSet.insert(pk);
+            }
+        }
+    }
+
+    struct DrawItem {
+        const SectionGpuSlice* slice      = nullptr;
+        bool                   isFallback = false;
+    };
+    std::unordered_map<lod::SectionKey, DrawItem, lod::SectionKeyHash> drawMap;
+    drawMap.reserve(residentDesired.size() + 64u);
+
+    static constexpr float kPrimaryRingInner[6] = { 0.0f, 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f };
+    for (const auto& [k, sl] : residentDesired) {
+        // Suppress coarse DL4..DL5 backdrop tile if ALL 4 of its child quadrants are already completely covered!
+        if (k.detailLevel >= 4u && coveredSet.count(k) != 0u) continue;
+        bool fallbackBias = false;
+        if (k.detailLevel >= 4u) {
+            const float secBlocks = static_cast<float>(lod::kSectionGridDim << k.detailLevel);
+            const float cxW = (static_cast<float>(k.secX) + 0.5f) * secBlocks;
+            const float czW = (static_cast<float>(k.secZ) + 0.5f) * secBlocks;
+            const float dist = std::hypot(cxW - mFrameIn.cameraPos[0], czW - mFrameIn.cameraPos[2]);
+            // Apply subtle Reverse-Z fallback bias whenever a coarse backdrop tile overlaps inner rings
+            if (dist - secBlocks * 0.72f < kPrimaryRingInner[k.detailLevel]) {
+                fallbackBias = true;
+            }
+        }
+        drawMap.emplace(k, DrawItem{ sl, fallbackBias });
+    }
+
+    // For every missing desired section, walk up quadtree ancestors to draw the nearest resident parent!
+    for (const auto& mk : missingDesired) {
+        int32_t psx = mk.secX;
+        int32_t psz = mk.secZ;
+        for (uint8_t pdl = static_cast<uint8_t>(mk.detailLevel + 1u); pdl <= 5u; ++pdl) {
+            psx = floorDiv2(psx);
+            psz = floorDiv2(psz);
+            const lod::SectionKey pk{ pdl, psx, psz };
+            if (const auto* psl = mArena.FindSlice(pk, mFrameCounter)) {
+                auto it = drawMap.find(pk);
+                if (it == drawMap.end()) {
+                    drawMap.emplace(pk, DrawItem{ psl, true });
+                } else {
+                    it->second.isFallback = true;
+                }
+                break;
+            }
+        }
+    }
+
+    std::vector<DrawItem> drawList;
+    drawList.reserve(drawMap.size());
+    for (const auto& [_, item] : drawMap) {
+        drawList.push_back(item);
+    }
+    // Sort front-to-back by detailLevel (DL0 first -> DL5 last) so hardware Reverse-Z Early-Z rejects
+    // any coarse fallback parent pixels beneath resident finer children!
+    std::sort(drawList.begin(), drawList.end(), [](const DrawItem& a, const DrawItem& b) {
+        if (a.slice->key.detailLevel != b.slice->key.detailLevel) {
+            return a.slice->key.detailLevel < b.slice->key.detailLevel;
+        }
+        return a.slice->quadOffset < b.slice->quadOffset;
+    });
 
     // 3. Smart Amortized Tier-1 Distant Sun Shadow Map check (0.00 ms on steady frames;
     //    NEVER re-rasterize on every individual section upload!)
@@ -842,7 +960,8 @@ bool HorizonRenderer::RecordLodPasses(
         cmdList->OMSetRenderTargets(0u, nullptr, FALSE, &shadDsv);
         cmdList->SetPipelineState(mShadowPso.Get());
 
-        for (const auto* sl : drawList) {
+        for (const auto& item : drawList) {
+            const auto* sl = item.slice;
             if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
             if (std::hypot(static_cast<float>(sl->originX) - mFrameIn.cameraPos[0],
                            static_cast<float>(sl->originZ) - mFrameIn.cameraPos[2]) > mShadowRadius + 512.0f) {
@@ -894,10 +1013,11 @@ bool HorizonRenderer::RecordLodPasses(
 
     uint32_t terrainDraws = 0u;
     uint32_t drawnQuads   = 0u;
-    for (const auto* sl : drawList) {
+    for (const auto& item : drawList) {
+        const auto* sl = item.slice;
         if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
         uint32_t rc[4]{
-            static_cast<uint32_t>(sl->originX), 0u, static_cast<uint32_t>(sl->originZ),
+            static_cast<uint32_t>(sl->originX), item.isFallback ? 1u : 0u, static_cast<uint32_t>(sl->originZ),
             (sl->blockStep & 0xFFu) | (sl->quadOffset << 8u)
         };
         cmdList->SetGraphicsRoot32BitConstants(1u, 4u, rc, 0u);

@@ -30,6 +30,12 @@ VSOut VSLodTerrain(uint vertexId : SV_VertexID) {
     VSOut o;
     float3 relPos = worldPos - g_CamPos.xyz;
     o.clipPos   = mul(float4(relPos, 1.0), g_ViewProj);
+    // Reverse-Z depth nudge for quadtree parent fallback tiles (g_SecOriginBlocks.y != 0):
+    // slightly smaller Z = slightly further, so hardware Early-Z cleanly rejects parent pixels
+    // beneath already-drawn finer DL0..DL3 children without z-fighting or valley poke-through.
+    if (g_SecOriginBlocks.y != 0) {
+        o.clipPos.z *= 0.996;
+    }
     o.worldPos  = worldPos;
     o.normal    = nrm;
     o.albedo    = alb;

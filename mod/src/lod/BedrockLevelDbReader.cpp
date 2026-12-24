@@ -863,14 +863,32 @@ bool BedrockLevelDbReader::OpenReadOnly(const std::filesystem::path& worldDir) {
                 ++mStats.liveSstFiles;
             }
         }
+        std::set<std::string> addedLogs;
         for (uint64_t num : logNums) {
             char nameBuf[32]{};
             std::snprintf(nameBuf, sizeof(nameBuf), "%06llu.log", static_cast<unsigned long long>(num));
             auto p = mDbDir / nameBuf;
             if (std::filesystem::is_regular_file(p, ec)) {
                 mFiles.push_back(SstFileInfo{ num, p, true });
+                addedLogs.insert(p.filename().string());
                 ++mStats.walFiles;
             }
+        }
+        // Also overlay any newer .log WAL files present in db/ not yet flushed into MANIFEST
+        std::vector<std::filesystem::path> extraLogs;
+        for (const auto& e : std::filesystem::directory_iterator(mDbDir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            if (e.path().extension() == ".log") {
+                const auto fname = e.path().filename().string();
+                if (addedLogs.find(fname) == addedLogs.end()) {
+                    extraLogs.push_back(e.path());
+                }
+            }
+        }
+        std::sort(extraLogs.begin(), extraLogs.end());
+        for (const auto& lp : extraLogs) {
+            mFiles.push_back(SstFileInfo{ 0ull, lp, true });
+            ++mStats.walFiles;
         }
     } else {
         // Fallback: enumerate all .ldb / .log files directly

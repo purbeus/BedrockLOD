@@ -107,6 +107,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
             if (z < 63u && sec.maxHeightMap[col + 64u] > hCenter + 1u) ++higherNeighbors;
             const uint8_t macroAo = static_cast<uint8_t>(255u - higherNeighbors * 24u);
 
+            const uint8_t detailLevel = sec.key.detailLevel;
             bool placedTopSolid = false;
             bool placedTopWater = false;
 
@@ -117,6 +118,12 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                 const int32_t yBot  = sp.YBottomWorld();
                 const uint32_t h    = static_cast<uint32_t>(std::max(1, sp.Height()));
 
+                // On coarse distant rings (DL2..DL5), skip buried subsurface solid spans beneath an already-emitted
+                // topmost solid surface (keeps water + seafloor intact while slashing hidden underground quads!).
+                if (detailLevel >= 2u && !isWater && placedTopSolid) {
+                    continue;
+                }
+
                 if (isWater && !placedTopWater) {
                     placedTopWater = true;
                     watGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 255u };
@@ -124,15 +131,15 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                     placedTopSolid = true;
                     topGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), macroAo };
                 } else {
-                    // Secondary overhang / cavern ceiling / seafloor span top face
+                    // Secondary overhang / cavern ceiling / seafloor span top face (DL0..DL1 only)
                     auto& dst = isWater ? out.waterQuads : out.opaqueQuads;
                     dst.push_back(PackQuad(x, z, yTop + 1, 1u, 1u, kFacePosY,
                                            sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
                                            sp.R(), sp.G(), sp.B(), macroAo));
                 }
 
-                // Emit underside (-Y) only for overhangs / floating End islands (gap below)
-                if (si + 1u < end && !isWater) {
+                // Emit underside (-Y) only on DL0 overhangs / floating End islands (never needed at >=128m distant rings)
+                if (detailLevel == 0u && si + 1u < end && !isWater) {
                     const ColumnSpan below = sec.spans[si + 1u];
                     if (below.YTopWorld() < yBot - 1) {
                         out.opaqueQuads.push_back(PackQuad(
@@ -143,7 +150,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                     }
                 }
 
-                // Side faces (+X, -X, +Z, -Z) with neighbor-column culling
+                // Side faces (+X, -X, +Z, -Z) with strict exposed-interval neighbor-column culling
                 uint8_t sideR = sp.R(), sideG = sp.G(), sideB = sp.B();
                 if (sp.Meta() == 1u && !isWater) {
                     // Grass-block side blends gently toward earthy dirt-brown
@@ -158,25 +165,34 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
 
                 for (int d = 0; d < 4; ++d) {
                     if (!ColumnOccludes(sec, static_cast<int>(x) + kDx[d], static_cast<int>(z) + kDz[d], yTop, yBot, isWater)) {
-                        // Trim bottom of occluded side face if neighbor has a shorter solid column
+                        // Trim exposed interval [emitBot .. emitTop] against all neighbor spans (multi-span aware!)
                         int32_t emitBot = yBot;
+                        int32_t emitTop = yTop;
                         const int nx = static_cast<int>(x) + kDx[d];
                         const int nz = static_cast<int>(z) + kDz[d];
                         if (nx >= 0 && nx < 64 && nz >= 0 && nz < 64) {
                             const uint32_t nCol = static_cast<uint32_t>(nz * 64 + nx);
                             const uint32_t nb = sec.colOffsets[nCol];
                             const uint32_t ne = sec.colOffsets[nCol + 1u];
-                            for (uint32_t ni = nb; ni < ne; ++ni) {
-                                const ColumnSpan ns = sec.spans[ni];
-                                if (!isWater && (ns.Flags() & kSpanFlagWater) != 0u) continue;
-                                if (ns.YTopWorld() >= emitBot && ns.YBottomWorld() <= emitBot) {
-                                    emitBot = std::min(yTop, ns.YTopWorld() + 1);
+                            for (int pass = 0; pass < 2; ++pass) {
+                                for (uint32_t ni = nb; ni < ne; ++ni) {
+                                    const ColumnSpan ns = sec.spans[ni];
+                                    if (!isWater && (ns.Flags() & kSpanFlagWater) != 0u) continue;
+                                    const int32_t nt = ns.YTopWorld();
+                                    const int32_t nbw = ns.YBottomWorld();
+                                    if (nt >= emitBot && nbw <= emitBot) {
+                                        emitBot = nt + 1;
+                                    }
+                                    if (nbw <= emitTop && nt >= emitTop) {
+                                        emitTop = nbw - 1;
+                                    }
                                 }
                             }
                         }
-                        const uint32_t emitH = static_cast<uint32_t>(std::max(1, yTop - emitBot + 1));
+                        if (emitBot > emitTop) continue;
+                        const uint32_t emitH = static_cast<uint32_t>(emitTop - emitBot + 1);
                         sideDst.push_back(PackQuad(
-                            x, z, yTop + 1, 1u, std::min(emitH, h), kFace[d],
+                            x, z, emitTop + 1, 1u, std::min(emitH, h), kFace[d],
                             sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
                             sideR, sideG, sideB, 235u
                         ));
