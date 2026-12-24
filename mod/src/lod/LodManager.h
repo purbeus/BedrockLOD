@@ -25,6 +25,7 @@ struct ReadySectionUpload {
     SectionKey           key{};
     std::vector<LodQuad> quads;
     uint16_t             maxHeightMap[kSectionColumns]{};
+    uint8_t              retryCount = 0u;
 };
 
 // Orchestrates quadtree ring selection (variable R_native & R_lod), SQLite WAL section loading,
@@ -66,6 +67,7 @@ public:
     // Tracks sections currently resident in LodGpuArena so RebuildDesiredRingSetLocked skips redundant DB reloads.
     void NotifySectionUploaded(const SectionKey& key) noexcept;
     void NotifySectionEvicted(const SectionKey& key) noexcept;
+    void ClearResidentGpuKeys() noexcept;
 
     // Clears the separate ahead-of-time generated cache (preserves real LevelDB/live sections).
     void ClearGeneratedCache() noexcept;

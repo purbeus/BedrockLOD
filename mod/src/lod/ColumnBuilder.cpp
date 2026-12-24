@@ -241,6 +241,8 @@ void ColumnBuilder::Downsample2x2(
 
             intervals.clear();
             uint16_t maxH = 0u;
+            int32_t  childTopYs[4]{};
+            uint32_t childTopCount = 0u;
 
             for (uint32_t dz = 0u; dz < 2u; ++dz) {
                 for (uint32_t dx = 0u; dx < 2u; ++dx) {
@@ -248,6 +250,9 @@ void ColumnBuilder::Downsample2x2(
                     maxH = std::max(maxH, child->maxHeightMap[cCol]);
                     const uint32_t beg = child->colOffsets[cCol];
                     const uint32_t end = child->colOffsets[cCol + 1u];
+                    if (beg < end && childTopCount < 4u) {
+                        childTopYs[childTopCount++] = child->spans[beg].YTopWorld();
+                    }
                     for (uint32_t si = beg; si < end; ++si) {
                         const ColumnSpan sp = child->spans[si];
                         const int32_t top = sp.YTopWorld();
@@ -283,6 +288,31 @@ void ColumnBuilder::Downsample2x2(
                 }
             }
 
+            if (intervals.empty()) continue;
+
+            // Majority/median height suppression: prevent 1 narrow tower/mob-farm outlier from inflating into
+            // giant 32x32 skyscrapers across DL1..DL5 when maxY - medianY > 12!
+            if (childTopCount >= 3u) {
+                std::sort(childTopYs, childTopYs + childTopCount);
+                const int32_t medianY = childTopYs[childTopCount - 2u]; // 2nd-highest of 3 or 4 children
+                if (childTopYs[childTopCount - 1u] - medianY > 12) {
+                    const int32_t capY = medianY;
+                    intervals.erase(
+                        std::remove_if(intervals.begin(), intervals.end(), [&](const Interval& iv) {
+                            return iv.weight <= 1u && iv.yBot > capY;
+                        }),
+                        intervals.end()
+                    );
+                    for (auto& iv : intervals) {
+                        if (iv.yTop > capY) {
+                            iv.yTop = capY;
+                            if (iv.yBot > iv.yTop) iv.yBot = iv.yTop;
+                        }
+                    }
+                    const uint16_t capBiased = static_cast<uint16_t>(std::clamp(capY - kWorldMinY, 0, 1023));
+                    maxH = std::min(maxH, capBiased);
+                }
+            }
             if (intervals.empty()) continue;
             std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
                 return a.yTop > b.yTop;

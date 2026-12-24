@@ -22,6 +22,26 @@ VSOut VSLodTerrain(uint vertexId : SV_VertexID) {
     uint triVert   = vertexId % 6u;
 
     LodQuad q = g_QuadArena[quadIdx];
+
+    // 4-bit quadrant-culled parent fallback (bits 0..3 of g_SecOriginBlocks.y):
+    // Degenerate any quad whose quadrant is already covered by a resident finer child (zero slab overlap/z-fighting!)
+    uint secFlags    = uint(g_SecOriginBlocks.y);
+    uint coveredMask = secFlags & 0xFu;
+    if (coveredMask != 0u) {
+        uint qx   = ((q.word0 & 63u) >= 32u) ? 1u : 0u;
+        uint qz   = (((q.word0 >> 6u) & 63u) >= 32u) ? 1u : 0u;
+        uint qBit = 1u << ((qz << 1u) | qx);
+        if ((coveredMask & qBit) != 0u) {
+            VSOut deg;
+            deg.clipPos   = float4(0.0, 0.0, 0.0, 0.0);
+            deg.worldPos  = float3(0.0, 0.0, 0.0);
+            deg.normal    = float3(0.0, 1.0, 0.0);
+            deg.albedo    = float3(0.0, 0.0, 0.0);
+            deg.lightData = float4(0.0, 0.0, 0.0, 0.0);
+            return deg;
+        }
+    }
+
     float3 worldPos, nrm, alb;
     float skyL, blkL, ao;
     uint flags;
@@ -30,10 +50,8 @@ VSOut VSLodTerrain(uint vertexId : SV_VertexID) {
     VSOut o;
     float3 relPos = worldPos - g_CamPos.xyz;
     o.clipPos   = mul(float4(relPos, 1.0), g_ViewProj);
-    // Reverse-Z depth nudge for quadtree parent fallback tiles (g_SecOriginBlocks.y != 0):
-    // slightly smaller Z = slightly further, so hardware Early-Z cleanly rejects parent pixels
-    // beneath already-drawn finer DL0..DL3 children without z-fighting or valley poke-through.
-    if (g_SecOriginBlocks.y != 0) {
+    // Reverse-Z depth nudge for quadtree parent fallback tiles (bit 4 of g_SecOriginBlocks.y)
+    if ((secFlags & 0x10u) != 0u) {
         o.clipPos.z *= 0.996;
     }
     o.worldPos  = worldPos;
@@ -139,35 +157,38 @@ PSOut PSLodTerrain(VSOut i) {
         }
     }
 
-    // Match VibrantPT linear HDR radiance (0.31x ~ 1/pi) or standalone Vibrant Visuals pre-exposure (~0.25x tunable)
+    // Match VibrantPT linear HDR radiance (~0.37x in interop) or standalone Vibrant Visuals pre-exposure (~0.25x tunable)
     const bool  isInterop = (g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u;
-    const float scale     = (g_CamPos.w > 0.001) ? g_CamPos.w : (isInterop ? 0.31 : 0.25);
+    const float scale     = (g_CamPos.w > 0.001) ? g_CamPos.w : (isInterop ? 0.37 : 0.25);
     const float rain      = saturate(g_SkyZenith.w);
+    const float dayElev   = saturate(g_SunDir.w * 2.5 + 0.35);
 
     float3 outRgb = float3(0.0, 0.0, 0.0);
     if (dimId == 0u) {
-        // Overworld: exact rain/overcast sun attenuation + sky ambient matching VibrantPT
+        // Overworld: sunlit warmth/luminance + warm GI bounce matched to VibrantPT across the 8ch seam
         float3 sunRad   = max(g_SunRadiance.rgb, float3(0.02, 0.02, 0.03)) * (1.0 - 0.72 * rain);
-        float3 skyBase  = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, 0.45);
+        float3 skyBase  = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, 0.42);
         float  skyLuma  = dot(skyBase, float3(0.2126, 0.7152, 0.0722));
         float3 overcast = lerp(skyBase, float3(skyLuma * 0.90, skyLuma * 0.95, skyLuma * 1.04), 0.55 * rain) * (1.0 - 0.32 * rain);
-        float3 skyAmb   = overcast * (0.28 + 0.72 * skyL);
-        float3 direct   = i.albedo * sunRad * (ndotl * shadowVis * 0.95);
-        float3 ambient  = i.albedo * skyAmb * (faceShade * ao * 0.58);
+        float3 warmBounce = float3(1.06, 1.02, 0.92) * (0.14 * dayElev * (1.0 - 0.75 * rain));
+        float3 skyAmb   = overcast * (0.34 + 0.66 * skyL) + sunRad * warmBounce;
+        float3 direct   = i.albedo * sunRad * (ndotl * shadowVis * 1.12);
+        float3 ambient  = i.albedo * skyAmb * (faceShade * ao * 0.64);
         outRgb = (direct + ambient) * scale;
 
         if (isWater) {
-            // Physically balanced Schlick Fresnel sky reflection in true linear HDR radiance space
-            // (do NOT divide sky radiance by pi/0.31 in VibrantPT interop — matches native sky-reflecting water!)
+            // Match VibrantPT rich translucent turquoise-teal water body + Schlick Fresnel sky reflection
             float3 R       = reflect(-V, N);
             float3 H       = normalize(L + V);
-            float  fresnel = 0.04 + 0.96 * pow(1.0 - saturate(dot(N, V)), 4.0);
+            float  fresnel = 0.05 + 0.95 * pow(1.0 - saturate(dot(N, V)), 4.0);
             float  spec    = pow(max(dot(N, H), 0.0), 64.0) * shadowVis * (1.0 - 0.78 * rain);
+            float3 turquoiseBody = float3(0.06, 0.24, 0.30) * lerp(0.35, 1.15, dayElev) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * shadowVis);
+            float3 waterBase = lerp(outRgb, turquoiseBody, isInterop ? 0.72 : 0.45);
             float3 skyRefl = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, saturate(R.y * 0.65 + 0.15));
             float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
             skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
             float  reflExp = isInterop ? 0.88 : scale;
-            outRgb = lerp(outRgb, skyRefl * reflExp, fresnel * 0.85) + sunRad * (spec * 0.40 * scale);
+            outRgb = lerp(waterBase, skyRefl * reflExp, fresnel * 0.85) + sunRad * (spec * 0.42 * scale);
         }
     } else if (dimId == 1u) {
         // Nether warm cavern bounce + directional rock relief

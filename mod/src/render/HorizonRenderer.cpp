@@ -697,19 +697,21 @@ bool HorizonRenderer::RecordLodPasses(
         mHeightClipDirty = true;
     }
 
-    // Extract horizontal camera forward vector (-Z_view row-major column 2 -> (-view[2], -view[10])) for view-cone priority
-    const float camFwdXZ[2]{ -mFrameIn.viewMatrix[2], -mFrameIn.viewMatrix[10] };
-    lod::LodManager::Instance().UpdateCameraAndBudget(mFrameIn.cameraPos, camFwdXZ, nativeBlocks, targetLodBlocks, isLowTier);
-
-    // Consume pending world-switch / menu-exit arena purge before uploading or drawing any sections!
+    // Consume pending world-switch / menu-exit arena purge BEFORE UpdateCameraAndBudget so mResidentGpuKeys
+    // and mDesiredSections stay 100% synchronized with mArena (eliminates post-switch blank/stale frames!).
     if (mPendingArenaClear.exchange(false, std::memory_order_acq_rel) ||
         lod::LodManager::Instance().ConsumePendingArenaClear()) {
         mArena.ClearAllSections();
+        lod::LodManager::Instance().ClearResidentGpuKeys();
         std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
         mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
         mShadowDirty      = true;
         mHeightClipDirty  = true;
     }
+
+    // Extract horizontal camera forward vector (-Z_view row-major column 2 -> (-view[2], -view[10])) for view-cone priority
+    const float camFwdXZ[2]{ -mFrameIn.viewMatrix[2], -mFrameIn.viewMatrix[10] };
+    lod::LodManager::Instance().UpdateCameraAndBudget(mFrameIn.cameraPos, camFwdXZ, nativeBlocks, targetLodBlocks, isLowTier);
 
     // 1. Copy desired sections first so GPU arena eviction & pruning know exact active priorities
     lod::LodManager::Instance().CopyDesiredSections(mDesiredKeysScratch);
@@ -781,15 +783,17 @@ bool HorizonRenderer::RecordLodPasses(
         }
     }
 
-    // Bottom-up complete-coverage propagation (DL0 -> DL4): a parent p is completely covered if all 4 children are covered
-    std::unordered_set<lod::SectionKey, lod::SectionKeyHash> coveredSet;
-    coveredSet.reserve(residentDesired.size() * 2u + 32u);
+    // Bottom-up coverage propagation (DL0 -> DL5):
+    //   - fullyCovered: tile is directly resident OR all 4 children at dl-1 are fullyCovered.
+    //   - anyChildCovered: at least one finer descendant is resident (for exact 4-bit quadrant culling!).
+    std::unordered_set<lod::SectionKey, lod::SectionKeyHash> fullyCovered;
+    fullyCovered.reserve(residentDesired.size() * 2u + 32u);
     for (const auto& [k, _] : residentDesired) {
-        if (k.detailLevel < 4u) coveredSet.insert(k);
+        if (k.detailLevel < 4u) fullyCovered.insert(k);
     }
     for (uint8_t pdl = 1u; pdl <= 5u; ++pdl) {
         std::unordered_set<lod::SectionKey, lod::SectionKeyHash> candidateParents;
-        for (const auto& ck : coveredSet) {
+        for (const auto& ck : fullyCovered) {
             if (ck.detailLevel == static_cast<uint8_t>(pdl - 1u)) {
                 candidateParents.insert(lod::SectionKey{ pdl, floorDiv2(ck.secX), floorDiv2(ck.secZ) });
             }
@@ -797,38 +801,52 @@ bool HorizonRenderer::RecordLodPasses(
         for (const auto& pk : candidateParents) {
             const int32_t bx = pk.secX * 2;
             const int32_t bz = pk.secZ * 2;
-            if (coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz     }) &&
-                coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz     }) &&
-                coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz + 1 }) &&
-                coveredSet.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz + 1 })) {
-                coveredSet.insert(pk);
+            if (fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz     }) &&
+                fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz     }) &&
+                fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz + 1 }) &&
+                fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz + 1 })) {
+                fullyCovered.insert(pk);
             }
         }
     }
 
+    auto computeCoveredChildMask = [&](const lod::SectionKey& pk) noexcept -> uint32_t {
+        if (pk.detailLevel == 0u) return 0u;
+        const uint8_t cdl = static_cast<uint8_t>(pk.detailLevel - 1u);
+        const int32_t bx  = pk.secX * 2;
+        const int32_t bz  = pk.secZ * 2;
+        uint32_t mask = 0u;
+        if (fullyCovered.count(lod::SectionKey{ cdl, bx,     bz     }) != 0u) mask |= 1u << 0u;
+        if (fullyCovered.count(lod::SectionKey{ cdl, bx + 1, bz     }) != 0u) mask |= 1u << 1u;
+        if (fullyCovered.count(lod::SectionKey{ cdl, bx,     bz + 1 }) != 0u) mask |= 1u << 2u;
+        if (fullyCovered.count(lod::SectionKey{ cdl, bx + 1, bz + 1 }) != 0u) mask |= 1u << 3u;
+        return mask;
+    };
+
     struct DrawItem {
-        const SectionGpuSlice* slice      = nullptr;
-        bool                   isFallback = false;
+        const SectionGpuSlice* slice            = nullptr;
+        uint32_t               coveredChildMask = 0u; // 4-bit quadrant cull mask (0..15)
+        bool                   isFallback       = false;
     };
     std::unordered_map<lod::SectionKey, DrawItem, lod::SectionKeyHash> drawMap;
     drawMap.reserve(residentDesired.size() + 64u);
 
-    static constexpr float kPrimaryRingInner[6] = { 0.0f, 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f };
+    static constexpr float kPrimaryRingInner[6] = { 0.0f, 384.0f, 768.0f, 1536.0f, 2560.0f, 8192.0f };
     for (const auto& [k, sl] : residentDesired) {
-        // Suppress coarse DL4..DL5 backdrop tile if ALL 4 of its child quadrants are already completely covered!
-        if (k.detailLevel >= 4u && coveredSet.count(k) != 0u) continue;
+        const uint32_t qMask = computeCoveredChildMask(k);
+        // Never draw an ancestor whose 4 child quadrants are ALL covered by resident finer tiles!
+        if (k.detailLevel >= 1u && qMask == 0xFu) continue;
         bool fallbackBias = false;
         if (k.detailLevel >= 4u) {
             const float secBlocks = static_cast<float>(lod::kSectionGridDim << k.detailLevel);
             const float cxW = (static_cast<float>(k.secX) + 0.5f) * secBlocks;
             const float czW = (static_cast<float>(k.secZ) + 0.5f) * secBlocks;
             const float dist = std::hypot(cxW - mFrameIn.cameraPos[0], czW - mFrameIn.cameraPos[2]);
-            // Apply subtle Reverse-Z fallback bias whenever a coarse backdrop tile overlaps inner rings
             if (dist - secBlocks * 0.72f < kPrimaryRingInner[k.detailLevel]) {
                 fallbackBias = true;
             }
         }
-        drawMap.emplace(k, DrawItem{ sl, fallbackBias });
+        drawMap.emplace(k, DrawItem{ sl, qMask, fallbackBias });
     }
 
     // For every missing desired section, walk up quadtree ancestors to draw the nearest resident parent!
@@ -840,11 +858,14 @@ bool HorizonRenderer::RecordLodPasses(
             psz = floorDiv2(psz);
             const lod::SectionKey pk{ pdl, psx, psz };
             if (const auto* psl = mArena.FindSlice(pk, mFrameCounter)) {
+                const uint32_t qMask = computeCoveredChildMask(pk);
+                if (qMask == 0xFu) break;
                 auto it = drawMap.find(pk);
                 if (it == drawMap.end()) {
-                    drawMap.emplace(pk, DrawItem{ psl, true });
+                    drawMap.emplace(pk, DrawItem{ psl, qMask, true });
                 } else {
-                    it->second.isFallback = true;
+                    it->second.coveredChildMask = qMask;
+                    it->second.isFallback       = true;
                 }
                 break;
             }
@@ -895,7 +916,7 @@ bool HorizonRenderer::RecordLodPasses(
     BuildReverseZViewProj(mFrameIn, zNear, zFar, cb.viewProj);
     std::memcpy(cb.sunViewProj, mCachedSunVP, sizeof(cb.sunViewProj));
     cb.camPos[0] = mFrameIn.cameraPos[0]; cb.camPos[1] = mFrameIn.cameraPos[1]; cb.camPos[2] = mFrameIn.cameraPos[2];
-    cb.camPos[3] = vibrantPtInterop ? 0.31f : cfg.standaloneExposure;
+    cb.camPos[3] = vibrantPtInterop ? 0.37f : cfg.standaloneExposure;
     cb.sunDir[0] = mFrameIn.sunDir[0]; cb.sunDir[1] = mFrameIn.sunDir[1]; cb.sunDir[2] = mFrameIn.sunDir[2]; cb.sunDir[3] = mFrameIn.sunElevationSin;
     cb.sunRadiance[0] = mFrameIn.sunRadiance[0]; cb.sunRadiance[1] = mFrameIn.sunRadiance[1]; cb.sunRadiance[2] = mFrameIn.sunRadiance[2];
     cb.sunRadiance[3] = cfg.distantShadowStrength;
@@ -1024,8 +1045,10 @@ bool HorizonRenderer::RecordLodPasses(
     for (const auto& item : drawList) {
         const auto* sl = item.slice;
         if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
+        // Pack 4-bit coveredChildMask (bits 0..3) + fallback depth-nudge bit (bit 4) into free root constant rc[1]
+        const uint32_t cullAndFallback = (item.coveredChildMask & 0xFu) | (item.isFallback ? 0x10u : 0u);
         uint32_t rc[4]{
-            static_cast<uint32_t>(sl->originX), item.isFallback ? 1u : 0u, static_cast<uint32_t>(sl->originZ),
+            static_cast<uint32_t>(sl->originX), cullAndFallback, static_cast<uint32_t>(sl->originZ),
             (sl->blockStep & 0xFFu) | (sl->quadOffset << 8u)
         };
         cmdList->SetGraphicsRoot32BitConstants(1u, 4u, rc, 0u);

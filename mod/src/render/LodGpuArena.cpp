@@ -227,7 +227,12 @@ bool LodGpuArena::EvictLowestPrioritySection(
         const EvictRank r = ComputeEvictRank(it->first, ctx);
         // Never evict a strictly higher-priority slice (e.g. near DL0 or DL4..DL5 backdrop) for a lower-priority tile!
         if (r.tier > incRank.tier) continue;
-        if (r.tier == incRank.tier && r.tier >= 3u) continue; // Never thrash protected Wave 0/1 slices against each other
+        // Protect coarse DL4..DL5 parent fallback tiles from thrashing; allow a closer near-DL0 to evict a farther DL0.
+        if (r.tier == incRank.tier && r.tier >= 3u) {
+            if (it->first.detailLevel >= 4u || incomingKey.detailLevel != 0u || r.dist <= incRank.dist + 64.0f) {
+                continue;
+            }
+        }
 
         const bool gpuIdle = (it->second.lastUsedFrame + kRingSlots < currentFrame);
         bool better = false;

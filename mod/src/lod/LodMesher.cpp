@@ -203,20 +203,24 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
     }
 
     // 2. Run greedy 2D rectangle merger on topGrid & watGrid
-    auto greedyMergeTop = [](TopCell grid[kSectionColumns], std::vector<LodQuad>& dst) {
+    //    On DL1..DL5, split cleanly at x=32 / z=32 midpoint seams so 4-bit quadrant parent culling is 100% crisp!
+    const bool splitQuadrants = (sec.key.detailLevel >= 1u);
+    auto greedyMergeTop = [splitQuadrants](TopCell grid[kSectionColumns], std::vector<LodQuad>& dst) {
         uint8_t visited[kSectionColumns]{};
         for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+            const uint32_t zLimit = (splitQuadrants && z < 32u) ? 32u : kSectionGridDim;
             for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
                 const uint32_t idx = z * kSectionGridDim + x;
                 if (visited[idx] || !grid[idx].valid) continue;
                 const TopCell& base = grid[idx];
+                const uint32_t xLimit = (splitQuadrants && x < 32u) ? 32u : kSectionGridDim;
 
                 uint32_t w = 1u;
-                while (x + w < kSectionGridDim && !visited[idx + w] && base.SameMergeKey(grid[idx + w])) {
+                while (x + w < xLimit && !visited[idx + w] && base.SameMergeKey(grid[idx + w])) {
                     ++w;
                 }
                 uint32_t d = 1u;
-                while (z + d < kSectionGridDim) {
+                while (z + d < zLimit) {
                     bool rowOk = true;
                     for (uint32_t k = 0u; k < w; ++k) {
                         const uint32_t rIdx = (z + d) * kSectionGridDim + (x + k);

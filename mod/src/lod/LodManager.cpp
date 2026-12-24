@@ -792,14 +792,19 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
 void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks) {
     mDesiredSections.clear();
 
-    // Quadtree concentric rings (DL 0..5) + full-horizon coarse backdrop (DL4..DL5) for
-    // Distant-Horizons-style quadtree parent fallback while finer DL0..DL3 rings stream in.
+    // Quadtree concentric rings (DL 0..5) + full-horizon coarse backdrop (DL4..DL5):
+    //   DL0 ( 64m): [minInnerR .. 384m] (~113 tiles)
+    //   DL1 (128m): [384m      .. 768m] (~113 tiles)
+    //   DL2 (256m): [768m     .. 1536m] (~113 tiles)
+    //   DL3 (512m): [1536m    .. 2560m] (~80  tiles)
+    //   DL4 (1024m): [0 .. maxR]        (~25-60 tiles, coarse parent fallback)
+    //   DL5 (2048m): [0 .. maxR]        (when maxR > 2048m, coarse skyline)
     const bool  lowVram     = mLowVramTier.load(std::memory_order_relaxed);
     const float maxR        = std::clamp(targetLodBlocks, 256.0f, lowVram ? 4096.0f : 8192.0f);
     const float minInnerR   = std::max(0.0f, nativeBlocks - 128.0f);
     const size_t maxSections = lowVram ? 640u : 2048u;
 
-    static constexpr float kRingOuter[6] = { 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f, 16384.0f };
+    static constexpr float kRingOuter[6] = { 384.0f, 768.0f, 1536.0f, 2560.0f, 8192.0f, 16384.0f };
 
     struct RingCand {
         SectionPriority prio;
@@ -810,8 +815,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
 
     for (uint8_t dl = 0u; dl < 6u; ++dl) {
         const float rOuter = std::min(kRingOuter[dl], maxR);
-        // Coarse DL4..DL5 tiles always span [0 .. maxR] (only ~21-60 tiny 64-sample tiles!) so
-        // every inner DL0..DL3 tile always has a resident coarse parent fallback in the GPU arena.
+        // Coarse DL4..DL5 tiles always span [0 .. maxR] so every inner DL0..DL3 tile always has a resident parent fallback.
         const float rInner = (dl >= 4u)
             ? 0.0f
             : ((dl == 0u) ? minInnerR : std::min(kRingOuter[dl - 1u], maxR));
@@ -845,14 +849,16 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
         return PriorityLess(a.prio, b.prio);
     });
 
+    // Build next desired vector atomically and swap so CopyDesiredSections NEVER sees a half-built/empty ring set!
     const size_t cap = std::min(allCands.size(), maxSections);
-    mDesiredSections.reserve(cap);
+    std::vector<SectionKey> nextDesired;
+    nextDesired.reserve(cap);
     std::vector<SectionKey> wave01Front;
     wave01Front.reserve(128u);
 
     for (size_t i = 0u; i < cap; ++i) {
         const SectionKey& k = allCands[i].key;
-        mDesiredSections.push_back(k);
+        nextDesired.push_back(k);
         // Skip any section already resident in LodGpuArena (eliminates qDb=897 redundant reload thrash every 32m!)
         if (mResidentGpuKeys.find(k) != mResidentGpuKeys.end()) continue;
         if (mInFlightKeys.find(k) == mInFlightKeys.end() &&
@@ -867,6 +873,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
             }
         }
     }
+    mDesiredSections.swap(nextDesired);
     // Prepend Wave 0 (near DL0) & Wave 1 (coarse skyline) in exact priority order ahead of Wave 2!
     for (auto it = wave01Front.rbegin(); it != wave01Front.rend(); ++it) {
         mLoadQueue.push_front(*it);
@@ -984,6 +991,13 @@ void LodManager::NotifySectionEvicted(const SectionKey& key) noexcept {
     mResidentGpuKeys.erase(key);
 }
 
+void LodManager::ClearResidentGpuKeys() noexcept {
+    std::lock_guard<std::mutex> lk(mStateMutex);
+    mResidentGpuKeys.clear();
+    mLastRingCx = 0x7FFFFFFF;
+    mLastRingCz = 0x7FFFFFFF;
+}
+
 void LodManager::DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept {
     outUploads.clear();
     std::lock_guard<std::mutex> lk(mStateMutex);
@@ -996,10 +1010,17 @@ void LodManager::DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, 
 
 void LodManager::RequeueReadyUpload(ReadySectionUpload&& up) noexcept {
     std::lock_guard<std::mutex> lk(mStateMutex);
+    // Bound retries so temporarily un-uploadable sections NEVER clog mReadyUploads / deadlock mInFlightKeys!
+    if (++up.retryCount > 6u) {
+        mInFlightKeys.erase(up.key);
+        return;
+    }
     const size_t maxReady = mLowVramTier.load(std::memory_order_relaxed) ? 96u : 320u;
     if (mReadyUploads.size() < maxReady) {
         mInFlightKeys.insert(up.key);
         mReadyUploads.push_back(std::move(up));
+    } else {
+        mInFlightKeys.erase(up.key);
     }
 }
 
@@ -1204,7 +1225,9 @@ void LodManager::WorkerLoop() {
         if (!haveSection) {
             std::lock_guard<std::mutex> slk(mStateMutex);
             mInFlightKeys.erase(key);
-            if ((mHostSamplerMask.load(std::memory_order_acquire) & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) == 0u || dimId != 0) {
+            // NEVER permanently blacklist Overworld sections while HostWorldGen is enabled — even if the host
+            // sampler hasn't finished hooking on frame 0, they must remain eligible to generate once it locks!
+            if (dimId != 0 || !cfg.enableHostWorldGen) {
                 mMissingDbKeys.insert(key);
             }
             continue;
