@@ -506,8 +506,8 @@ void LodManager::Start(bool lowVramTier) noexcept {
 
     const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
     const uint32_t workerCount = std::clamp(hw / 2u, 1u, 4u);
-    const uint32_t genPoolMax  = std::clamp(hw / 4u, 2u, 3u);
-    mAllowedGenWorkers.store(lowVramTier ? 2u : genPoolMax, std::memory_order_release);
+    const uint32_t genPoolMax  = (hw >= 8u) ? 2u : 1u;
+    mAllowedGenWorkers.store(lowVramTier ? 1u : genPoolMax, std::memory_order_release);
 
     mWorkers.reserve(workerCount);
     for (uint32_t i = 0u; i < workerCount; ++i) {
@@ -565,9 +565,9 @@ void LodManager::Stop() noexcept {
 
 void LodManager::OnTierChanged(bool lowVramTier) noexcept {
     const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
-    const uint32_t genPoolMax = std::clamp(hw / 4u, 2u, 3u);
+    const uint32_t genPoolMax = (hw >= 8u) ? 2u : 1u;
     mLowVramTier.store(lowVramTier, std::memory_order_release);
-    mAllowedGenWorkers.store(lowVramTier ? 2u : genPoolMax, std::memory_order_release);
+    mAllowedGenWorkers.store(lowVramTier ? 1u : genPoolMax, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
         mResidentGpuKeys.clear();
@@ -997,16 +997,22 @@ void LodManager::UpdateCameraAndBudget(
 }
 
 void LodManager::NotifyLiveChunkBuilt(int32_t cx, int32_t /*cy*/, int32_t cz) noexcept {
-    // Track newly built DL0 section coords; trigger targeted incremental LevelDB update ONLY for dirty DL0 keys.
+    // Runs on Mojang's RenderChunkBuilder::build worker threads: NEVER block on mStateMutex!
     const SectionKey k{ 0u, FloorDiv4(cx), FloorDiv4(cz) };
     bool needWake = false;
     {
-        std::lock_guard<std::mutex> lk(mStateMutex);
-        if (mKnownRealSections.find(k) == mKnownRealSections.end()) {
+        std::unique_lock<std::mutex> lk(mStateMutex, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        const bool isKnownReal = (mKnownRealSections.find(k) != mKnownRealSections.end());
+        if (!isKnownReal) {
             if (mDirtyLiveDl0Sections.size() < 256u) {
                 mDirtyLiveDl0Sections.insert(k);
             }
             mIncrementalSeedNeeded.store(true, std::memory_order_release);
+        }
+        // Skip redundant DB reload if this real section is already resident in GPU arena!
+        if (isKnownReal && mResidentGpuKeys.find(k) != mResidentGpuKeys.end()) {
+            return;
         }
         if (mInFlightKeys.find(k) == mInFlightKeys.end() &&
             mMissingDbKeys.find(k) == mMissingDbKeys.end() &&
@@ -1553,9 +1559,9 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
             }
         }
 
-        // Gentle CPU pacing so Minecraft game/render/NVIDIA driver threads NEVER starve during rapid flight
-        if (((++genCounter) & (lowVramNow ? 1u : 3u)) == 0u) {
-            ::Sleep(1u);
+        // Cooperative pacing: give Mojang's integrated server & chunk builders plenty of CPU headroom during flight
+        if (((++genCounter) & 1u) == 0u) {
+            ::Sleep(lowVramNow ? 3u : 2u);
         }
     }
 }

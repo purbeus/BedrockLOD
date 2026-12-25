@@ -849,12 +849,37 @@ bool HorizonRenderer::RecordLodPasses(
     }
 
     // Bottom-up coverage propagation (DL0 -> DL5):
-    //   - fullyCovered: tile is directly resident OR all 4 children at dl-1 are fullyCovered.
-    //   - anyChildCovered: at least one finer descendant is resident (for exact 4-bit quadrant culling!).
+    //   - Seed all resident desired tiles (DL0..DL4).
+    //   - CRITICAL: Also seed DL0 tiles completely inside the native Minecraft disk (maxDist < dl0Inner) as
+    //     fullyCovered! Otherwise the missing center DL0 slots prevent DL1..DL4 from computing coveredChildMask=0xF,
+    //     causing giant 16x16-block DL4 slabs to draw directly over DL0/DL1 hills!
     std::unordered_set<lod::SectionKey, lod::SectionKeyHash> fullyCovered;
-    fullyCovered.reserve(residentDesired.size() * 2u + 32u);
+    fullyCovered.reserve(residentDesired.size() * 2u + 64u);
     for (const auto& [k, _] : residentDesired) {
         if (k.detailLevel <= 4u) fullyCovered.insert(k);
+    }
+    {
+        const float dl0Inner = std::max(0.0f, nativeBlocks - 64.0f);
+        if (dl0Inner > 0.0f) {
+            const int32_t cSx0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[0] / 64.0f));
+            const int32_t cSz0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[2] / 64.0f));
+            const int32_t rad0 = static_cast<int32_t>(std::ceil(dl0Inner / 64.0f)) + 1;
+            for (int32_t dz = -rad0; dz <= rad0; ++dz) {
+                for (int32_t dx = -rad0; dx <= rad0; ++dx) {
+                    const int32_t sx = cSx0 + dx;
+                    const int32_t sz = cSz0 + dz;
+                    const float minX = static_cast<float>(sx) * 64.0f;
+                    const float maxX = minX + 64.0f;
+                    const float minZ = static_cast<float>(sz) * 64.0f;
+                    const float maxZ = minZ + 64.0f;
+                    const float farX = (std::fabs(minX - mFrameIn.cameraPos[0]) > std::fabs(maxX - mFrameIn.cameraPos[0])) ? minX : maxX;
+                    const float farZ = (std::fabs(minZ - mFrameIn.cameraPos[2]) > std::fabs(maxZ - mFrameIn.cameraPos[2])) ? minZ : maxZ;
+                    if (std::hypot(farX - mFrameIn.cameraPos[0], farZ - mFrameIn.cameraPos[2]) < dl0Inner) {
+                        fullyCovered.insert(lod::SectionKey{ 0u, sx, sz });
+                    }
+                }
+            }
+        }
     }
     for (uint8_t pdl = 1u; pdl <= 5u; ++pdl) {
         std::unordered_set<lod::SectionKey, lod::SectionKeyHash> candidateParents;
@@ -896,22 +921,39 @@ bool HorizonRenderer::RecordLodPasses(
     std::unordered_map<lod::SectionKey, DrawItem, lod::SectionKeyHash> drawMap;
     drawMap.reserve(residentDesired.size() + 64u);
 
-    static constexpr float kPrimaryRingInner[6] = { 0.0f, 384.0f, 768.0f, 1536.0f, 2560.0f, 8192.0f };
+    // Match RebuildDesiredRingSetLocked ring outer boundaries so DL4..DL5 coarse skyline tiles inside
+    // dl3Outer ONLY draw as fallbacks when a specific DL0..DL3 tile is actually missing (NEVER over resident DL0..DL3!)
+    const float maxR_draw  = std::clamp(targetLodBlocks, 256.0f, isLowTier ? 4096.0f : 8192.0f);
+    const float dl0OutDraw = std::min(maxR_draw, nativeBlocks + (isLowTier ? 192.0f : 320.0f));
+    const float dl1OutDraw = std::min(maxR_draw, std::max(768.0f,  dl0OutDraw + 256.0f));
+    const float dl2OutDraw = std::min(maxR_draw, std::max(1536.0f, dl1OutDraw + 512.0f));
+    const float dl3OutDraw = std::min(maxR_draw, std::max(2560.0f, dl2OutDraw + 1024.0f));
+
     for (const auto& [k, sl] : residentDesired) {
         const uint32_t qMask = computeCoveredChildMask(k);
         // Never draw an ancestor whose 4 child quadrants are ALL covered by resident finer tiles!
         if (k.detailLevel >= 1u && qMask == 0xFu) continue;
-        bool fallbackBias = false;
         if (k.detailLevel >= 4u) {
+            // Only draw DL4..DL5 directly if part of the tile actually extends beyond the DL3 outer ring!
+            // Inner DL4..DL5 tiles remain resident in mArena and are pulled ONLY on demand by missingDesired below.
             const float secBlocks = static_cast<float>(lod::kSectionGridDim << k.detailLevel);
-            const float cxW = (static_cast<float>(k.secX) + 0.5f) * secBlocks;
-            const float czW = (static_cast<float>(k.secZ) + 0.5f) * secBlocks;
-            const float dist = std::hypot(cxW - mFrameIn.cameraPos[0], czW - mFrameIn.cameraPos[2]);
-            if (dist - secBlocks * 0.72f < kPrimaryRingInner[k.detailLevel]) {
-                fallbackBias = true;
+            const float minX = static_cast<float>(k.secX) * secBlocks;
+            const float maxX = minX + secBlocks;
+            const float minZ = static_cast<float>(k.secZ) * secBlocks;
+            const float maxZ = minZ + secBlocks;
+            const float farX = (std::fabs(minX - mFrameIn.cameraPos[0]) > std::fabs(maxX - mFrameIn.cameraPos[0])) ? minX : maxX;
+            const float farZ = (std::fabs(minZ - mFrameIn.cameraPos[2]) > std::fabs(maxZ - mFrameIn.cameraPos[2])) ? minZ : maxZ;
+            const float maxDist = std::hypot(farX - mFrameIn.cameraPos[0], farZ - mFrameIn.cameraPos[2]);
+            if (maxDist <= dl3OutDraw) {
+                continue;
             }
+            const float nearX = std::clamp(mFrameIn.cameraPos[0], minX, maxX);
+            const float nearZ = std::clamp(mFrameIn.cameraPos[2], minZ, maxZ);
+            const float minDist = std::hypot(nearX - mFrameIn.cameraPos[0], nearZ - mFrameIn.cameraPos[2]);
+            drawMap.emplace(k, DrawItem{ sl, qMask, minDist < dl3OutDraw });
+            continue;
         }
-        drawMap.emplace(k, DrawItem{ sl, qMask, fallbackBias });
+        drawMap.emplace(k, DrawItem{ sl, qMask, false });
     }
 
     // For every missing desired section, walk up quadtree ancestors to draw the nearest resident parent!
