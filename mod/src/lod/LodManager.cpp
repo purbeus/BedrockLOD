@@ -53,28 +53,29 @@ struct SectionPriority {
 };
 
 // 4-tier strict priority ranking shared across mLoadQueue, mHostGenQueue, AND mReadyUploads:
-//   Tier 0: Near DL0 (frustum-weighted dist*(1.35f - 0.55f*dotFwd))
-//   Tier 1: DL1
-//   Tier 2: DL4..DL5 skyline shell (instant 360-degree horizon & quadtree parent fallback)
-//   Tier 3: DL2..DL3 mid-range fill
+//   Tier 0: Immediate near-edge DL0 (<= nativeBlocks + 192m, ~35-50 tiles sealing the 8ch seam immediately)
+//   Tier 1: Coarse DL4..DL5 skyline shell (~25-55 fast 64-sample tiles -> <0.5s 360-degree horizon & parent fallback!)
+//   Tier 2: Outer DL0 + DL1 (frustum-weighted)
+//   Tier 3: DL2..DL3 mid-range fill (frustum-weighted)
 inline SectionPriority ComputeSectionWaveAndScore(
     const SectionKey& key,
     float camX, float camZ,
     float fwdX, float fwdZ,
-    float /*nativeBlocks*/
+    float nativeBlocks
 ) noexcept {
     const float secBlocks = static_cast<float>(kSectionGridDim << key.detailLevel);
     const float cxW       = (static_cast<float>(key.secX) + 0.5f) * secBlocks;
     const float czW       = (static_cast<float>(key.secZ) + 0.5f) * secBlocks;
+    const float rawDist   = std::hypot(cxW - camX, czW - camZ);
     const float viewDist  = ComputeViewWeightedDist(cxW, czW, camX, camZ, fwdX, fwdZ);
-    if (key.detailLevel == 0u) {
+    if (key.detailLevel == 0u && rawDist <= nativeBlocks + 192.0f) {
         return SectionPriority{ 0u, viewDist };
     }
-    if (key.detailLevel == 1u) {
+    if (key.detailLevel >= 4u) {
         return SectionPriority{ 1u, viewDist };
     }
-    if (key.detailLevel >= 4u) {
-        return SectionPriority{ 2u, viewDist };
+    if (key.detailLevel <= 1u) {
+        return SectionPriority{ 2u, viewDist + static_cast<float>(key.detailLevel) * 128.0f };
     }
     return SectionPriority{ 3u, viewDist + static_cast<float>(key.detailLevel) * 64.0f };
 }
@@ -505,7 +506,7 @@ void LodManager::Start(bool lowVramTier) noexcept {
 
     const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
     const uint32_t workerCount = std::clamp(hw / 2u, 1u, 4u);
-    const uint32_t genPoolMax  = std::clamp(hw / 3u, 2u, 4u);
+    const uint32_t genPoolMax  = std::clamp(hw / 4u, 2u, 3u);
     mAllowedGenWorkers.store(lowVramTier ? 2u : genPoolMax, std::memory_order_release);
 
     mWorkers.reserve(workerCount);
@@ -518,7 +519,7 @@ void LodManager::Start(bool lowVramTier) noexcept {
     mHostGenThreads.reserve(genPoolMax);
     for (uint32_t i = 0u; i < genPoolMax; ++i) {
         mHostGenThreads.emplace_back([this, i]() {
-            ::SetThreadPriority(::GetCurrentThread(), mLowVramTier.load(std::memory_order_relaxed) ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+            ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             HostGenLoop(i);
         });
     }
@@ -564,7 +565,7 @@ void LodManager::Stop() noexcept {
 
 void LodManager::OnTierChanged(bool lowVramTier) noexcept {
     const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
-    const uint32_t genPoolMax = std::clamp(hw / 3u, 2u, 4u);
+    const uint32_t genPoolMax = std::clamp(hw / 4u, 2u, 3u);
     mLowVramTier.store(lowVramTier, std::memory_order_release);
     mAllowedGenWorkers.store(lowVramTier ? 2u : genPoolMax, std::memory_order_release);
     {
@@ -602,13 +603,14 @@ BedrockHostWorldMetaV1 LodManager::HostWorldMeta() const noexcept {
 }
 
 void LodManager::ClearGeneratedCache() noexcept {
+    // Consistent lock order (mGenWriteMutex OUTSIDE mStateMutex, matching OnWorldOrDimensionChanged)
+    {
+        std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+        mPendingGenDbWrites.clear();
+    }
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
         mWorldEpoch.fetch_add(1u, std::memory_order_acq_rel);
-        {
-            std::lock_guard<std::mutex> wlk(mGenWriteMutex);
-            mPendingGenDbWrites.clear();
-        }
         mDatabase.ClearGenSections();
         mCachedGenSectionCount.store(0u, std::memory_order_relaxed);
         mResidentGpuKeys.clear();
@@ -1456,7 +1458,7 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
             continue;
         }
         const bool lowVramNow = mLowVramTier.load(std::memory_order_relaxed);
-        ::SetThreadPriority(::GetCurrentThread(), lowVramNow ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 
         SectionKey key{};
         int32_t  dimId      = 0;
@@ -1551,8 +1553,9 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
             }
         }
 
-        if (lowVramNow && ((++genCounter & 7u) == 0u)) {
-            ::Sleep(1u); // Preserve RTX 3050 4GB laptop CPU/thermal headroom
+        // Gentle CPU pacing so Minecraft game/render/NVIDIA driver threads NEVER starve during rapid flight
+        if (((++genCounter) & (lowVramNow ? 1u : 3u)) == 0u) {
+            ::Sleep(1u);
         }
     }
 }
@@ -1608,11 +1611,26 @@ void LodManager::LivePatchLoop() {
                             const int32_t wBot = std::clamp<int32_t>(col.waterBottomY, kWorldMinY, wTop);
                             const uint32_t wH  = static_cast<uint32_t>(std::max(1, wTop - wBot + 1));
                             const uint8_t  wMeta = static_cast<uint8_t>(std::min<uint32_t>(wH, 127u) & kSpanMetaPayloadMask);
-                            // Extract optional water tint from reserved or default rich Bedrock water blue
-                            const uint8_t wr = 45u, wg = 115u, wb = 210u;
+                            // Decode 4-bit biome water tint index packed in reserved (0 = default Bedrock blue; zero ABI change!)
+                            static constexpr uint8_t kWaterTintTable[12][3] = {
+                                {  45u, 115u, 210u }, // 0: default / river / forest / plains
+                                {  76u, 101u,  89u }, // 1: swamp / mangrove_swamp
+                                {  40u, 152u, 196u }, // 2: warm_ocean
+                                {  42u, 128u, 184u }, // 3: lukewarm_ocean
+                                {  34u,  70u, 136u }, // 4: cold_ocean / frozen_ocean
+                                {  14u,  78u, 207u }, // 5: meadow
+                                {  93u, 183u, 239u }, // 6: cherry_grove
+                                { 118u, 136u, 157u }, // 7: pale_garden
+                                {  40u, 112u, 130u }, // 8: taiga
+                                {  57u,  56u, 201u }, // 9: snowy / grove / frozen peaks
+                                {  50u, 165u, 152u }, // 10: desert / savanna
+                                {  20u, 162u, 197u }, // 11: jungle / bamboo
+                            };
+                            const uint32_t wtIdx = static_cast<uint32_t>(col.reserved & 0x0Fu);
+                            const uint8_t* wRgb  = kWaterTintTable[(wtIdx < 12u) ? wtIdx : 0u];
                             outSec.spans.push_back(ColumnSpan::Make(
                                 wTop, wH, 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
-                                wr, wg, wb, wMeta
+                                wRgb[0], wRgb[1], wRgb[2], wMeta
                             ));
                             topY     = wTop;
                             wroteAny = true;
@@ -1700,7 +1718,7 @@ void LodManager::LivePatchLoop() {
 
         if (!patchDb.IsOpen() || openWorldKey != worldKey || openDimId != dimId) {
             patchDb.Close();
-            if (!patchDb.Open(core::GetLodCacheDir(), worldKey, dimId, mLowVramTier.load(std::memory_order_relaxed))) {
+            if (!patchDb.Open(core::GetLodCacheDir(), worldKey, dimId, mLowVramTier.load(std::memory_order_relaxed), false)) {
                 ::Sleep(100u);
                 continue;
             }
@@ -1739,9 +1757,6 @@ void LodManager::LivePatchLoop() {
 
         if (!patchedBatch.empty() && mWorldEpoch.load(std::memory_order_acquire) == curEpoch) {
             patchDb.PutSectionsBatch(patchedBatch);
-            for (const auto& s : patchedBatch) {
-                if (CountEmptyColumns(s) == 0u) patchDb.DeleteGenSection(s.key);
-            }
             {
                 std::lock_guard<std::mutex> slk(mStateMutex);
                 for (const auto& s : patchedBatch) {
@@ -1800,7 +1815,6 @@ void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, b
                 parentBatch.push_back(std::move(pSec));
                 if (parentBatch.size() >= 16u) {
                     bgDb.PutSectionsBatch(parentBatch);
-                    for (const auto& s : parentBatch) bgDb.DeleteGenSection(s.key);
                     {
                         std::lock_guard<std::mutex> slk(mStateMutex);
                         for (const auto& s : parentBatch) {
@@ -1815,7 +1829,6 @@ void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, b
         }
         if (!parentBatch.empty()) {
             bgDb.PutSectionsBatch(parentBatch);
-            for (const auto& s : parentBatch) bgDb.DeleteGenSection(s.key);
             {
                 std::lock_guard<std::mutex> slk(mStateMutex);
                 for (const auto& s : parentBatch) {
@@ -1865,7 +1878,6 @@ void LodManager::RebuildAncestorParents(LodDatabase& bgDb, uint32_t curEpoch, co
         }
         if (!parentBatch.empty()) {
             bgDb.PutSectionsBatch(parentBatch);
-            for (const auto& s : parentBatch) bgDb.DeleteGenSection(s.key);
             {
                 std::lock_guard<std::mutex> slk(mStateMutex);
                 for (const auto& s : parentBatch) {
@@ -1933,7 +1945,7 @@ void LodManager::SeederLoop() {
         if (!epochChanged && dirtyOnly.empty()) continue;
 
         LodDatabase bgDb;
-        if (!bgDb.Open(core::GetLodCacheDir(), world.worldKey, dimId, mLowVramTier.load(std::memory_order_relaxed))) {
+        if (!bgDb.Open(core::GetLodCacheDir(), world.worldKey, dimId, mLowVramTier.load(std::memory_order_relaxed), false)) {
             continue;
         }
 
@@ -1984,9 +1996,6 @@ void LodManager::SeederLoop() {
             }
             if (!batchWrite.empty()) {
                 bgDb.PutSectionsBatch(batchWrite);
-                for (const auto& s : batchWrite) {
-                    if (CountEmptyColumns(s) == 0u) bgDb.DeleteGenSection(s.key);
-                }
                 {
                     std::lock_guard<std::mutex> slk(mStateMutex);
                     for (const auto& s : batchWrite) {
@@ -1997,7 +2006,6 @@ void LodManager::SeederLoop() {
                 RebuildAncestorParents(bgDb, curEpoch, writtenDl0);
             }
             mCachedSectionCount.store(static_cast<uint32_t>(bgDb.TotalSectionCount()), std::memory_order_relaxed);
-            mCachedGenSectionCount.store(static_cast<uint32_t>(bgDb.TotalGenSectionCount()), std::memory_order_relaxed);
             mLastIncrementalSeedMs.store(::GetTickCount64(), std::memory_order_relaxed);
             bgDb.Close();
             continue;
@@ -2062,9 +2070,6 @@ void LodManager::SeederLoop() {
                 ++totalNewDl0ThisRun;
                 if (batchWrite.size() >= 16u) {
                     bgDb.PutSectionsBatch(batchWrite);
-                    for (const auto& s : batchWrite) {
-                        if (CountEmptyColumns(s) == 0u) bgDb.DeleteGenSection(s.key);
-                    }
                     {
                         std::lock_guard<std::mutex> slk(mStateMutex);
                         for (const auto& s : batchWrite) {
@@ -2083,9 +2088,6 @@ void LodManager::SeederLoop() {
         }
         if (!batchWrite.empty()) {
             bgDb.PutSectionsBatch(batchWrite);
-            for (const auto& s : batchWrite) {
-                if (CountEmptyColumns(s) == 0u) bgDb.DeleteGenSection(s.key);
-            }
             {
                 std::lock_guard<std::mutex> slk(mStateMutex);
                 for (const auto& s : batchWrite) {
@@ -2100,7 +2102,6 @@ void LodManager::SeederLoop() {
         }
         mSeederQueueDepth.store(0u, std::memory_order_relaxed);
         mCachedSectionCount.store(static_cast<uint32_t>(bgDb.TotalSectionCount()), std::memory_order_relaxed);
-        mCachedGenSectionCount.store(static_cast<uint32_t>(bgDb.TotalGenSectionCount()), std::memory_order_relaxed);
         mLastIncrementalSeedMs.store(::GetTickCount64(), std::memory_order_relaxed);
         bgDb.Close();
     }

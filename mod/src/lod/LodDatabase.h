@@ -27,7 +27,8 @@ public:
         const std::filesystem::path& cacheRootDir,
         const std::string&           worldKey,
         int32_t                      dimensionId,
-        bool                         lowVramMemoryProfile = false
+        bool                         lowVramMemoryProfile = false,
+        bool                         openGenDb = true
     );
     void Close() noexcept;
     [[nodiscard]] bool IsOpen() const noexcept { return mDb != nullptr; }

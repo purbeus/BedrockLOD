@@ -118,7 +118,8 @@ bool LodDatabase::Open(
     const std::filesystem::path& cacheRootDir,
     const std::string&           worldKey,
     int32_t                      dimensionId,
-    bool                         lowVramMemoryProfile
+    bool                         lowVramMemoryProfile,
+    bool                         openGenDb
 ) {
     std::lock_guard<std::mutex> lock(mMutex);
     auto closeAllLocked = [&]() noexcept {
@@ -153,10 +154,11 @@ bool LodDatabase::Open(
         return false;
     }
 
-    sqlite3_busy_timeout(mDb, 3000);
+    sqlite3_busy_timeout(mDb, 250);
     const char* initSql = lowVramMemoryProfile
         ? "PRAGMA journal_mode=WAL;"
           "PRAGMA synchronous=NORMAL;"
+          "PRAGMA wal_autocheckpoint=2000;"
           "PRAGMA cache_size=-16000;"
           "PRAGMA temp_store=MEMORY;"
           "CREATE TABLE IF NOT EXISTS sections ("
@@ -168,6 +170,7 @@ bool LodDatabase::Open(
           ") WITHOUT ROWID;"
         : "PRAGMA journal_mode=WAL;"
           "PRAGMA synchronous=NORMAL;"
+          "PRAGMA wal_autocheckpoint=2000;"
           "PRAGMA cache_size=-32000;"
           "PRAGMA temp_store=MEMORY;"
           "CREATE TABLE IF NOT EXISTS sections ("
@@ -191,23 +194,27 @@ bool LodDatabase::Open(
         return false;
     }
 
+    if (!openGenDb) {
+        return true;
+    }
+
     // Separate provenance-isolated DB for ahead-of-time Mojang WorldGenerator sections
     char gfn[64]{};
     std::snprintf(gfn, sizeof(gfn), "dim_%d_gen.sqlite", dimensionId);
     mGenDbPath = worldCacheDir / gfn;
     const std::string utf8GenPath = pathToUtf8(mGenDbPath);
     if (sqlite3_open_v2(utf8GenPath.c_str(), &mGenDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK) {
-        sqlite3_busy_timeout(mGenDb, 2000);
+        sqlite3_busy_timeout(mGenDb, 250);
         const char* genSql = lowVramMemoryProfile
-            ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA temp_store=MEMORY;"
+            ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=2000; PRAGMA cache_size=-8000; PRAGMA temp_store=MEMORY;"
               "CREATE TABLE IF NOT EXISTS gen_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;"
               "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;"
-            : "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
+            : "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=2000; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY;"
               "CREATE TABLE IF NOT EXISTS gen_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;"
               "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;";
         if (sqlite3_exec(mGenDb, genSql, nullptr, nullptr, nullptr) == SQLITE_OK) {
-            // Auto-invalidate stale gen_sections whenever HostWorldGen ABI changes (v5 = biome grass/cherry parity + 7-bit water meta; NEVER touches dim_<id>.sqlite!)
-            constexpr int kExpectedGenAbiVersion = 5;
+            // Auto-invalidate stale gen_sections whenever HostWorldGen ABI changes (v6 = smooth DL0 + dry-land +1 + legacy biome parity; NEVER touches dim_<id>.sqlite!)
+            constexpr int kExpectedGenAbiVersion = 6;
             int storedGenAbi = 0;
             sqlite3_stmt* stVer = nullptr;
             if (sqlite3_prepare_v2(mGenDb, "SELECT v FROM gen_meta WHERE k='gen_abi_version';", -1, &stVer, nullptr) == SQLITE_OK) {
@@ -220,7 +227,7 @@ bool LodDatabase::Open(
                 sqlite3_exec(
                     mGenDb,
                     "DELETE FROM gen_sections;"
-                    "INSERT OR REPLACE INTO gen_meta (k, v) VALUES ('gen_abi_version', 5);"
+                    "INSERT OR REPLACE INTO gen_meta (k, v) VALUES ('gen_abi_version', 6);"
                     "PRAGMA wal_checkpoint(TRUNCATE);",
                     nullptr, nullptr, nullptr
                 );
