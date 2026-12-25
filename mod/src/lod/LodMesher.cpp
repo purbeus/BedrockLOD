@@ -178,10 +178,22 @@ struct TopCell {
     uint8_t r = 0, g = 0, b = 0, sky = 0, blk = 0, flags = 0, meta = 0, ao = 255;
 
     bool SameMergeKey(const TopCell& o) const noexcept {
-        return valid && o.valid &&
-               y == o.y && flags == o.flags && sky == o.sky && blk == o.blk &&
-               ((meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling)) == (o.meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling))) &&
-               r == o.r && g == o.g && b == o.b && ao == o.ao;
+        if (!valid || !o.valid || y != o.y || flags != o.flags || sky != o.sky || blk != o.blk ||
+            r != o.r || g != o.g || b != o.b || ao != o.ao) {
+            return false;
+        }
+        if ((meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling)) !=
+            (o.meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling))) {
+            return false;
+        }
+        if ((flags & kSpanFlagWater) != 0u) {
+            // Quantize water depth into 1-block buckets 0..4 and merge deep water >= 5 blocks together
+            // so shallow shoreline depth never smears into rectangular strips across deep bays!
+            const uint32_t dA = std::min<uint32_t>((meta & kSpanMetaPayloadMask) >> 2u, 5u);
+            const uint32_t dB = std::min<uint32_t>((o.meta & kSpanMetaPayloadMask) >> 2u, 5u);
+            return dA == dB;
+        }
+        return (meta & kSpanMetaPayloadMask) == (o.meta & kSpanMetaPayloadMask);
     }
 };
 

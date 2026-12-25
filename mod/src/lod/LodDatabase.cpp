@@ -339,7 +339,7 @@ bool LodDatabase::Open(
     // For remote/Realms live-captured caches, track real_abi_version so stale pre-fix extruded sky structures
     // wipe cleanly on first open and re-capture with exact floating spans + 2.5D BFS lighting!
     if (worldKey.rfind("remote_", 0) == 0) {
-        constexpr int kExpectedRemoteRealAbiVersion = 2;
+        constexpr int kExpectedRemoteRealAbiVersion = 3;
         sqlite3_exec(mDb, "CREATE TABLE IF NOT EXISTS real_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;", nullptr, nullptr, nullptr);
         int curRealVer = 0;
         {

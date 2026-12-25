@@ -13,6 +13,7 @@ static const uint LOD_VFLAG_EMISSIVE_GLOW      = 1u << 4;
 static const uint LOD_VFLAG_CLOUD_SHADOWS      = 1u << 5;
 static const uint LOD_VFLAG_CURVATURE          = 1u << 6;
 static const uint LOD_VFLAG_DITHER_TRACER      = 1u << 7;
+static const uint LOD_VFLAG_WATER_REFLECTIONS  = 1u << 8;
 
 static const uint SPAN_FLAG_SOLID      = 1u << 0;
 static const uint SPAN_FLAG_WATER      = 1u << 1;

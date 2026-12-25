@@ -1127,6 +1127,8 @@ bool HorizonRenderer::RecordLodPasses(
 
     const bool effectiveCloudShadows = cfg.enableCloudShadows &&
         (!vibrantPtInterop || ((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_CLOUD_SHADOWS) != 0u));
+    const bool effectiveWaterRefl = cfg.enableLodWaterReflections &&
+        (!vibrantPtInterop || ((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_WATER_REFLECTIONS) != 0u));
     const float animSec = (mFrameIn.animTimeSec > 0.0f) ? mFrameIn.animTimeSec : (static_cast<float>(mFrameCounter & 0xFFFFFu) * (1.0f / 60.0f));
     const float curvCoeff = cfg.enablePlanetaryCurvature ? (1.8e-5f * cfg.planetaryCurvatureStrength) : 0.0f;
     cb.cloudParams[0]   = mFrameIn.cloudWindOffsetX;
@@ -1145,7 +1147,8 @@ bool HorizonRenderer::RecordLodPasses(
         (cfg.enableDistantEmissiveGlow     ? (1u << 4) : 0u) |
         (effectiveCloudShadows             ? (1u << 5) : 0u) |
         (cfg.enablePlanetaryCurvature      ? (1u << 6) : 0u) |
-        (((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_DITHER_TRACER) != 0u) ? (1u << 7) : 0u);
+        (((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_DITHER_TRACER) != 0u) ? (1u << 7) : 0u) |
+        (effectiveWaterRefl                ? (1u << 8) : 0u);
     cb.visualFlags[1]   = 0u;
     cb.visualFlags[2]   = 0u;
     cb.visualFlags[3]   = 0u;
@@ -1594,6 +1597,8 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
         if (ui->Checkbox("Animated LOD Water Ripples", &wr)) { s.enableLodWaterRipples = (wr != 0); changed = true; }
         int wd = s.enableLodWaterDepthAbsorption ? 1 : 0;
         if (ui->Checkbox("Water Depth Absorption & Shoreline Sparkle", &wd)) { s.enableLodWaterDepthAbsorption = (wd != 0); changed = true; }
+        int wref = s.enableLodWaterReflections ? 1 : 0;
+        if (ui->Checkbox("LOD Water Terrain & Cloud Reflections", &wref)) { s.enableLodWaterReflections = (wref != 0); changed = true; }
         int pf = s.enableProceduralFlora ? 1 : 0;
         if (ui->Checkbox("Procedural Grass Sheen & Biome Wildflowers", &pf)) { s.enableProceduralFlora = (pf != 0); changed = true; }
         int md = s.enableMicroSurfaceDetail ? 1 : 0;

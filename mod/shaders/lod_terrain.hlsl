@@ -176,6 +176,87 @@ float SampleTier2HeightfieldShadow(float3 worldPos, float3 L) {
     return vis;
 }
 
+// Procedural cloud reflection aligned 1:1 with EvaluateLodCloudShadow's cloud deck (0 extra VRAM)
+float3 ApplyLodCloudReflection(
+    float3 originW,
+    float3 reflDir,
+    float3 skyRefl,
+    float  dayFactor,
+    float  rain,
+    float3 sunRad,
+    float3 skyBase
+) {
+    if (reflDir.y <= 0.04) return skyRefl;
+    float alt = max(192.0 - originW.y, 12.0);
+    float tC  = alt / reflDir.y;
+    if (tC > 2400.0) return skyRefl;
+    float2 projXZ = originW.xz + reflDir.xz * tC + g_CloudParams.xy;
+    float2 fp     = projXZ * (0.10 * max(g_CloudParams.z, 0.25));
+    float2 cp     = fp * 0.5;
+    float  front  = LodValueNoise2D(cp * 0.026 + float2(7.3, -11.4));
+    float  coreD  = LodValueNoise2D(cp * 0.11);
+    float  rimD   = LodValueNoise2D(fp * 0.21 + float2(19.3, 7.1));
+    float  dens   = coreD * 0.78 + rimD * 0.22 + (front - 0.50) * 0.18;
+    float  thBase = lerp(0.74, 0.34, saturate(g_CloudParams.w));
+    float  thr    = lerp(thBase, min(thBase, 0.43), rain);
+    float  cAlpha = smoothstep(thr - 0.04, thr + 0.10, dens) * (1.0 - smoothstep(950.0, 2200.0, tC));
+    if (cAlpha <= 0.01) return skyRefl;
+    float3 dayCloud   = lerp(skyBase * 1.15, float3(0.95, 0.96, 1.00) + sunRad * 0.25, 0.65) * (1.0 - 0.40 * rain);
+    float3 nightCloud = float3(0.012, 0.018, 0.032) * (1.0 - 0.35 * rain);
+    float3 cloudCol   = lerp(nightCloud, dayCloud, dayFactor);
+    return lerp(skyRefl, cloudCol, cAlpha * 0.72);
+}
+
+// Unified 7-step distant heightfield reflection for LOD water using existing t2/t3 clipmaps (0 MB extra VRAM)
+bool TraceLodWaterHeightfieldRefl(
+    float3 originW,
+    float3 reflDir,
+    float3 sunDir,
+    float  dayFactor,
+    float  nightFactor,
+    float  rain,
+    float3 sunRad,
+    float3 effSkyBase,
+    float3 skyReflCol,
+    out float3 outReflCol
+) {
+    outReflCol = skyReflCol;
+    float clipSize = max(g_ClipmapParams.x, 64.0);
+    float3 dir     = normalize(float3(reflDir.x, max(reflDir.y, 0.015), reflDir.z));
+    static const float kSteps[7] = { 12.0, 28.0, 56.0, 108.0, 196.0, 330.0, 520.0 };
+    [unroll] for (uint si = 0u; si < 7u; ++si) {
+        float  t = kSteps[si];
+        float3 p = originW + dir * t;
+        float2 uv = (p.xz - g_ShadowParams.zw) / clipSize;
+        if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99) break;
+        float mapH = g_HeightClipmap.SampleLevel(g_LinearClp, uv, 0) * 1023.0 - 64.0;
+        if (mapH > p.y && mapH > originW.y + 0.5) {
+            int2 texPx = clamp(int2(floor(uv * 512.0)), int2(0, 0), int2(511, 511));
+            float4 ct  = g_ColorClipmap.Load(int3(texPx, 0));
+            if (ct.a < 0.05 || ct.a > 0.85) continue; // skip empty or water-on-water self-reflection
+            // 2-tap slope normal from height clipmap for realistic mountain/cliff shading
+            float hR = g_HeightClipmap.SampleLevel(g_LinearClp, uv + float2(1.0 / 512.0, 0.0), 0) * 1023.0 - 64.0;
+            float hD = g_HeightClipmap.SampleLevel(g_LinearClp, uv + float2(0.0, 1.0 / 512.0), 0) * 1023.0 - 64.0;
+            float cellW = max(clipSize * (1.0 / 512.0), 1.0);
+            float3 hN = normalize(float3(mapH - hR, cellW, mapH - hD));
+            float  hNdotL = max(dot(hN, sunDir), 0.0);
+            float  hFace  = lerp(0.76, 1.00, saturate(hN.y));
+            float3 albLin = ct.rgb * ct.rgb;
+            float3 hLit   = albLin * (sunRad * (hNdotL * 0.92 * dayFactor) +
+                                      effSkyBase * (hFace * lerp(0.18, 0.62, dayFactor)) +
+                                      float3(0.008, 0.013, 0.022) * (nightFactor * 0.60));
+            // Preserve distant town/lava emissive glow in water reflections at night
+            if (ct.a > 0.68 && ct.a < 0.82) {
+                hLit += albLin * float3(1.00, 0.72, 0.36) * lerp(0.85, 2.10, nightFactor);
+            }
+            float fade = 1.0 - smoothstep(220.0, 520.0, t);
+            outReflCol = lerp(skyReflCol, hLit, fade * 0.92);
+            return true;
+        }
+    }
+    return false;
+}
+
 PSOut PSLodTerrain(VSOut i) {
     PSOut o;
     float3 relPos = i.worldPos - g_CamPos.xyz;
@@ -384,8 +465,15 @@ PSOut PSLodTerrain(VSOut i) {
             float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
             skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
             skyRefl        = lerp(min(skyRefl, float3(0.007, 0.013, 0.024)), skyRefl, dayFactor);
+            float3 envRefl = skyRefl;
+            if ((vFlags & LOD_VFLAG_WATER_REFLECTIONS) != 0u && R.y > -0.10) {
+                float3 skyWithClouds = ApplyLodCloudReflection(i.worldPos, R, skyRefl, dayFactor, rain, sunRad, effSkyBase);
+                float3 terrRefl;
+                envRefl = TraceLodWaterHeightfieldRefl(i.worldPos, R, L, dayFactor, nightFactor, rain, sunRad, effSkyBase, skyWithClouds, terrRefl)
+                    ? terrRefl : skyWithClouds;
+            }
             float  reflExp = isInterop ? lerp(0.18, 0.88, dayFactor) : scale;
-            outRgb = lerp(waterBase, skyRefl * reflExp, fresnel * 0.85)
+            outRgb = lerp(waterBase, envRefl * reflExp, fresnel * 0.85)
                    + sunRad * (sunSpec * 0.48 * scale)
                    + float3(0.03, 0.05, 0.09) * (moonSpec * 0.26 * scale);
         }

@@ -89,7 +89,7 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 const int32_t spanBotY = spanTopY - static_cast<int32_t>(spanH) + 1;
                 if ((curFlags & kSpanFlagWater) != 0u) {
                     ApplyWaterDepthTint(r, g, b, spanH);
-                    meta = static_cast<uint8_t>((std::min<uint32_t>(spanH, 63u) & kSpanMetaPayloadMask) | (curMeta & kSpanMetaCoolLight));
+                    meta = static_cast<uint8_t>((std::min<uint32_t>(spanH * 4u, 63u) & kSpanMetaPayloadMask) | (curMeta & kSpanMetaCoolLight));
                 } else if (isNether && spanTopY >= 118 && spanBotY > 35 && (curFlags & kSpanFlagEmissive) == 0u) {
                     meta = static_cast<uint8_t>(meta | kSpanMetaNetherCeiling);
                 }

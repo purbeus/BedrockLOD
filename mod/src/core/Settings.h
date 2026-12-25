@@ -30,6 +30,7 @@ struct BedrockLodSettings {
     // Visuals & Atmosphere (all live-toggleable in F9, atomically persisted)
     bool  enableLodWaterRipples       = true;  // Dual-scroll animated wave normals on distant water
     bool  enableLodWaterDepthAbsorption = true;// Physical depth absorption & shoreline sparkle
+    bool  enableLodWaterReflections   = true;  // Distant terrain + cloud reflections on LOD water (0 MB extra VRAM)
     bool  enableProceduralFlora       = true;  // Procedural biome grass sheen & wildflower flecks
     bool  enableMicroSurfaceDetail    = true;  // Cliff strata, sand ripples, snow sparkle, canopy dappling
     bool  enableGeneratedTrees        = true;  // Species-accurate Overworld trees on generated sections

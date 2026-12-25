@@ -47,6 +47,7 @@ typedef struct BedrockLodUiApiV1 {
 #define BEDROCK_LOD_VFLAG_PHYSICAL_ATMOSPHERE (1u << 2)
 #define BEDROCK_LOD_VFLAG_VALLEY_MIST         (1u << 3)
 #define BEDROCK_LOD_VFLAG_ALPENGLOW           (1u << 4)
+#define BEDROCK_LOD_VFLAG_WATER_REFLECTIONS   (1u << 5)
 
 typedef struct BedrockLodFrameInputV1 {
     uint32_t structSize;

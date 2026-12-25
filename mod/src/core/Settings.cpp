@@ -113,6 +113,7 @@ void SettingsManager::Initialize() noexcept {
         ExtractBool(txt, "simulate4GbLaptopMode", mSettings.simulate4GbLaptopMode);
         ExtractBool(txt, "enableLodWaterRipples", mSettings.enableLodWaterRipples);
         ExtractBool(txt, "enableLodWaterDepthAbsorption", mSettings.enableLodWaterDepthAbsorption);
+        ExtractBool(txt, "enableLodWaterReflections", mSettings.enableLodWaterReflections);
         ExtractBool(txt, "enableProceduralFlora", mSettings.enableProceduralFlora);
         ExtractBool(txt, "enableMicroSurfaceDetail", mSettings.enableMicroSurfaceDetail);
         ExtractBool(txt, "enableGeneratedTrees", mSettings.enableGeneratedTrees);
@@ -171,6 +172,7 @@ bool SettingsManager::Save() const noexcept {
         out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << ",\n";
         out << "  \"enableLodWaterRipples\": " << bStr(s.enableLodWaterRipples) << ",\n";
         out << "  \"enableLodWaterDepthAbsorption\": " << bStr(s.enableLodWaterDepthAbsorption) << ",\n";
+        out << "  \"enableLodWaterReflections\": " << bStr(s.enableLodWaterReflections) << ",\n";
         out << "  \"enableProceduralFlora\": " << bStr(s.enableProceduralFlora) << ",\n";
         out << "  \"enableMicroSurfaceDetail\": " << bStr(s.enableMicroSurfaceDetail) << ",\n";
         out << "  \"enableGeneratedTrees\": " << bStr(s.enableGeneratedTrees) << ",\n";
