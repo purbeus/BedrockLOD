@@ -88,8 +88,8 @@ void UnpackLodQuadVertex(
     float stepF = float(max(blockStep, 1u));
     float x0 = float(secOrigin.x) + lx * stepF;
     float z0 = float(secOrigin.z) + lz * stepF;
-    float x1 = x0 + wCells * stepF;
-    float z1 = z0 + ((face <= 1u) ? (hUnits * stepF) : stepF);
+    float x1 = x0 + ((face == 2u || face == 3u) ? stepF : (wCells * stepF));
+    float z1 = z0 + ((face <= 1u) ? (hUnits * stepF) : ((face == 2u || face == 3u) ? (wCells * stepF) : stepF));
     float yTop = ly;
     float yBot = ly - hUnits;
 

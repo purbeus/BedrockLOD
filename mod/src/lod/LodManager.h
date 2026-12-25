@@ -151,9 +151,18 @@ private:
     std::condition_variable                          mWorkerCv;
     std::mutex                                       mHostGenMutex;
     std::condition_variable                          mHostGenCv;
+    struct CompactLiveChunk {
+        int32_t                           chunkX = 0;
+        int32_t                           chunkZ = 0;
+        int32_t                           dimId  = 0;
+        uint32_t                          subchunkMask = 0u;
+        uint16_t                          colOffsets[257]{};
+        std::vector<BedrockLodLiveSpanV1> spans;
+    };
+
     std::mutex                                       mLivePatchMutex;
     std::condition_variable                          mLivePatchCv;
-    std::deque<BedrockLodLiveChunkV1>                mLiveSnapshotQueue;
+    std::deque<CompactLiveChunk>                     mLiveSnapshotQueue;
     std::mutex                                       mGenWriteMutex;
     std::vector<LodSection>                          mPendingGenDbWrites;
     uint64_t                                         mLastGenFlushMs = 0ull;

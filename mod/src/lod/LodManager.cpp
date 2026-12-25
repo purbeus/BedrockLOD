@@ -84,7 +84,8 @@ inline bool PriorityLess(const SectionPriority& a, const SectionPriority& b) noe
     return (a.wave != b.wave) ? (a.wave < b.wave) : (a.score < b.score);
 }
 
-static_assert(sizeof(BedrockLodLiveColV1) == 40u, "BedrockLodLiveColV1 must be exactly 40 bytes");
+static_assert(sizeof(BedrockLodLiveSpanV1) == 12u, "BedrockLodLiveSpanV1 must be exactly 12 bytes");
+static_assert(sizeof(BedrockLodLiveChunkV1) == 540u + BEDROCK_LOD_LIVE_MAX_SPANS * 12u, "BedrockLodLiveChunkV1 size mismatch");
 
 std::string SanitizeRemoteLevelName(const char* rawName) {
     if (rawName == nullptr || rawName[0] == '\0') return {};
@@ -486,8 +487,7 @@ void BuildSectionFromHostColumnsV2(
                         (tree.isFoliage ? kSpanFlagFoliage : 0u) |
                         (tree.isEmissive ? kSpanFlagEmissive : 0u));
                     if (dimId == 0 && key.detailLevel >= 2u && nSpans == 1u) {
-                        const int32_t skirtBot = std::max(kWorldMinY, std::min(surfY - 14, 50));
-                        const int32_t mergedH  = std::max(1, clampedTop - skirtBot + 1);
+                        const int32_t mergedH  = std::clamp(clampedTop - kWorldMinY + 1, 1, 1024);
                         outSec.spans.push_back(ColumnSpan::Make(
                             clampedTop, static_cast<uint32_t>(mergedH), 15u, tree.blockLight4, cFlags,
                             tree.r, tree.g, tree.b, 0u
@@ -499,10 +499,10 @@ void BuildSectionFromHostColumnsV2(
                             clampedTop, canopyH, 15u, tree.blockLight4, cFlags,
                             tree.r, tree.g, tree.b, 0u
                         ));
-                        const int32_t canopyBot = clampedTop - static_cast<int32_t>(canopyH) + 1;
-                        if (tree.hasTrunk && canopyBot > surfY + 1) {
-                            const int32_t trunkTop = canopyBot - 1;
-                            const uint32_t trunkH  = static_cast<uint32_t>(std::max(1, trunkTop - surfY));
+                        // Solid grounded bark trunk extending smoothly from surfY up to canopyTop - 1 (zero floating gap!)
+                        if (tree.hasTrunk && clampedTop > surfY + 1) {
+                            const int32_t trunkTop = std::max(surfY + 1, clampedTop - 1);
+                            const uint32_t trunkH  = static_cast<uint32_t>(std::max(1, trunkTop - surfY + 1));
                             outSec.spans.push_back(ColumnSpan::Make(
                                 trunkTop, trunkH, 10u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
                                 tree.trunkR, tree.trunkG, tree.trunkB, 0u
@@ -585,18 +585,24 @@ void BuildSectionFromHostColumnsV2(
                     const uint8_t g    = static_cast<uint8_t>((sp.topRgb24 >> 8u)  & 0xFFu);
                     const uint8_t b    = static_cast<uint8_t>( sp.topRgb24         & 0xFFu);
 
+                    // Overworld Grounded Foundation Invariant: anchor lowest solid span strictly to kWorldMinY (-64)!
+                    const bool isOwFoundation = (dimId == 0 && si == 1u && (sp.flags & BEDROCK_SPAN_FLAG_WATER) == 0u);
+                    const uint32_t effH = isOwFoundation
+                        ? static_cast<uint32_t>(std::clamp(yTop - kWorldMinY + 1, 1, 1024))
+                        : h;
+
                     // For Overworld DL0..DL1 dry grass surfaces with a distinct dirt/stone side color, split top 2-block cap
-                    // + subsurface cliff skirt so cliff walls show true active-pack dirt/stone sideRgb24!
+                    // + subsurface grounded cliff foundation down to -64 so cliff walls show true active-pack sideRgb24!
                     if (dimId == 0 && key.detailLevel <= 1u && si == nSpans &&
-                        (sp.flags & BEDROCK_SPAN_FLAG_GRASS_SIDE) != 0u && h > 2u && sp.sideRgb24 != sp.topRgb24) {
+                        (sp.flags & BEDROCK_SPAN_FLAG_GRASS_SIDE) != 0u && effH > 2u && sp.sideRgb24 != sp.topRgb24) {
                         outSec.spans.push_back(ColumnSpan::Make(yTop, 2u, (highestY > yTop) ? 10u : skyL, sp.blockLight4, spanFlags, r, g, b, meta));
                         const uint8_t sr = static_cast<uint8_t>((sp.sideRgb24 >> 16u) & 0xFFu);
                         const uint8_t sg = static_cast<uint8_t>((sp.sideRgb24 >> 8u)  & 0xFFu);
                         const uint8_t sb = static_cast<uint8_t>( sp.sideRgb24         & 0xFFu);
-                        const uint32_t subH = std::min<uint32_t>(h - 2u, 48u);
+                        const uint32_t subH = static_cast<uint32_t>(std::clamp((yTop - 2) - kWorldMinY + 1, 1, 1024));
                         outSec.spans.push_back(ColumnSpan::Make(yTop - 2, subH, 10u, 0u, static_cast<uint8_t>(kSpanFlagSolid), sr, sg, sb, 1u));
                     } else {
-                        outSec.spans.push_back(ColumnSpan::Make(yTop, h, skyL, sp.blockLight4, spanFlags, r, g, b, meta));
+                        outSec.spans.push_back(ColumnSpan::Make(yTop, effH, skyL, sp.blockLight4, spanFlags, r, g, b, meta));
                     }
                     if ((sp.flags & BEDROCK_SPAN_FLAG_CEILING) == 0u) {
                         highestY = std::max(highestY, yTop);
@@ -700,7 +706,7 @@ void BuildSectionFromHostSamples(
                     seaY, static_cast<uint32_t>(depth), 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
                     r, g, b, wMeta
                 ));
-                const uint32_t bedH = static_cast<uint32_t>(std::clamp(surfY - kWorldMinY + 1, 1, 10));
+                const uint32_t bedH = static_cast<uint32_t>(std::clamp(surfY - kWorldMinY + 1, 1, 1024));
                 outSec.spans.push_back(ColumnSpan::Make(
                     surfY, bedH, 4u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
                     92u, 90u, 78u, 0u
@@ -717,9 +723,8 @@ void BuildSectionFromHostSamples(
                 int32_t topYForHeightmap = surfY;
                 bool foldedCoarseCanopy  = false;
                 const uint8_t treeKind = static_cast<uint8_t>((s.flags >> 4u) & 0x0Fu);
-                const int32_t skirtBot = ((s.flags & BEDROCK_SAMPLE_FLAG_FLAT) != 0u)
-                    ? kWorldMinY
-                    : std::max(kWorldMinY, std::min(surfY - 14, seaY - 12));
+                // Overworld Grounded Foundation Invariant: always anchor primary terrain foundation to kWorldMinY (-64)!
+                const int32_t skirtBot = kWorldMinY;
 
                 if (enableGeneratedTrees && treeKind != 0u && (s.flags & BEDROCK_SAMPLE_FLAG_FLAT) == 0u && maxSlope <= (3 * step)) {
                     const int32_t wx = originX + static_cast<int32_t>(x) * step;
@@ -728,8 +733,8 @@ void BuildSectionFromHostSamples(
                     if (tree.active && tree.topY > surfY + 1) {
                         const int32_t clampedTop = std::min(tree.topY, 384);
                         if (key.detailLevel >= 2u) {
-                            // On DL2..DL3, fold canopy into a single solid foliage cap (eliminates redundant ground+air gap quads!)
-                            const int32_t mergedH = std::max(1, clampedTop - skirtBot + 1);
+                            // On DL2..DL3, fold canopy into a single solid foliage cap anchored to -64
+                            const int32_t mergedH = std::clamp(clampedTop - skirtBot + 1, 1, 1024);
                             outSec.spans.push_back(ColumnSpan::Make(
                                 clampedTop, static_cast<uint32_t>(mergedH), 15u, 0u,
                                 static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
@@ -743,10 +748,9 @@ void BuildSectionFromHostSamples(
                                 static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
                                 tree.r, tree.g, tree.b, 0u
                             ));
-                            const int32_t canopyBot = clampedTop - static_cast<int32_t>(canopyH) + 1;
-                            if (tree.hasTrunk && canopyBot > surfY + 1) {
-                                const int32_t trunkTop = canopyBot - 1;
-                                const uint32_t trunkH  = static_cast<uint32_t>(std::max(1, trunkTop - surfY));
+                            if (tree.hasTrunk && clampedTop > surfY + 1) {
+                                const int32_t trunkTop = std::max(surfY + 1, clampedTop - 1);
+                                const uint32_t trunkH  = static_cast<uint32_t>(std::max(1, trunkTop - surfY + 1));
                                 outSec.spans.push_back(ColumnSpan::Make(
                                     trunkTop, trunkH, 10u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
                                     tree.trunkR, tree.trunkG, tree.trunkB, 0u
@@ -1429,15 +1433,25 @@ void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t /*by*/, int32_t bz) 
 }
 
 void LodManager::OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noexcept {
-    if (!mRunning.load(std::memory_order_acquire) || snapshot.colCount == 0u || snapshot.colCount > 256u) {
+    if (!mRunning.load(std::memory_order_acquire) ||
+        snapshot.structSize != sizeof(BedrockLodLiveChunkV1) ||
+        snapshot.spanCount == 0u ||
+        snapshot.spanCount > BEDROCK_LOD_LIVE_MAX_SPANS) {
         return;
     }
+    CompactLiveChunk compact{};
+    compact.chunkX       = snapshot.chunkX;
+    compact.chunkZ       = snapshot.chunkZ;
+    compact.dimId        = snapshot.dimId;
+    compact.subchunkMask = snapshot.subchunkMask;
+    std::memcpy(compact.colOffsets, snapshot.colOffsets, sizeof(compact.colOffsets));
+    compact.spans.assign(snapshot.spans, snapshot.spans + snapshot.spanCount);
     {
         std::lock_guard<std::mutex> lk(mLivePatchMutex);
         // Replace existing queued snapshot for the same chunk, or append up to bounded 256-chunk queue
         for (auto& existing : mLiveSnapshotQueue) {
-            if (existing.chunkX == snapshot.chunkX && existing.chunkZ == snapshot.chunkZ && existing.dimId == snapshot.dimId) {
-                existing = snapshot;
+            if (existing.chunkX == compact.chunkX && existing.chunkZ == compact.chunkZ && existing.dimId == compact.dimId) {
+                existing = std::move(compact);
                 mLivePatchCv.notify_one();
                 return;
             }
@@ -1445,7 +1459,7 @@ void LodManager::OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noex
         if (mLiveSnapshotQueue.size() >= 256u) {
             mLiveSnapshotQueue.pop_front();
         }
-        mLiveSnapshotQueue.push_back(snapshot);
+        mLiveSnapshotQueue.push_back(std::move(compact));
     }
     mLivePatchCv.notify_one();
 }
@@ -1822,7 +1836,7 @@ void LodManager::WorkerLoop() {
         if (mWorldEpoch.load(std::memory_order_acquire) != startEpoch) continue;
 
         SectionMeshResult mesh{};
-        LodMesher::BuildSectionMesh(sec, mesh, cfg.enableProceduralFlora);
+        LodMesher::BuildSectionMesh(sec, mesh, cfg.enableProceduralFlora, mLowVramTier.load(std::memory_order_relaxed));
         if (mesh.opaqueQuads.empty() && mesh.waterQuads.empty()) {
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
@@ -1954,7 +1968,7 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
 
         // Greedy mesh immediately for fast GPU upload, then enqueue batched SQLite persistence
         SectionMeshResult mesh{};
-        LodMesher::BuildSectionMesh(sec, mesh, core::SettingsManager::Instance().Snapshot().enableProceduralFlora);
+        LodMesher::BuildSectionMesh(sec, mesh, core::SettingsManager::Instance().Snapshot().enableProceduralFlora, lowVramNow);
         if (!mesh.opaqueQuads.empty() || !mesh.waterQuads.empty()) {
             ReadySectionUpload up{};
             up.key = key;
@@ -1994,13 +2008,28 @@ void LodManager::LivePatchLoop() {
     std::string openWorldKey;
     int32_t     openDimId = -999;
 
-    auto patchChunkIntoDl0Section = [](const LodSection& existing, const std::vector<BedrockLodLiveChunkV1>& chunks, const SectionKey& dl0Key, LodSection& outSec) {
+    auto patchChunkIntoDl0Section = [](const LodSection& existing, const std::vector<CompactLiveChunk>& chunks, const SectionKey& dl0Key, LodSection& outSec) {
         outSec = {};
         outSec.key = dl0Key;
         outSec.spans.reserve(std::max<size_t>(existing.spans.size(), 4096u));
 
+        static constexpr uint8_t kWaterTintTable[12][3] = {
+            {  45u, 115u, 210u }, // 0: default / river / forest / plains
+            {  76u, 101u,  89u }, // 1: swamp / mangrove_swamp
+            {  40u, 152u, 196u }, // 2: warm_ocean
+            {  42u, 128u, 184u }, // 3: lukewarm_ocean
+            {  34u,  70u, 136u }, // 4: cold_ocean / frozen_ocean
+            {  14u,  78u, 207u }, // 5: meadow
+            {  93u, 183u, 239u }, // 6: cherry_grove
+            { 118u, 136u, 157u }, // 7: pale_garden
+            {  40u, 112u, 130u }, // 8: taiga
+            {  57u,  56u, 201u }, // 9: snowy / grove / frozen peaks
+            {  50u, 165u, 152u }, // 10: desert / savanna
+            {  20u, 162u, 197u }, // 11: jungle / bamboo
+        };
+
         // Map local chunk slot (0..15) -> pointer into chunks batch
-        const BedrockLodLiveChunkV1* liveGrid[16]{};
+        const CompactLiveChunk* liveGrid[16]{};
         for (const auto& ch : chunks) {
             const int32_t lx = ch.chunkX - dl0Key.secX * 4;
             const int32_t lz = ch.chunkZ - dl0Key.secZ * 4;
@@ -2018,104 +2047,60 @@ void LodManager::LivePatchLoop() {
                 const uint32_t secCol  = sz * kSectionGridDim + sx;
                 outSec.colOffsets[secCol] = static_cast<uint32_t>(outSec.spans.size());
 
-                const BedrockLodLiveChunkV1* live = liveGrid[czLocal * 4u + cxLocal];
+                const CompactLiveChunk* live = liveGrid[czLocal * 4u + cxLocal];
                 if (live != nullptr) {
                     const uint32_t chCol = bzLocal * 16u + bxLocal;
-                    if (chCol < live->colCount) {
-                        const BedrockLodLiveColV1& col = live->cols[chCol];
-                        const bool    hasWater   = (col.waterDepth > 0u && col.waterTopY > INT16_MIN);
-                        const uint8_t solidCount = std::min<uint8_t>(col.solidCount, static_cast<uint8_t>(BEDROCK_LOD_LIVE_MAX_SOLID_SPANS));
-                        int32_t topY             = kWorldMinY;
-                        int32_t deepestLiveBot   = 384;
-                        bool    wroteAny         = false;
-                        bool    emittedWater     = false;
+                    const uint16_t beg   = live->colOffsets[chCol];
+                    const uint16_t end   = live->colOffsets[chCol + 1u];
+                    int32_t topY         = kWorldMinY;
+                    bool    wroteAny     = false;
+                    bool    sawWater     = false;
 
-                        static constexpr uint8_t kWaterTintTable[12][3] = {
-                            {  45u, 115u, 210u }, // 0: default / river / forest / plains
-                            {  76u, 101u,  89u }, // 1: swamp / mangrove_swamp
-                            {  40u, 152u, 196u }, // 2: warm_ocean
-                            {  42u, 128u, 184u }, // 3: lukewarm_ocean
-                            {  34u,  70u, 136u }, // 4: cold_ocean / frozen_ocean
-                            {  14u,  78u, 207u }, // 5: meadow
-                            {  93u, 183u, 239u }, // 6: cherry_grove
-                            { 118u, 136u, 157u }, // 7: pale_garden
-                            {  40u, 112u, 130u }, // 8: taiga
-                            {  57u,  56u, 201u }, // 9: snowy / grove / frozen peaks
-                            {  50u, 165u, 152u }, // 10: desert / savanna
-                            {  20u, 162u, 197u }, // 11: jungle / bamboo
-                        };
-                        const int32_t wTop = hasWater ? std::clamp<int32_t>(col.waterTopY, kWorldMinY, 384) : kWorldMinY;
-                        const int32_t wBot = hasWater ? std::clamp<int32_t>(col.waterBottomY, kWorldMinY, wTop) : kWorldMinY;
-                        auto emitWaterSpan = [&]() noexcept {
-                            if (!hasWater || emittedWater) return;
-                            emittedWater = true;
-                            const uint32_t wH    = static_cast<uint32_t>(std::max<int32_t>(1, std::max<int32_t>(wTop - wBot + 1, col.waterDepth)));
-                            const uint8_t  wMeta = static_cast<uint8_t>(std::min<uint32_t>(wH * 4u, 63u) & kSpanMetaPayloadMask);
-                            const uint32_t wtIdx = static_cast<uint32_t>(col.waterTintIdx & 0x0Fu);
-                            const uint8_t* wRgb  = kWaterTintTable[(wtIdx < 12u) ? wtIdx : 0u];
-                            outSec.spans.push_back(ColumnSpan::Make(
-                                wTop, wH, 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
-                                wRgb[0], wRgb[1], wRgb[2], wMeta
-                            ));
-                            if (!wroteAny || wTop > topY) topY = wTop;
-                            deepestLiveBot = std::min(deepestLiveBot, wBot);
-                            wroteAny = true;
-                        };
-
-                        // Interleave up to 3 solid spans + water span strictly TOP-DOWN so multi-span airships,
-                        // bridges, giant trees, and oceans beneath them all preserve exact vertical ordering!
-                        for (uint8_t si = 0u; si < solidCount; ++si) {
-                            if ((col.solidFlags[si] & BEDROCK_LOD_LIVE_COL_FLAG_SOLID) == 0u) continue;
-                            const int32_t sTop = std::clamp<int32_t>(col.solidTopY[si], kWorldMinY, 384);
-                            const int32_t sBot = std::clamp<int32_t>(col.solidBottomY[si], kWorldMinY, sTop);
-                            if (hasWater && !emittedWater && wTop >= sTop) {
-                                emitWaterSpan();
+                    if (beg < end && end <= live->spans.size()) {
+                        for (uint16_t si = beg; si < end; ++si) {
+                            const BedrockLodLiveSpanV1& sp = live->spans[si];
+                            const int32_t sTop = std::clamp<int32_t>(sp.yTop, kWorldMinY, 384);
+                            const int32_t sBot = std::clamp<int32_t>(sp.yBottom, kWorldMinY, sTop);
+                            const uint32_t sH  = static_cast<uint32_t>(std::clamp(sTop - sBot + 1, 1, 1024));
+                            const bool isWater = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_WATER) != 0u;
+                            if (isWater) {
+                                const uint32_t wDepth = std::max<uint32_t>(1u, sp.meta7);
+                                const uint8_t  wMeta  = static_cast<uint8_t>(std::min<uint32_t>(wDepth * 4u, 63u) & kSpanMetaPayloadMask);
+                                const uint32_t wtIdx  = static_cast<uint32_t>(sp.reserved & 0x0Fu);
+                                const uint8_t* wRgb   = kWaterTintTable[(wtIdx < 12u) ? wtIdx : 0u];
+                                outSec.spans.push_back(ColumnSpan::Make(
+                                    sTop, sH, 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
+                                    wRgb[0], wRgb[1], wRgb[2], wMeta
+                                ));
+                                sawWater = true;
+                            } else {
+                                const uint8_t r = static_cast<uint8_t>((sp.rgb24 >> 16u) & 0xFFu);
+                                const uint8_t g = static_cast<uint8_t>((sp.rgb24 >> 8u)  & 0xFFu);
+                                const uint8_t b = static_cast<uint8_t>( sp.rgb24         & 0xFFu);
+                                const bool isFoliage = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE) != 0u;
+                                const bool isDirEmit = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u;
+                                const bool isCool    = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT) != 0u;
+                                const uint8_t blkL   = static_cast<uint8_t>(sp.blockLight4 & 0x0Fu);
+                                const uint8_t sFlags = static_cast<uint8_t>(
+                                    kSpanFlagSolid |
+                                    (isFoliage ? kSpanFlagFoliage : 0u) |
+                                    (isDirEmit ? kSpanFlagEmissive : 0u)
+                                );
+                                const uint8_t sMeta = static_cast<uint8_t>(
+                                    (sp.meta7 & kSpanMetaPayloadMask) |
+                                    ((blkL > 0u && isCool) ? kSpanMetaCoolLight : 0u)
+                                );
+                                const uint8_t skyL = sawWater ? 6u : ((si == beg) ? 15u : 10u);
+                                outSec.spans.push_back(ColumnSpan::Make(sTop, sH, skyL, blkL, sFlags, r, g, b, sMeta));
                             }
-                            const uint32_t sH       = static_cast<uint32_t>(std::max(1, sTop - sBot + 1));
-                            const uint8_t  r        = static_cast<uint8_t>((col.solidRgb24[si] >> 16u) & 0xFFu);
-                            const uint8_t  g        = static_cast<uint8_t>((col.solidRgb24[si] >> 8u)  & 0xFFu);
-                            const uint8_t  b        = static_cast<uint8_t>( col.solidRgb24[si]         & 0xFFu);
-                            const uint8_t  sf       = col.solidFlags[si];
-                            const uint8_t  blkL     = static_cast<uint8_t>(col.blockLight4[si] & 0x0Fu);
-                            const bool     isFoliage = (sf & BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE) != 0u;
-                            const bool     isDirEmit = (sf & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u;
-                            const bool     isCool    = (sf & BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT) != 0u;
-                            const bool     grassSide = (sf & BEDROCK_LOD_LIVE_COL_FLAG_GRASS_SIDE) != 0u;
-                            const uint8_t  sFlags    = static_cast<uint8_t>(
-                                kSpanFlagSolid |
-                                (isFoliage ? kSpanFlagFoliage : 0u) |
-                                (isDirEmit ? kSpanFlagEmissive : 0u)
-                            );
-                            const uint8_t  sMeta = static_cast<uint8_t>(
-                                (grassSide ? 1u : 0u) |
-                                ((blkL > 0u && isCool) ? kSpanMetaCoolLight : 0u)
-                            );
-                            const uint8_t  skyL = emittedWater ? 6u : ((si == 0u) ? 15u : 10u);
-                            outSec.spans.push_back(ColumnSpan::Make(sTop, sH, skyL, blkL, sFlags, r, g, b, sMeta));
                             if (!wroteAny || sTop > topY) topY = sTop;
-                            deepestLiveBot = std::min(deepestLiveBot, sBot);
                             wroteAny = true;
                         }
-                        if (hasWater && !emittedWater) {
-                            emitWaterSpan();
-                        }
-
-                        // Preserve deeper existing real spans strictly below the deepest captured live span
-                        if (wroteAny && !existing.Empty()) {
-                            const uint32_t eb = existing.colOffsets[secCol];
-                            const uint32_t ee = existing.colOffsets[secCol + 1u];
-                            for (uint32_t ei = eb; ei < ee; ++ei) {
-                                const ColumnSpan esp = existing.spans[ei];
-                                if (esp.YTopWorld() < deepestLiveBot - 2) {
-                                    outSec.spans.push_back(esp);
-                                }
-                            }
-                        }
-                        outSec.maxHeightMap[secCol] = wroteAny
-                            ? static_cast<uint16_t>(std::clamp(topY - kWorldMinY, 0, 1023))
-                            : 0u;
-                        continue;
                     }
+                    outSec.maxHeightMap[secCol] = wroteAny
+                        ? static_cast<uint16_t>(std::clamp(topY - kWorldMinY, 0, 1023))
+                        : 0u;
+                    continue;
                 }
 
                 // Preserve existing columns for chunks not in this patch batch
@@ -2135,7 +2120,7 @@ void LodManager::LivePatchLoop() {
     };
 
     while (mRunning.load(std::memory_order_acquire)) {
-        std::vector<BedrockLodLiveChunkV1> batch;
+        std::vector<CompactLiveChunk> batch;
         {
             std::unique_lock<std::mutex> ulk(mLivePatchMutex);
             mLivePatchCv.wait_for(ulk, std::chrono::milliseconds(150), [&]() {
@@ -2143,7 +2128,7 @@ void LodManager::LivePatchLoop() {
             });
             if (!mRunning.load(std::memory_order_acquire)) break;
             while (!mLiveSnapshotQueue.empty() && batch.size() < 16u) {
-                batch.push_back(mLiveSnapshotQueue.front());
+                batch.push_back(std::move(mLiveSnapshotQueue.front()));
                 mLiveSnapshotQueue.pop_front();
             }
         }
@@ -2164,7 +2149,7 @@ void LodManager::LivePatchLoop() {
             {
                 std::lock_guard<std::mutex> llk(mLivePatchMutex);
                 for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
-                    if (mLiveSnapshotQueue.size() < 256u) mLiveSnapshotQueue.push_front(*it);
+                    if (mLiveSnapshotQueue.size() < 256u) mLiveSnapshotQueue.push_front(std::move(*it));
                 }
             }
             ::Sleep(150u);
@@ -2182,10 +2167,10 @@ void LodManager::LivePatchLoop() {
         }
 
         // Group incoming 16x16 snapshots by target DL0 section (4x4 chunks)
-        std::map<std::pair<int32_t, int32_t>, std::vector<BedrockLodLiveChunkV1>> groups;
-        for (const auto& ch : batch) {
+        std::map<std::pair<int32_t, int32_t>, std::vector<CompactLiveChunk>> groups;
+        for (auto& ch : batch) {
             if (ch.dimId != dimId) continue;
-            groups[{ FloorDiv4(ch.chunkX), FloorDiv4(ch.chunkZ) }].push_back(ch);
+            groups[{ FloorDiv4(ch.chunkX), FloorDiv4(ch.chunkZ) }].push_back(std::move(ch));
         }
         if (groups.empty()) continue;
 

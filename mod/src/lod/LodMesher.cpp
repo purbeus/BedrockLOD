@@ -52,40 +52,124 @@ inline LodQuad PackQuad(
     return q;
 }
 
-// Checks whether a neighbor column occludes the vertical interval [yBot, yTop] for a solid/water span
-bool ColumnOccludes(const LodSection& sec, int nx, int nz, int32_t yTop, int32_t yBot, bool isWater) noexcept {
-    if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) || nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
-        return false; // Always emit section skirt faces on borders to avoid cracks across LOD rings
+struct SideQuadEntry {
+    uint8_t slice; // x for +-X, z for +-Z (0..63)
+    uint8_t along; // z for +-X, x for +-Z (0..63)
+    int16_t yBot;
+    int16_t yTop;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t sky;
+    uint8_t blk;
+    uint8_t flags;
+    uint8_t meta;
+    uint8_t ao;
+
+    bool SameRunStyle(const SideQuadEntry& o) const noexcept {
+        return slice == o.slice &&
+               yTop == o.yTop &&
+               yBot == o.yBot &&
+               r == o.r && g == o.g && b == o.b &&
+               sky == o.sky && blk == o.blk &&
+               flags == o.flags &&
+               ao == o.ao &&
+               ((meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling | kSpanMetaPayloadMask)) ==
+                (o.meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling | kSpanMetaPayloadMask)));
     }
+};
+
+struct YInterval {
+    int32_t bot;
+    int32_t top;
+};
+
+// Pure interval subtraction: starts with [yBot, yTop] and removes every occluding neighbor span interval.
+// Water never occludes solid faces; solid and water both occlude water faces.
+uint32_t SubtractNeighborIntervals(
+    const LodSection& sec,
+    int nx,
+    int nz,
+    int32_t yBot,
+    int32_t yTop,
+    bool isWater,
+    YInterval outRem[8]
+) noexcept {
+    uint32_t count = 1u;
+    outRem[0] = YInterval{ yBot, yTop };
+
     const uint32_t col = static_cast<uint32_t>(nz) * kSectionGridDim + static_cast<uint32_t>(nx);
     const uint32_t beg = sec.colOffsets[col];
     const uint32_t end = sec.colOffsets[col + 1u];
-    for (uint32_t i = beg; i < end; ++i) {
+
+    for (uint32_t i = beg; i < end && count > 0u; ++i) {
         const ColumnSpan ns = sec.spans[i];
         const bool nWater = (ns.Flags() & kSpanFlagWater) != 0u;
-        if (!isWater && nWater) continue; // Water does not occlude solid sides
-        if (ns.YTopWorld() >= yTop && ns.YBottomWorld() <= yBot) return true;
+        if (!isWater && nWater) continue; // Water never occludes solid sides
+
+        const int32_t nBot = ns.YBottomWorld();
+        const int32_t nTop = ns.YTopWorld();
+        YInterval next[8]{};
+        uint32_t nextCnt = 0u;
+        for (uint32_t k = 0u; k < count; ++k) {
+            const int32_t a = outRem[k].bot;
+            const int32_t b = outRem[k].top;
+            if (nTop < a || nBot > b) {
+                if (nextCnt < 8u) next[nextCnt++] = YInterval{ a, b };
+            } else {
+                if (a < nBot && nextCnt < 8u) {
+                    next[nextCnt++] = YInterval{ a, nBot - 1 };
+                }
+                if (b > nTop && nextCnt < 8u) {
+                    next[nextCnt++] = YInterval{ nTop + 1, b };
+                }
+            }
+        }
+        count = nextCnt;
+        for (uint32_t k = 0u; k < count; ++k) outRem[k] = next[k];
     }
-    return false;
+    return count;
 }
 
-// Returns the topmost solid Y in neighbor column (nx, nz), or kWorldMinY if out-of-bounds or empty.
-int32_t NeighborTopSolidY(const LodSection& sec, int nx, int nz, bool& outHasNeighbor) noexcept {
-    outHasNeighbor = false;
-    if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) || nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
-        return kWorldMinY;
-    }
-    const uint32_t col = static_cast<uint32_t>(nz) * kSectionGridDim + static_cast<uint32_t>(nx);
-    const uint32_t beg = sec.colOffsets[col];
-    const uint32_t end = sec.colOffsets[col + 1u];
-    for (uint32_t i = beg; i < end; ++i) {
-        const ColumnSpan ns = sec.spans[i];
-        if ((ns.Flags() & kSpanFlagWater) == 0u) {
-            outHasNeighbor = true;
-            return ns.YTopWorld();
+void GreedyMergeSideBucket(
+    std::vector<SideQuadEntry>& entries,
+    uint32_t faceDir,
+    bool isXFace,
+    bool splitQuadrants,
+    std::vector<LodQuad>& dst
+) {
+    if (entries.empty()) return;
+    std::sort(entries.begin(), entries.end(), [](const SideQuadEntry& a, const SideQuadEntry& b) {
+        if (a.slice != b.slice) return a.slice < b.slice;
+        if (a.yTop != b.yTop) return a.yTop > b.yTop;
+        if (a.yBot != b.yBot) return a.yBot < b.yBot;
+        return a.along < b.along;
+    });
+
+    const size_t n = entries.size();
+    size_t i = 0u;
+    while (i < n) {
+        const SideQuadEntry& base = entries[i];
+        uint32_t spanW = 1u;
+        size_t j = i + 1u;
+        while (j < n) {
+            const SideQuadEntry& nxt = entries[j];
+            const uint32_t expectedAlong = static_cast<uint32_t>(base.along) + spanW;
+            if (splitQuadrants && expectedAlong == 32u) break; // Strict 4-bit quadrant boundary on DL1..DL5
+            if (!base.SameRunStyle(nxt) || static_cast<uint32_t>(nxt.along) != expectedAlong) break;
+            ++spanW;
+            ++j;
         }
+        const uint32_t qx = isXFace ? static_cast<uint32_t>(base.slice) : static_cast<uint32_t>(base.along);
+        const uint32_t qz = isXFace ? static_cast<uint32_t>(base.along) : static_cast<uint32_t>(base.slice);
+        const uint32_t h  = static_cast<uint32_t>(std::max<int32_t>(1, static_cast<int32_t>(base.yTop) - static_cast<int32_t>(base.yBot) + 1));
+        dst.push_back(PackQuad(
+            qx, qz, static_cast<int32_t>(base.yTop) + 1, spanW, h, faceDir,
+            base.sky, base.blk, base.flags, base.meta,
+            base.r, base.g, base.b, base.ao
+        ));
+        i = j;
     }
-    return kWorldMinY;
 }
 
 struct TopCell {
@@ -103,7 +187,10 @@ struct TopCell {
 
 } // namespace
 
-void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, bool enableProceduralFlora) {
+void LodMesher::BuildSectionMesh(const LodSection& sec,
+                                 SectionMeshResult& out,
+                                 bool enableProceduralFlora,
+                                 bool lowVramTier) {
     out.key = sec.key;
     out.opaqueQuads.clear();
     out.waterQuads.clear();
@@ -114,9 +201,17 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, 
     out.opaqueQuads.reserve(sec.spans.size() * 2u);
     out.waterQuads.reserve(sec.spans.size() / 4u + 64u);
 
-    // 1. Greedy 2D meshing for topmost surface layer (massive quad reduction on plains, oceans, roofs)
+    // 1. Greedy 2D meshing for topmost surface layer + pure interval-subtraction vertical side buckets
     TopCell topGrid[kSectionColumns]{};
     TopCell watGrid[kSectionColumns]{};
+    std::vector<SideQuadEntry> sideOpaque[4];
+    std::vector<SideQuadEntry> sideWater[4];
+    for (int d = 0; d < 4; ++d) {
+        sideOpaque[d].reserve(sec.spans.size() / 2u + 64u);
+        sideWater[d].reserve(64u);
+    }
+
+    const uint8_t detailLevel = sec.key.detailLevel;
 
     for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
         for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
@@ -134,66 +229,21 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, 
             if (z < 63u && sec.maxHeightMap[col + 64u] > hCenter + 1u) ++higherNeighbors;
             const uint8_t macroAo = static_cast<uint8_t>(255u - higherNeighbors * 24u);
 
-            const uint8_t detailLevel = sec.key.detailLevel;
             bool placedTopSolid = false;
             bool placedTopWater = false;
 
-            // Precompute maximum in-bounds cardinal neighbor top solid Y so we ONLY classify a span as
-            // isolated midair if ALL in-bounds neighbors sit strictly below (yBot - 5) at high altitude (yBot >= 74).
-            // Normal steep hills, riverbanks, and coastlines ALWAYS have at least one sloped neighbor -> full skirts!
-            int32_t maxNbrTopY       = kWorldMinY;
-            uint32_t inBoundsNbrCount = 0u;
-            {
-                static constexpr int kDxN[4] = { 1, -1, 0, 0 };
-                static constexpr int kDzN[4] = { 0, 0, 1, -1 };
-                for (int d = 0; d < 4; ++d) {
-                    const int nx = static_cast<int>(x) + kDxN[d];
-                    const int nz = static_cast<int>(z) + kDzN[d];
-                    if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) || nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
-                        continue;
-                    }
-                    ++inBoundsNbrCount;
-                    bool hn = false;
-                    const int32_t nt = NeighborTopSolidY(sec, nx, nz, hn);
-                    if (hn) {
-                        maxNbrTopY = std::max(maxNbrTopY, nt);
-                    }
-                }
-            }
-
-            int32_t prevSolidBot = 9999;
             for (uint32_t si = beg; si < end; ++si) {
                 const ColumnSpan sp = sec.spans[si];
                 const bool isWater  = (sp.Flags() & kSpanFlagWater) != 0u;
                 const int32_t yTop  = sp.YTopWorld();
                 const int32_t yBot  = sp.YBottomWorld();
-                const uint32_t h    = static_cast<uint32_t>(std::max(1, sp.Height()));
 
-                // On coarse distant rings (DL3..DL5), skip buried subsurface solid spans beneath an already-emitted
-                // topmost solid surface. On DL0..DL2, ALWAYS preserve secondary solid/water spans beneath a real air gap
-                // (>= 2 blocks) so terrain & ocean underneath airships, bridges, and giant trees never vanish!
-                if (!isWater && placedTopSolid) {
-                    const bool hasAirGapAbove = (prevSolidBot - yTop >= 2);
-                    if (detailLevel >= 3u || (detailLevel == 2u && !hasAirGapAbove)) {
-                        continue;
-                    }
+                // On coarse distant rings (DL3..DL5), skip buried subsurface solid spans beneath topmost solid surface.
+                // On DL0..DL2, ALWAYS preserve all non-buried solid & water spans so ground & lakes beneath
+                // airships, bridges, and giant trees remain 100% intact!
+                if (!isWater && placedTopSolid && detailLevel >= 3u) {
+                    continue;
                 }
-
-                // Strict Hanging/Floating Span Heuristic (eliminates X-ray hillsides & coastlines!):
-                //   Case A (True Multi-Span Overhang): another solid or water span sits strictly below in this column (gap >= 2)
-                //   Case B (True Sky Island / High Airship): yBot >= 74 AND ALL in-bounds cardinal neighbors < yBot - 5
-                bool hasSpanBelowWithGap = false;
-                if (!isWater) {
-                    for (uint32_t sj = si + 1u; sj < end; ++sj) {
-                        if (sec.spans[sj].YTopWorld() <= yBot - 2) {
-                            hasSpanBelowWithGap = true;
-                            break;
-                        }
-                    }
-                }
-                const bool isIsolatedSkySpan = !isWater && (yBot >= 74) && (inBoundsNbrCount > 0u) && (maxNbrTopY < yBot - 5);
-                const bool isHangingSpan     = hasSpanBelowWithGap || isIsolatedSkySpan;
-                const bool needsSolidSkirt   = !isWater && !isHangingSpan;
 
                 if (isWater && !placedTopWater) {
                     placedTopWater = true;
@@ -216,26 +266,36 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, 
                                                (aHint << 24u);
                     }
                 } else {
-                    // Secondary overhang / ground beneath airship / cavern ceiling / seafloor top face
+                    // Secondary ground/water/deck beneath an overhang, airship, bridge, or giant tree canopy
                     auto& dst = isWater ? out.waterQuads : out.opaqueQuads;
                     dst.push_back(PackQuad(x, z, yTop + 1, 1u, 1u, kFacePosY,
                                            sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
                                            sp.R(), sp.G(), sp.B(), macroAo));
                 }
 
-                // Emit crisp underside (-Y) face on DL0..DL2 ONLY for genuine overhangs or isolated sky structures
-                if (detailLevel <= 2u && isHangingSpan) {
-                    out.opaqueQuads.push_back(PackQuad(
-                        x, z, yBot, 1u, 1u, kFaceNegY,
-                        static_cast<uint8_t>(sp.SkyLight() / 2u), sp.BlockLight(), sp.Flags(), sp.Meta(),
-                        sp.R(), sp.G(), sp.B(), 180u
-                    ));
-                }
-                if (!isWater) {
-                    prevSolidBot = yBot;
+                // Exact underside (-Y) emission on DL0..DL2:
+                // Emit IF AND ONLY IF !isWater && yBot > kWorldMinY + 8 AND no solid span sits at yBot - 1 in this column.
+                if (detailLevel <= 2u && !isWater && yBot > kWorldMinY + 8) {
+                    bool solidDirectlyBelow = false;
+                    for (uint32_t sj = beg; sj < end; ++sj) {
+                        if (sj == si) continue;
+                        const ColumnSpan ns = sec.spans[sj];
+                        if ((ns.Flags() & kSpanFlagWater) != 0u) continue;
+                        if (ns.YTopWorld() >= yBot - 1 && ns.YBottomWorld() <= yBot - 1) {
+                            solidDirectlyBelow = true;
+                            break;
+                        }
+                    }
+                    if (!solidDirectlyBelow) {
+                        out.opaqueQuads.push_back(PackQuad(
+                            x, z, yBot, 1u, 1u, kFaceNegY,
+                            static_cast<uint8_t>(sp.SkyLight() / 2u), sp.BlockLight(), sp.Flags(), sp.Meta(),
+                            sp.R(), sp.G(), sp.B(), 180u
+                        ));
+                    }
                 }
 
-                // Side faces (+X, -X, +Z, -Z) with strict exposed-interval neighbor-column culling
+                // Pure Interval-Subtraction Vertical Side Culling (+X, -X, +Z, -Z) -> fed into 2D greedy merger!
                 uint8_t sideR = sp.R(), sideG = sp.G(), sideB = sp.B();
                 if ((sp.Meta() & kSpanMetaPayloadMask) == 1u && !isWater) {
                     // Grass-block side blends gently toward earthy dirt-brown
@@ -243,70 +303,59 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, 
                     sideG = static_cast<uint8_t>((int(sideG) + 96 * 2) / 3);
                     sideB = static_cast<uint8_t>((int(sideB) + 67 * 2) / 3);
                 }
-                auto& sideDst = isWater ? out.waterQuads : out.opaqueQuads;
+
+                const bool isGroundedFoundation = (!isWater && yBot <= kWorldMinY + 8);
                 static constexpr int kDx[4] = { 1, -1, 0, 0 };
                 static constexpr int kDz[4] = { 0, 0, 1, -1 };
-                static constexpr uint32_t kFace[4] = { kFacePosX, kFaceNegX, kFacePosZ, kFaceNegZ };
 
                 for (int d = 0; d < 4; ++d) {
                     const int nx = static_cast<int>(x) + kDx[d];
                     const int nz = static_cast<int>(z) + kDz[d];
-                    if (!ColumnOccludes(sec, nx, nz, yTop, yBot, isWater)) {
-                        int32_t emitBot = yBot;
-                        int32_t emitTop = yTop;
-                        if (needsSolidSkirt) {
-                            bool hasNbr = false;
-                            const int32_t nTop = NeighborTopSolidY(sec, nx, nz, hasNbr);
-                            if (hasNbr) {
-                                // Seal ALL normal grounded terrain cliff & shoreline steps down to neighbor floor (zero X-ray hillsides!)
-                                if (nTop < yTop) {
-                                    emitBot = std::min(emitBot, nTop);
-                                }
-                            } else {
-                                // Section border or empty neighbor: extend grounded terrain skirts cleanly to seal ring seams
-                                const int32_t skirtFloor = (detailLevel >= 2u)
-                                    ? kWorldMinY
-                                    : std::max(kWorldMinY, std::min(yBot, yTop - 32));
-                                emitBot = std::min(emitBot, skirtFloor);
-                            }
-                        }
+                    const bool isXFace = (d == 0 || d == 1);
+                    const uint8_t slice = static_cast<uint8_t>(isXFace ? x : z);
+                    const uint8_t along = static_cast<uint8_t>(isXFace ? z : x);
+                    auto& bucket = isWater ? sideWater[d] : sideOpaque[d];
 
-                        if (nx >= 0 && nx < 64 && nz >= 0 && nz < 64) {
-                            const uint32_t nCol = static_cast<uint32_t>(nz * 64 + nx);
-                            const uint32_t nb = sec.colOffsets[nCol];
-                            const uint32_t ne = sec.colOffsets[nCol + 1u];
-                            for (int pass = 0; pass < 2; ++pass) {
-                                for (uint32_t ni = nb; ni < ne; ++ni) {
-                                    const ColumnSpan ns = sec.spans[ni];
-                                    if (!isWater && (ns.Flags() & kSpanFlagWater) != 0u) continue;
-                                    const int32_t nt = ns.YTopWorld();
-                                    const int32_t nbw = ns.YBottomWorld();
-                                    if (nt >= emitBot && nbw <= emitBot) {
-                                        emitBot = nt + 1;
-                                    }
-                                    if (nbw <= emitTop && nt >= emitTop) {
-                                        emitTop = nbw - 1;
-                                    }
-                                }
-                            }
+                    if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) ||
+                        nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
+                        // Section border: extend seam-sealing skirt to kWorldMinY IF AND ONLY IF grounded foundation!
+                        // NEVER extend floating airships, bridges, or tree canopies downward at section borders.
+                        const int32_t borderBot = isGroundedFoundation ? kWorldMinY : yBot;
+                        bucket.push_back(SideQuadEntry{
+                            slice, along,
+                            static_cast<int16_t>(borderBot), static_cast<int16_t>(yTop),
+                            sideR, sideG, sideB,
+                            sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 235u
+                        });
+                    } else {
+                        YInterval rem[8]{};
+                        const uint32_t remCnt = SubtractNeighborIntervals(sec, nx, nz, yBot, yTop, isWater, rem);
+                        for (uint32_t k = 0u; k < remCnt; ++k) {
+                            if (rem[k].bot > rem[k].top) continue;
+                            bucket.push_back(SideQuadEntry{
+                                slice, along,
+                                static_cast<int16_t>(rem[k].bot), static_cast<int16_t>(rem[k].top),
+                                sideR, sideG, sideB,
+                                sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 235u
+                            });
                         }
-                        if (emitBot > emitTop) continue;
-                        const uint32_t emitH = static_cast<uint32_t>(emitTop - emitBot + 1);
-                        const uint32_t maxAllowedH = needsSolidSkirt ? 1024u : h;
-                        sideDst.push_back(PackQuad(
-                            x, z, emitTop + 1, 1u, std::min(emitH, maxAllowedH), kFace[d],
-                            sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
-                            sideR, sideG, sideB, 235u
-                        ));
                     }
                 }
             }
         }
     }
 
-    // 2. Run greedy 2D rectangle merger on topGrid & watGrid
+    // 2. Run 2D horizontal greedy merger on vertical side faces (+X, -X, +Z, -Z)
     //    On DL1..DL5, split cleanly at x=32 / z=32 midpoint seams so 4-bit quadrant parent culling is 100% crisp!
-    const bool splitQuadrants = (sec.key.detailLevel >= 1u);
+    const bool splitQuadrants = (detailLevel >= 1u);
+    static constexpr uint32_t kSideFaceDirs[4] = { kFacePosX, kFaceNegX, kFacePosZ, kFaceNegZ };
+    for (int d = 0; d < 4; ++d) {
+        const bool isXFace = (d == 0 || d == 1);
+        GreedyMergeSideBucket(sideOpaque[d], kSideFaceDirs[d], isXFace, splitQuadrants, out.opaqueQuads);
+        GreedyMergeSideBucket(sideWater[d],  kSideFaceDirs[d], isXFace, splitQuadrants, out.waterQuads);
+    }
+
+    // 3. Run greedy 2D rectangle merger on topGrid & watGrid
     auto greedyMergeTop = [splitQuadrants](TopCell grid[kSectionColumns], std::vector<LodQuad>& dst) {
         uint8_t visited[kSectionColumns]{};
         for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
@@ -348,15 +397,15 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, 
     greedyMergeTop(topGrid, out.opaqueQuads);
     greedyMergeTop(watGrid, out.waterQuads);
 
-    // 3. Budgeted 3D Crossed-Quad Flora Tufts on DL0 (strictly capped <= 256 extra quads / 3 KB per 64x64 section)
-    if (enableProceduralFlora && sec.key.detailLevel == 0u) {
+    // 4. Budgeted 3D Crossed-Quad Flora Tufts on DL0 (512 quads Desktop / 320 quads LowVram4GB per 64x64 section)
+    if (enableProceduralFlora && detailLevel == 0u) {
         const int32_t originX = sec.key.secX * static_cast<int32_t>(kSectionGridDim);
         const int32_t originZ = sec.key.secZ * static_cast<int32_t>(kSectionGridDim);
         uint32_t floraQuadsEmitted = 0u;
-        constexpr uint32_t kMaxFloraQuadsPerSection = 256u;
+        const uint32_t maxFloraQuadsPerSection = lowVramTier ? 320u : 512u;
 
-        for (uint32_t z = 0u; z < kSectionGridDim && floraQuadsEmitted + 2u <= kMaxFloraQuadsPerSection; ++z) {
-            for (uint32_t x = 0u; x < kSectionGridDim && floraQuadsEmitted + 2u <= kMaxFloraQuadsPerSection; ++x) {
+        for (uint32_t z = 0u; z < kSectionGridDim && floraQuadsEmitted + 2u <= maxFloraQuadsPerSection; ++z) {
+            for (uint32_t x = 0u; x < kSectionGridDim && floraQuadsEmitted + 2u <= maxFloraQuadsPerSection; ++x) {
                 const uint32_t idx = z * kSectionGridDim + x;
                 const TopCell& tc = topGrid[idx];
                 if (!tc.valid || watGrid[idx].valid) continue;
@@ -374,7 +423,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, 
                 uint32_t h = (static_cast<uint32_t>(wx) * 374761393u) ^ (static_cast<uint32_t>(wz) * 668265263u) ^ 0x9E3779B9u;
                 h = (h ^ (h >> 13u)) * 1274126177u;
                 h ^= (h >> 16u);
-                if ((h & 0xFFFFu) >= 3600u) continue; // ~5.5% of eligible grass cells
+                if ((h & 0xFFFFu) >= 7200u) continue; // ~11.0% of eligible grass cells
 
                 // Lift cell's pack-resolved grass tint for blades, or accent with sparse biome wildflowers (~28%)
                 uint8_t fr = static_cast<uint8_t>(std::min<uint32_t>(248u, (static_cast<uint32_t>(tc.r) * 112u) / 100u + 4u));

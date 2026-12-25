@@ -208,12 +208,16 @@ PSOut PSLodTerrain(VSOut i) {
         const float albSat    = (maxAlb > 1e-4) ? ((maxAlb - minAlb) / maxAlb) : 0.0;
 
         if ((vFlags & LOD_VFLAG_PROC_FLORA) != 0u && isGrassTop) {
-            float floraFade = 1.0 - smoothstep(100.0, 520.0, dist);
+            float floraFade   = 1.0 - smoothstep(100.0, 520.0, dist);
+            float stippleFade = 1.0 - smoothstep(110.0, 420.0, dist);
             float2 gCell = floor(sampleW.xz * 2.0);
             float  tuftN = LodHash2(gCell);
             float  macro = LodValueNoise2D(sampleW.xz * 0.16);
-            // Higher-contrast grass-tuft height shading + sunlit backlit grazing rim so DL0..DL2 hills read as textured meadows
+            // Higher-contrast grass-tuft height shading + world-locked dark-green grass-blade micro-stipple (110m -> 420m)
             surfAlb *= lerp(1.0, (0.85 + 0.28 * tuftN) * (0.90 + 0.20 * macro), max(detailFade, floraFade));
+            float bladeHash = LodHash2(gCell + float2(37.1, -91.3));
+            float bladeMask = step(0.62, bladeHash) * stippleFade;
+            surfAlb = lerp(surfAlb, surfAlb * float3(0.76, 0.86, 0.74), bladeMask * 0.48);
             velvetRim = pow(1.0 - saturate(dot(N, V)), 2.8) * saturate(dot(-V, L) * 0.5 + 0.5) * max(detailFade, floraFade) * 0.34;
 
             // Coherent 2x2 block wildflower / clover / grass-tuft patches (visible across 100m -> 520m)
@@ -353,6 +357,17 @@ PSOut PSLodTerrain(VSOut i) {
             float3 waterBody  = lerp(nightBody, dayBody, dayFactor) * lerp(1.0, 0.72, twiWaterW);
             float3 waterBase  = lerp(outRgb, waterBody, isInterop ? 0.78 : 0.48);
 
+            // Shallow LOD riverbed translucency (waterDepth <= 4 blocks): blend Beer-Lambert attenuated sandy bed
+            // before Fresnel sky reflection so clear shallow lakes transition smoothly into deep blue across 8ch!
+            if ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u && waterDepth <= 4.0) {
+                float3 bedTint   = lerp(float3(0.46, 0.42, 0.30), max(surfAlb, float3(0.18, 0.22, 0.16)), 0.35);
+                float3 bedLight  = (effSkyBase * 0.62 + sunRad * (0.48 * effSunVis * dayFactor)) * lerp(0.08, 1.0, dayFactor);
+                float3 bedAbsorb = exp(-waterDepth * float3(0.45, 0.16, 0.10));
+                float  shallowW  = smoothstep(4.2, 0.25, waterDepth);
+                float3 bedCol    = bedTint * bedLight * bedAbsorb * scale;
+                waterBase        = lerp(waterBase, lerp(waterBase, bedCol, 0.72), shallowW * (1.0 - 0.35 * rain));
+            }
+
             // Distance-faded white shoreline sparkle on shallow coastal water (depth <= 1.25 blocks, dist < 512m)
             if ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u && waterDepth <= 1.25 && dist < 512.0) {
                 float shoreFade = (1.0 - smoothstep(160.0, 512.0, dist)) * smoothstep(1.35, 0.35, waterDepth);
@@ -391,8 +406,9 @@ PSOut PSLodTerrain(VSOut i) {
             float  directMul = (dimId == 0u) ? lerp(2.55, 1.65, dayFactor) : 2.25;
             outRgb += directCol * (directMul * headroom * scale);
         } else {
+            // Soft albedo-modulated blocklight (prevents flat cream-yellow slabs; high HDR bloom reserved for isEmissive!)
             float blkPow = blkL * blkL;
-            outRgb += (emitTint * (blkPow * 2.10) + surfAlb * emitTint * (blkL * 0.65)) * (todWeight * headroom * scale);
+            outRgb += surfAlb * emitTint * (blkPow * 0.55 + blkL * 0.14) * (todWeight * headroom * scale);
         }
     }
 

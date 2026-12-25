@@ -363,8 +363,8 @@ bool LodDatabase::Open(
               "CREATE TABLE IF NOT EXISTS gen_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;"
               "CREATE TABLE IF NOT EXISTS gen_sections (dl INTEGER NOT NULL, sx INTEGER NOT NULL, sz INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (dl, sx, sz)) WITHOUT ROWID;";
         if (sqlite3_exec(mGenDb, genSql, nullptr, nullptr, nullptr) == SQLITE_OK) {
-            // Auto-invalidate stale gen_sections whenever HostWorldGen ABI changes (v7 = Multi-Dim Exact 3D Density + Active Pack Visuals; NEVER touches dim_<id>.sqlite!)
-            constexpr int kExpectedGenAbiVersion = 7;
+            // Auto-invalidate stale gen_sections whenever HostWorldGen ABI changes (v8 = Grounded Foundations + Trunked Canopies; NEVER touches dim_<id>.sqlite!)
+            constexpr int kExpectedGenAbiVersion = 8;
             int storedGenAbi = 0;
             sqlite3_stmt* stVer = nullptr;
             if (sqlite3_prepare_v2(mGenDb, "SELECT v FROM gen_meta WHERE k='gen_abi_version';", -1, &stVer, nullptr) == SQLITE_OK) {
@@ -377,7 +377,7 @@ bool LodDatabase::Open(
                 sqlite3_exec(
                     mGenDb,
                     "DELETE FROM gen_sections;"
-                    "INSERT OR REPLACE INTO gen_meta (k, v) VALUES ('gen_abi_version', 7);"
+                    "INSERT OR REPLACE INTO gen_meta (k, v) VALUES ('gen_abi_version', 8);"
                     "PRAGMA wal_checkpoint(TRUNCATE);",
                     nullptr, nullptr, nullptr
                 );

@@ -14,10 +14,13 @@ struct SectionMeshResult {
     uint32_t             topColorMap[kSectionColumns]{}; // Packed RGBA8888 (R|G<<8|B<<16|hint<<24) for 512x512 color clipmap
 };
 
-// Greedy 2D mesher with neighbor-column face culling -> 12-byte vertex-pulled LodQuads.
+// Greedy 2D mesher with pure interval-subtraction side culling -> 12-byte vertex-pulled LodQuads.
 class LodMesher {
 public:
-    static void BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, bool enableProceduralFlora = true);
+    static void BuildSectionMesh(const LodSection& sec,
+                                 SectionMeshResult& out,
+                                 bool enableProceduralFlora = true,
+                                 bool lowVramTier = false);
 };
 
 } // namespace bedrocklod::lod

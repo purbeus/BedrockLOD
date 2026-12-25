@@ -136,29 +136,28 @@ typedef struct BedrockLodOutputsV1 {
 #define BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT      (1u << 4)
 #define BEDROCK_LOD_LIVE_COL_FLAG_GRASS_SIDE      (1u << 5)
 
-#define BEDROCK_LOD_LIVE_MAX_SOLID_SPANS 3u
+#define BEDROCK_LOD_LIVE_MAX_SPANS 1536u
 
-typedef struct BedrockLodLiveColV1 {
-    uint8_t  solidCount;                                   // 0..3, ordered top-down
-    uint8_t  waterDepth;                                   // 0..255 (clamped depth; 0 if no water)
-    uint8_t  waterTintIdx;                                 // 0..11 biome water tint index
-    uint8_t  reserved;
-    int16_t  solidTopY[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS];
-    int16_t  solidBottomY[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS];
-    int16_t  waterTopY;                                    // INT16_MIN (-32768) if none
-    int16_t  waterBottomY;                                 // INT16_MIN (-32768) if none
-    uint32_t solidRgb24[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS]; // 0x00RRGGBB live biome-tinted surface albedo
-    uint8_t  solidFlags[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS]; // BEDROCK_LOD_LIVE_COL_FLAG_*
-    uint8_t  blockLight4[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS];// 0..15 (direct emitter or 3x3 halo)
-    uint16_t _pad0;
-} BedrockLodLiveColV1;
+typedef struct BedrockLodLiveSpanV1 {
+    int16_t  yBottom;     // Inclusive bottom world Y (yBottom <= yTop; anchored to -64 for grounded foundation!)
+    int16_t  yTop;        // Inclusive top world Y
+    uint32_t rgb24;       // 0x00RRGGBB active pack + biome-tinted albedo
+    uint8_t  flags;       // BEDROCK_LOD_LIVE_COL_FLAG_* (SOLID | WATER | FOLIAGE | EMISSIVE | COOL_LIGHT)
+    uint8_t  blockLight4; // 0..15
+    uint8_t  meta7;       // waterDepth (0..127) or grass-side hint (1..2)
+    uint8_t  reserved;    // waterTintIdx (0..11) for water spans
+} BedrockLodLiveSpanV1;   // 12 bytes exact
 
 typedef struct BedrockLodLiveChunkV1 {
-    int32_t             chunkX;
-    int32_t             chunkZ;
-    int32_t             dimId;
-    uint32_t            colCount;
-    BedrockLodLiveColV1 cols[256];
+    uint32_t             structSize;
+    int32_t              chunkX;
+    int32_t              chunkZ;
+    int32_t              dimId;
+    uint32_t             subchunkMask;   // 24-bit mask of populated subchunks (cy = -4..19)
+    uint32_t             spanCount;      // <= BEDROCK_LOD_LIVE_MAX_SPANS
+    uint16_t             colOffsets[257];// prefix offsets into spans[] (z * 16 + x)
+    uint16_t             _pad0;
+    BedrockLodLiveSpanV1 spans[BEDROCK_LOD_LIVE_MAX_SPANS];
 } BedrockLodLiveChunkV1;
 
 typedef struct BedrockLodProviderV1 {

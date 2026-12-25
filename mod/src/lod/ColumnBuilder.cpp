@@ -187,19 +187,41 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
             }
             flushSpan();
 
-            // Cull invisible buried underground caves in Overworld (dim 0) to shrink SQLite cache by ~40-60%,
-            // while 100% preserving floating airships, giant trees, bridges, overhangs, and water above ground!
-            if (chunk.dimensionId == 0 && colSpans.size() > 1u) {
+            // Cull invisible buried underground caves in Overworld (dim 0) AND enforce Grounded Foundation Invariant:
+            // Anchor the primary solid ground foundation span strictly to yBottom = kWorldMinY (-64) while preserving
+            // every floating airship, giant tree canopy, bridge, overhang, and water span above air gaps!
+            if (chunk.dimensionId == 0 && !colSpans.empty()) {
                 std::vector<ColumnSpan> visible;
                 visible.reserve(colSpans.size());
+                bool foundFoundation = false;
                 for (const ColumnSpan sp : colSpans) {
-                    visible.push_back(sp);
                     const bool isW = (sp.Flags() & kSpanFlagWater) != 0u;
                     const bool isF = (sp.Flags() & kSpanFlagFoliage) != 0u;
                     if (!isW && !isF && (sp.Height() >= 8 || sp.YBottomWorld() <= 48)) {
+                        const uint32_t anchoredH = static_cast<uint32_t>(std::clamp(sp.YTopWorld() - kWorldMinY + 1, 1, 1024));
+                        visible.push_back(ColumnSpan::Make(
+                            sp.YTopWorld(), anchoredH, sp.SkyLight(), sp.BlockLight(), sp.Flags(),
+                            sp.R(), sp.G(), sp.B(), sp.Meta()
+                        ));
+                        foundFoundation = true;
                         break; // Stop before buried underground caves strictly below solid terrain!
                     }
+                    visible.push_back(sp);
                     if (visible.size() >= 6u) break;
+                }
+                if (!foundFoundation) {
+                    for (size_t vi = visible.size(); vi > 0u; --vi) {
+                        const ColumnSpan sp = visible[vi - 1u];
+                        if ((sp.Flags() & (kSpanFlagWater | kSpanFlagFoliage)) == 0u &&
+                            sp.YTopWorld() <= 128 && sp.YBottomWorld() <= yMinWorld + 4) {
+                            const uint32_t anchoredH = static_cast<uint32_t>(std::clamp(sp.YTopWorld() - kWorldMinY + 1, 1, 1024));
+                            visible[vi - 1u] = ColumnSpan::Make(
+                                sp.YTopWorld(), anchoredH, sp.SkyLight(), sp.BlockLight(), sp.Flags(),
+                                sp.R(), sp.G(), sp.B(), sp.Meta()
+                            );
+                            break;
+                        }
+                    }
                 }
                 colSpans.swap(visible);
             } else if (colSpans.size() > 8u) {
@@ -318,199 +340,300 @@ void ColumnBuilder::Downsample2x2(
     outParent.spans.reserve(6144u);
     std::memset(outParent.maxHeightMap, 0, sizeof(outParent.maxHeightMap));
 
-    struct Interval {
-        int32_t  yTop;
-        int32_t  yBot;
-        uint32_t rSum, gSum, bSum, weight;
-        uint32_t blkSum;
-        uint8_t  skyMax, blkMax, flags, metaPayload;
-        bool     coolLight;
-        bool     netherCeiling;
+    struct ChildSpan {
+        int32_t yTop;
+        int32_t yBot;
+        uint8_t r, g, b;
+        uint8_t sky, blk, flags, metaPayload, childIdx;
+        bool    isWater, isDirectEmit, coolLight, netherCeiling;
     };
-    std::vector<Interval> intervals;
-    intervals.reserve(16u);
+
+    struct Cluster {
+        int32_t  minYBot = 384;
+        int32_t  maxYTop = kWorldMinY;
+        int32_t  childTop[4]{};
+        uint8_t  childMask = 0u;
+        uint8_t  childCount = 0u;
+        uint8_t  directEmitMask = 0u;
+        uint8_t  directEmitCount = 0u;
+        uint8_t  childMaxBlk[4]{};
+        uint64_t rLinSum = 0ull, gLinSum = 0ull, bLinSum = 0ull;
+        uint32_t colorWeight = 0u;
+        uint32_t metaSum = 0u;
+        uint8_t  skyMax = 0u;
+        uint8_t  flags = 0u;
+        uint8_t  metaPayload = 0u;
+        bool     isWater = false;
+        bool     isGrounded = false;
+        bool     allFoliage = true;
+        bool     coolLight = false;
+        bool     netherCeiling = false;
+        bool     keep = false;
+        int32_t  outYTop = kWorldMinY;
+        int32_t  outYBot = kWorldMinY;
+    };
+
+    const int32_t minSeparateGap = std::max<int32_t>(3, 1 << std::min<uint8_t>(parentDetailLevel, 4u));
+    (void)minSeparateGap;
 
     for (uint32_t pz = 0u; pz < kSectionGridDim; ++pz) {
-        const uint32_t qz = pz >> 5u;         // 0 or 1 quadrant
-        const uint32_t cz0 = (pz & 31u) * 2u; // 0..62 inside child
+        const uint32_t qz  = pz >> 5u;
+        const uint32_t cz0 = (pz & 31u) * 2u;
         for (uint32_t px = 0u; px < kSectionGridDim; ++px) {
-            const uint32_t qx = px >> 5u;
-            const uint32_t cx0 = (px & 31u) * 2u;
+            const uint32_t qx   = px >> 5u;
+            const uint32_t cx0  = (px & 31u) * 2u;
             const uint32_t pCol = pz * kSectionGridDim + px;
             outParent.colOffsets[pCol] = static_cast<uint32_t>(outParent.spans.size());
 
             const LodSection* child = children2x2[qz * 2u + qx];
             if (child == nullptr || child->Empty()) continue;
 
-            intervals.clear();
-            uint16_t maxH = 0u;
-            int32_t  childTopYs[4]{};
-            uint32_t childTopCount = 0u;
+            // 1. Gather all spans from the 2x2 child columns into stack-only arrays (0 heap allocs!)
+            ChildSpan solidRaw[32]{};
+            uint32_t  solidRawCnt = 0u;
+            ChildSpan waterRaw[8]{};
+            uint32_t  waterRawCnt = 0u;
 
             for (uint32_t dz = 0u; dz < 2u; ++dz) {
                 for (uint32_t dx = 0u; dx < 2u; ++dx) {
+                    const uint8_t  cIdx = static_cast<uint8_t>(dz * 2u + dx);
                     const uint32_t cCol = (cz0 + dz) * kSectionGridDim + (cx0 + dx);
-                    maxH = std::max(maxH, child->maxHeightMap[cCol]);
-                    const uint32_t beg = child->colOffsets[cCol];
-                    const uint32_t end = child->colOffsets[cCol + 1u];
-                    if (beg < end && childTopCount < 4u) {
-                        childTopYs[childTopCount++] = child->spans[beg].YTopWorld();
-                    }
+                    const uint32_t beg  = child->colOffsets[cCol];
+                    const uint32_t end  = child->colOffsets[cCol + 1u];
                     for (uint32_t si = beg; si < end; ++si) {
                         const ColumnSpan sp = child->spans[si];
-                        const int32_t top = sp.YTopWorld();
-                        const int32_t bot = sp.YBottomWorld();
-                        const uint8_t fl  = sp.Flags();
-                        const uint8_t bl  = sp.BlockLight();
-                        const uint8_t mp  = static_cast<uint8_t>(sp.Meta() & kSpanMetaPayloadMask);
-                        const bool    cl  = (bl > 0u) && ((sp.Meta() & kSpanMetaCoolLight) != 0u);
-                        const bool    nc  = (sp.Meta() & kSpanMetaNetherCeiling) != 0u;
-
-                        // Merge into overlapping/adjacent interval of matching water vs solid & ceiling class
-                        bool merged = false;
-                        for (auto& iv : intervals) {
-                            const bool sameWater = ((iv.flags & kSpanFlagWater) != 0u) == ((fl & kSpanFlagWater) != 0u);
-                            if (sameWater && (iv.netherCeiling == nc) && top >= iv.yBot - 2 && bot <= iv.yTop + 2) {
-                                iv.yTop   = std::max(iv.yTop, top);
-                                iv.yBot   = std::min(iv.yBot, bot);
-                                iv.rSum  += sp.R();
-                                iv.gSum  += sp.G();
-                                iv.bSum  += sp.B();
-                                iv.weight += 1u;
-                                iv.skyMax = std::max(iv.skyMax, sp.SkyLight());
-                                iv.blkSum += bl;
-                                if (bl > iv.blkMax) {
-                                    iv.blkMax    = bl;
-                                    iv.coolLight = cl;
-                                } else if (bl == iv.blkMax && bl > 0u && cl) {
-                                    iv.coolLight = true;
-                                }
-                                iv.flags |= fl;
-                                iv.metaPayload = std::max(iv.metaPayload, mp);
-                                merged = true;
-                                break;
-                            }
-                        }
-                        if (!merged) {
-                            intervals.push_back(Interval{
-                                top, bot, sp.R(), sp.G(), sp.B(), 1u,
-                                bl, sp.SkyLight(), bl, fl, mp, cl, nc
-                            });
+                        const uint8_t fl    = sp.Flags();
+                        const bool    isW   = (fl & kSpanFlagWater) != 0u;
+                        ChildSpan cs{};
+                        cs.yTop          = sp.YTopWorld();
+                        cs.yBot          = sp.YBottomWorld();
+                        cs.r             = sp.R();
+                        cs.g             = sp.G();
+                        cs.b             = sp.B();
+                        cs.sky           = sp.SkyLight();
+                        cs.blk           = sp.BlockLight();
+                        cs.flags         = static_cast<uint8_t>(fl & ~kSpanFlagEmissive);
+                        cs.metaPayload   = static_cast<uint8_t>(sp.Meta() & kSpanMetaPayloadMask);
+                        cs.childIdx      = cIdx;
+                        cs.isWater       = isW;
+                        cs.isDirectEmit  = (fl & kSpanFlagEmissive) != 0u;
+                        cs.coolLight     = (cs.blk > 0u) && ((sp.Meta() & kSpanMetaCoolLight) != 0u);
+                        cs.netherCeiling = (sp.Meta() & kSpanMetaNetherCeiling) != 0u;
+                        if (isW) {
+                            if (waterRawCnt < 8u) waterRaw[waterRawCnt++] = cs;
+                        } else {
+                            if (solidRawCnt < 32u) solidRaw[solidRawCnt++] = cs;
                         }
                     }
                 }
             }
+            if (solidRawCnt == 0u && waterRawCnt == 0u) continue;
 
-            if (intervals.empty()) continue;
-
-            // Preserve underlying ground & water beneath floating sky structures (airships / mob-farms / skybridges):
-            // Find the primary terrain/water floor (highest water OR lowest/thickest solid span).
-            bool    hasGroundOrWater = false;
-            int32_t terrainTopY      = kWorldMinY;
-            for (const auto& iv : intervals) {
-                const bool isW = (iv.flags & kSpanFlagWater) != 0u;
-                const bool isThickSolid = (!isW && ((iv.yTop - iv.yBot + 1) >= 8 || iv.yBot <= 48));
-                if (isW || isThickSolid) {
-                    if (!hasGroundOrWater || iv.yTop > terrainTopY) {
-                        terrainTopY      = iv.yTop;
-                        hasGroundOrWater = true;
-                    }
+            // 2. Vertical Interval Clustering (stack-only): sort top-down and merge ONLY if intervals
+            //    overlap or sit within <= 2 blocks (preserving real air gaps under airships & canopies!).
+            auto addSpanToCluster = [](Cluster& cl, const ChildSpan& cs) noexcept {
+                cl.minYBot = std::min(cl.minYBot, cs.yBot);
+                cl.maxYTop = std::max(cl.maxYTop, cs.yTop);
+                const uint8_t bit = static_cast<uint8_t>(1u << cs.childIdx);
+                if ((cl.childMask & bit) == 0u) {
+                    cl.childMask |= bit;
+                    cl.childTop[cs.childIdx] = cs.yTop;
+                    ++cl.childCount;
+                } else {
+                    cl.childTop[cs.childIdx] = std::max(cl.childTop[cs.childIdx], cs.yTop);
                 }
-            }
-
-            // On DL1..DL2, preserve elevated floating structures (airships, giant tree canopies, skybridges >= 6 blocks
-            // above ground/water) alongside the underlying ground/water span. Only prune ultra-thin sky slabs on DL3+.
-            if (hasGroundOrWater && parentDetailLevel >= 3u) {
-                intervals.erase(
-                    std::remove_if(intervals.begin(), intervals.end(), [&](const Interval& iv) {
-                        if ((iv.flags & kSpanFlagWater) != 0u) return false;
-                        const int32_t thickness = iv.yTop - iv.yBot + 1;
-                        return (iv.yBot > terrainTopY + 12) && (thickness < 16);
-                    }),
-                    intervals.end()
-                );
-            }
-
-            // Majority/median height suppression: prevent 1 narrow tower/mob-farm outlier from inflating into
-            // giant 32x32 skyscrapers across DL2..DL5 when maxY - medianY > 12, WITHOUT discarding genuine
-            // elevated overhang structures (yBot >= terrainTopY + 6) on DL1..DL2!
-            if (childTopCount >= 3u && parentDetailLevel >= 2u) {
-                std::sort(childTopYs, childTopYs + childTopCount);
-                const int32_t medianY = childTopYs[childTopCount - 2u]; // 2nd-highest of 3 or 4 children
-                if (childTopYs[childTopCount - 1u] - medianY > 12) {
-                    const int32_t capY = medianY;
-                    intervals.erase(
-                        std::remove_if(intervals.begin(), intervals.end(), [&](const Interval& iv) {
-                            if ((iv.flags & kSpanFlagWater) != 0u) return false;
-                            // Preserve true floating multi-span airships/trees on DL2 when grounded terrain exists beneath
-                            if (parentDetailLevel == 2u && hasGroundOrWater && iv.yBot >= terrainTopY + 6) return false;
-                            return iv.weight <= 1u && iv.yBot > capY;
-                        }),
-                        intervals.end()
-                    );
-                    for (auto& iv : intervals) {
-                        if (parentDetailLevel == 2u && hasGroundOrWater && iv.yBot >= terrainTopY + 6) continue;
-                        if (iv.yTop > capY) {
-                            iv.yTop = capY;
-                            if (iv.yBot > iv.yTop) iv.yBot = iv.yTop;
-                        }
-                    }
-                    const uint16_t capBiased = static_cast<uint16_t>(std::clamp(capY - kWorldMinY, 0, 1023));
-                    maxH = std::min(maxH, capBiased);
+                if (cs.isDirectEmit && (cl.directEmitMask & bit) == 0u) {
+                    cl.directEmitMask |= bit;
+                    ++cl.directEmitCount;
                 }
-            }
-            if (intervals.empty()) continue;
+                if (cs.blk > cl.childMaxBlk[cs.childIdx]) {
+                    cl.childMaxBlk[cs.childIdx] = cs.blk;
+                    if (cs.coolLight) cl.coolLight = true;
+                }
+                cl.rLinSum += static_cast<uint64_t>(cs.r) * static_cast<uint64_t>(cs.r);
+                cl.gLinSum += static_cast<uint64_t>(cs.g) * static_cast<uint64_t>(cs.g);
+                cl.bLinSum += static_cast<uint64_t>(cs.b) * static_cast<uint64_t>(cs.b);
+                ++cl.colorWeight;
+                cl.metaSum    += cs.metaPayload;
+                cl.skyMax      = std::max(cl.skyMax, cs.sky);
+                cl.flags      |= cs.flags;
+                cl.metaPayload = std::max(cl.metaPayload, cs.metaPayload);
+                cl.isWater     = cs.isWater;
+                cl.netherCeiling = cs.netherCeiling;
+                if (!cs.isWater && cs.yBot <= kWorldMinY + 8) cl.isGrounded = true;
+                if ((cs.flags & kSpanFlagFoliage) == 0u) cl.allFoliage = false;
+            };
 
-            std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
+            std::sort(solidRaw, solidRaw + solidRawCnt, [](const ChildSpan& a, const ChildSpan& b) noexcept {
                 return a.yTop > b.yTop;
             });
-            // When capping to 6 intervals, ALWAYS preserve topmost water and primary ground span beneath sky structures
-            if (intervals.size() > 6u) {
-                size_t keepWater = intervals.size();
-                size_t keepGround = intervals.size();
-                for (size_t i = 0u; i < intervals.size(); ++i) {
-                    if (keepWater == intervals.size() && (intervals[i].flags & kSpanFlagWater) != 0u) keepWater = i;
-                    if ((intervals[i].flags & kSpanFlagWater) == 0u) keepGround = i; // deepest solid
+
+            Cluster clusters[16]{};
+            uint32_t clusterCnt = 0u;
+
+            for (uint32_t i = 0u; i < solidRawCnt; ++i) {
+                const ChildSpan& cs = solidRaw[i];
+                bool merged = false;
+                for (uint32_t ci = 0u; ci < clusterCnt; ++ci) {
+                    Cluster& cl = clusters[ci];
+                    if (cl.isWater || cl.netherCeiling != cs.netherCeiling) continue;
+                    // Never merge a floating span into a grounded span if there is a real air gap (>= 3 blocks)
+                    if (cs.yTop >= cl.minYBot - 2 && cs.yBot <= cl.maxYTop + 2) {
+                        addSpanToCluster(cl, cs);
+                        merged = true;
+                        break;
+                    }
                 }
-                if (keepWater >= 6u && keepWater < intervals.size()) {
-                    intervals[4u] = intervals[keepWater];
+                if (!merged && clusterCnt < 14u) {
+                    Cluster nc{};
+                    addSpanToCluster(nc, cs);
+                    clusters[clusterCnt++] = nc;
                 }
-                if (keepGround >= 6u && keepGround < intervals.size()) {
-                    intervals[5u] = intervals[keepGround];
+            }
+
+            // Cluster water spans separately
+            for (uint32_t i = 0u; i < waterRawCnt; ++i) {
+                const ChildSpan& cs = waterRaw[i];
+                bool merged = false;
+                for (uint32_t ci = 0u; ci < clusterCnt; ++ci) {
+                    Cluster& cl = clusters[ci];
+                    if (!cl.isWater) continue;
+                    if (cs.yTop >= cl.minYBot - 2 && cs.yBot <= cl.maxYTop + 2) {
+                        addSpanToCluster(cl, cs);
+                        merged = true;
+                        break;
+                    }
                 }
-                intervals.resize(6u);
-                std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
-                    return a.yTop > b.yTop;
+                if (!merged && clusterCnt < 16u) {
+                    Cluster nc{};
+                    addSpanToCluster(nc, cs);
+                    clusters[clusterCnt++] = nc;
+                }
+            }
+
+            // 3. Per-Cluster Filtering Rules (Grounded Foundation vs Floating Structure + Trunk Continuity)
+            int32_t terrainTop = kWorldMinY;
+            int32_t lowestCanopyBot = 384;
+            bool    hasOverhangingCanopy = false;
+            for (uint32_t ci = 0u; ci < clusterCnt; ++ci) {
+                const Cluster& cl = clusters[ci];
+                if (cl.isGrounded && !cl.netherCeiling) {
+                    terrainTop = std::max(terrainTop, cl.maxYTop);
+                } else if (cl.isWater) {
+                    terrainTop = std::max(terrainTop, cl.maxYTop);
+                } else if (!cl.isGrounded && cl.allFoliage && cl.childCount >= 2u) {
+                    hasOverhangingCanopy = true;
+                    lowestCanopyBot = std::min(lowestCanopyBot, cl.minYBot);
+                }
+            }
+
+            uint32_t keptCnt = 0u;
+            for (uint32_t ci = 0u; ci < clusterCnt; ++ci) {
+                Cluster& cl = clusters[ci];
+                if (cl.isWater) {
+                    cl.keep    = true;
+                    cl.outYTop = cl.maxYTop;
+                    cl.outYBot = cl.minYBot;
+                    ++keptCnt;
+                } else if (cl.isGrounded) {
+                    // Grounded foundation: anchor yBottom = -64 & compute trimmed mean yTop (kills narrow monolith spikes!)
+                    int32_t tops[4]{};
+                    uint32_t nT = 0u;
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        if ((cl.childMask & (1u << b)) != 0u) tops[nT++] = cl.childTop[b];
+                    }
+                    std::sort(tops, tops + nT);
+                    int32_t sumY = 0;
+                    uint32_t useN = nT;
+                    if (nT >= 3u && (tops[nT - 1u] - tops[nT - 2u]) > 12) {
+                        useN = nT - 1u; // Drop extreme single-column +12 spike outlier
+                    }
+                    for (uint32_t k = 0u; k < useN; ++k) sumY += tops[k];
+                    cl.outYTop = (useN > 0u) ? (sumY / static_cast<int32_t>(useN)) : cl.maxYTop;
+                    cl.outYBot = kWorldMinY;
+                    cl.keep    = true;
+                    ++keptCnt;
+                } else {
+                    const int32_t clHeight = cl.maxYTop - cl.minYBot + 1;
+                    const bool isTrunkBridge = (parentDetailLevel == 1u) && !cl.allFoliage && hasOverhangingCanopy &&
+                                               (cl.minYBot <= terrainTop + 2) && (cl.maxYTop >= lowestCanopyBot - 1);
+                    const bool isBoldFloating = (clHeight >= 4) && (cl.minYBot >= terrainTop + 6) && (parentDetailLevel <= 3u);
+                    if (cl.childCount >= 2u || isBoldFloating || isTrunkBridge || cl.netherCeiling) {
+                        cl.outYTop = cl.maxYTop;
+                        cl.outYBot = cl.minYBot;
+                        cl.keep    = true;
+                        ++keptCnt;
+                    }
+                }
+            }
+            if (keptCnt == 0u) continue;
+
+            // Compact surviving clusters and sort top-down by outYTop descending
+            Cluster kept[16]{};
+            uint32_t kOut = 0u;
+            for (uint32_t ci = 0u; ci < clusterCnt; ++ci) {
+                if (clusters[ci].keep) kept[kOut++] = clusters[ci];
+            }
+            std::sort(kept, kept + kOut, [](const Cluster& a, const Cluster& b) noexcept {
+                return a.outYTop > b.outYTop;
+            });
+
+            if (kOut > 6u) {
+                uint32_t keepWater = kOut, keepGround = kOut;
+                for (uint32_t i = 0u; i < kOut; ++i) {
+                    if (keepWater == kOut && kept[i].isWater) keepWater = i;
+                    if (kept[i].isGrounded) keepGround = i;
+                }
+                if (keepWater >= 6u && keepWater < kOut) kept[4u] = kept[keepWater];
+                if (keepGround >= 6u && keepGround < kOut) kept[5u] = kept[keepGround];
+                kOut = 6u;
+                std::sort(kept, kept + kOut, [](const Cluster& a, const Cluster& b) noexcept {
+                    return a.outYTop > b.outYTop;
                 });
             }
 
-            // Recompute maxH from surviving intervals so heightmap stays consistent if a sky outlier was removed
-            int32_t topSurviving = intervals.front().yTop;
-            maxH = static_cast<uint16_t>(std::clamp(topSurviving - kWorldMinY, 0, 1023));
-            outParent.maxHeightMap[pCol] = maxH;
+            // Recompute maxHeightMap from surviving clusters (ignoring Nether ceiling)
+            int32_t topSurviving = kept[0].outYTop;
+            for (uint32_t i = 0u; i < kOut; ++i) {
+                if (!kept[i].netherCeiling) { topSurviving = kept[i].outYTop; break; }
+            }
+            outParent.maxHeightMap[pCol] = static_cast<uint16_t>(std::clamp(topSurviving - kWorldMinY, 0, 1023));
 
-            for (const auto& iv : intervals) {
-                const uint32_t w = std::max(iv.weight, 1u);
-                const uint32_t h = static_cast<uint32_t>(std::max(1, iv.yTop - iv.yBot + 1));
-                // Preserve glowing distant torches/lamps across DL1..DL4: blend max & avg so cities stay softly lit!
-                const uint32_t avgBlk = iv.blkSum / w;
-                const uint8_t  outBlk = (iv.blkMax == 0u)
-                    ? 0u
-                    : static_cast<uint8_t>(std::clamp<uint32_t>(
-                        (parentDetailLevel <= 1u) ? iv.blkMax : ((static_cast<uint32_t>(iv.blkMax) * 3u + avgBlk) / 4u),
-                        0u, 15u
-                    ));
-                const uint8_t outMeta = static_cast<uint8_t>(
-                    (iv.metaPayload & kSpanMetaPayloadMask) |
-                    ((outBlk > 0u && iv.coolLight) ? kSpanMetaCoolLight : 0u) |
-                    (iv.netherCeiling ? kSpanMetaNetherCeiling : 0u)
+            // 4. Emit energy-conserving mipmapped spans (linear RGB avg + area-averaged blockLight / 4!)
+            for (uint32_t i = 0u; i < kOut; ++i) {
+                const Cluster& cl = kept[i];
+                const uint32_t w  = std::max(cl.colorWeight, 1u);
+                const uint8_t  outR = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(std::sqrt(static_cast<double>(cl.rLinSum) / static_cast<double>(w)))), 0, 255));
+                const uint8_t  outG = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(std::sqrt(static_cast<double>(cl.gLinSum) / static_cast<double>(w)))), 0, 255));
+                const uint8_t  outB = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(std::sqrt(static_cast<double>(cl.bLinSum) / static_cast<double>(w)))), 0, 255));
+
+                // Energy-conserving area-averaged blockLight across all 4 child columns (missing children contribute 0)
+                const uint32_t blkSum = static_cast<uint32_t>(cl.childMaxBlk[0]) +
+                                        static_cast<uint32_t>(cl.childMaxBlk[1]) +
+                                        static_cast<uint32_t>(cl.childMaxBlk[2]) +
+                                        static_cast<uint32_t>(cl.childMaxBlk[3]);
+                const uint8_t avgBlk = static_cast<uint8_t>(std::min<uint32_t>(blkSum / 4u, 15u));
+
+                // Preserve directEmissive ONLY when >= 2 children on DL1 or >= 3 children on DL2+ are direct emitters
+                // (decays 1-block torches/lanterns smoothly 15 -> 3 -> 0 while keeping large lava seas bright out to 4km!)
+                const bool keepDirectEmit = (parentDetailLevel == 1u)
+                    ? (cl.directEmitCount >= 2u)
+                    : (cl.directEmitCount >= 3u);
+                const uint8_t outFlags = static_cast<uint8_t>(
+                    (cl.flags & ~kSpanFlagEmissive) |
+                    (keepDirectEmit ? kSpanFlagEmissive : 0u)
                 );
+                const uint8_t payload = cl.isWater
+                    ? static_cast<uint8_t>(std::min<uint32_t>(cl.metaSum / w, 63u) & kSpanMetaPayloadMask)
+                    : static_cast<uint8_t>(cl.metaPayload & kSpanMetaPayloadMask);
+                const uint8_t outMeta = static_cast<uint8_t>(
+                    payload |
+                    ((avgBlk > 0u && cl.coolLight) ? kSpanMetaCoolLight : 0u) |
+                    (cl.netherCeiling ? kSpanMetaNetherCeiling : 0u)
+                );
+                const uint32_t outH = static_cast<uint32_t>(std::clamp(cl.outYTop - cl.outYBot + 1, 1, 1024));
                 outParent.spans.push_back(ColumnSpan::Make(
-                    iv.yTop, h, iv.skyMax, outBlk, iv.flags,
-                    static_cast<uint8_t>(iv.rSum / w),
-                    static_cast<uint8_t>(iv.gSum / w),
-                    static_cast<uint8_t>(iv.bSum / w),
-                    outMeta
+                    cl.outYTop, outH, cl.skyMax, avgBlk, outFlags, outR, outG, outB, outMeta
                 ));
             }
         }

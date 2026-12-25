@@ -83,8 +83,11 @@ def main() -> int:
         if b_interop != INTEROP_VPT.read_bytes():
             errors.append("BedrockModInteropV1.h diverged between BedrockLOD and VibrantPT!")
         interop_txt = b_interop.decode("utf-8", errors="replace")
-        if "struct BedrockLodLiveColV1" not in interop_txt or "OnLiveChunkSnapshot" not in interop_txt or "BEDROCK_LOD_LIVE_MAX_SOLID_SPANS" not in interop_txt:
-            errors.append("BedrockModInteropV1.h missing multi-span BedrockLodLiveColV1 / OnLiveChunkSnapshot!")
+        if ("struct BedrockLodLiveSpanV1" not in interop_txt or
+            "BEDROCK_LOD_LIVE_MAX_SPANS" not in interop_txt or
+            "subchunkMask" not in interop_txt or
+            "OnLiveChunkSnapshot" not in interop_txt):
+            errors.append("BedrockModInteropV1.h missing multi-span BedrockLodLiveSpanV1 / BedrockLodLiveChunkV1!")
     else:
         errors.append("Missing BedrockModInteropV1.h in BedrockLOD or VibrantPT!")
 
