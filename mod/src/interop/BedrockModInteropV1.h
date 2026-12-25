@@ -125,7 +125,8 @@ typedef struct BedrockLodOutputsV1 {
     float           clipOriginZ;
     float           clipSizeBlocks;
     float           shadowRadiusBlocks;
-    float           sunViewProj[16];     // Row-major camera-relative world -> ortho shadow NDC
+    float           sunViewProj[16];     // Row-major shadow-origin-relative world -> ortho shadow NDC
+    float           shadowOrigin[3];     // World-space origin (mLastShadowCam) locked to sunViewProj (guarded by structSize)
 } BedrockLodOutputsV1;
 
 // Flags for BedrockLodLiveColV1::solidFlags

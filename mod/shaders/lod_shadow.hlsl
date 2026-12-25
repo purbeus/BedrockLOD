@@ -14,6 +14,6 @@ float4 VSLodShadow(uint vertexId : SV_VertexID) : SV_Position {
     uint flags;
     UnpackLodQuadVertex(q, triVert, g_SecOriginBlocks, blockStep, worldPos, nrm, alb, skyL, blkL, flags, ao);
 
-    float3 relPos = worldPos - g_CamPos.xyz;
+    float3 relPos = worldPos - g_ShadowOrigin.xyz;
     return mul(float4(relPos, 1.0), g_SunViewProj);
 }

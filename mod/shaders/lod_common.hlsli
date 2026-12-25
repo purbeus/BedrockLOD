@@ -40,6 +40,7 @@ cbuffer LodFrameCB : register(b0) {
     float4             g_CloudParams;   // x=windOffX, y=windOffZ, z=cloudScale, w=cloudCoverage
     float4             g_VisualParamsA; // x=animTimeSec, y=cloudShadowStrength, z=curvatureCoeff, w=biomeHumidity
     uint4              g_VisualFlags;   // x=LOD_VFLAG_*, y/z/w=0
+    float4             g_ShadowOrigin;  // xyz=mLastShadowCam locked to g_SunViewProj, w=0
 };
 
 cbuffer LodSectionCB : register(b1) {

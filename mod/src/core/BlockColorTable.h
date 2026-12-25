@@ -298,11 +298,12 @@ inline BlockVisual ClassifyBlockName(std::string_view fullName) noexcept {
             nameBuf[fullName.size()] = '\0';
             BedrockHostBlockVisualV2 hv{};
             if (api->QueryBlockVisualByName(nameBuf, &hv) != 0 && hv.valid != 0u && hv.topRgb24 != 0u) {
-                // Use exact active resource-pack RGB for untinted solid/foliage blocks (e.g. Autumn Forest packs, custom bricks/leaves!)
-                if (base.tintMode == 0u) {
+                // Adopt exact active resource-pack RGB for untinted & pre-colored blocks (e.g. Autumn Forest crimson/amber leaves & custom grass!)
+                if (hv.tintMode == 0u || base.tintMode == 0u) {
                     base.r = static_cast<uint8_t>((hv.topRgb24 >> 16u) & 0xFFu);
                     base.g = static_cast<uint8_t>((hv.topRgb24 >> 8u)  & 0xFFu);
                     base.b = static_cast<uint8_t>( hv.topRgb24         & 0xFFu);
+                    if (hv.tintMode == 0u) base.tintMode = 0u;
                 }
             }
         }

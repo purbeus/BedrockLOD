@@ -336,6 +336,27 @@ bool LodDatabase::Open(
         return false;
     }
 
+    // For remote/Realms live-captured caches, track real_abi_version so stale pre-fix extruded sky structures
+    // wipe cleanly on first open and re-capture with exact floating spans + 2.5D BFS lighting!
+    if (worldKey.rfind("remote_", 0) == 0) {
+        constexpr int kExpectedRemoteRealAbiVersion = 2;
+        sqlite3_exec(mDb, "CREATE TABLE IF NOT EXISTS real_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;", nullptr, nullptr, nullptr);
+        int curRealVer = 0;
+        {
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(mDb, "SELECT v FROM real_meta WHERE k='real_abi_version';", -1, &st, nullptr) == SQLITE_OK && st) {
+                if (sqlite3_step(st) == SQLITE_ROW) curRealVer = sqlite3_column_int(st, 0);
+                sqlite3_finalize(st);
+            }
+        }
+        if (curRealVer != kExpectedRemoteRealAbiVersion) {
+            sqlite3_exec(mDb, "DELETE FROM sections;", nullptr, nullptr, nullptr);
+            char vSql[128]{};
+            std::snprintf(vSql, sizeof(vSql), "INSERT OR REPLACE INTO real_meta (k, v) VALUES ('real_abi_version', %d);", kExpectedRemoteRealAbiVersion);
+            sqlite3_exec(mDb, vSql, nullptr, nullptr, nullptr);
+        }
+    }
+
     sqlite3_prepare_v2(mDb, "INSERT OR REPLACE INTO sections (dl, sx, sz, data) VALUES (?, ?, ?, ?);", -1, &mStmtPut, nullptr);
     sqlite3_prepare_v2(mDb, "SELECT data FROM sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtGet, nullptr);
     sqlite3_prepare_v2(mDb, "SELECT 1 FROM sections WHERE dl=? AND sx=? AND sz=?;", -1, &mStmtHas, nullptr);

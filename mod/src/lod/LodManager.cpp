@@ -425,6 +425,59 @@ void ExpandCoarseColumnsV2To64x64(
     }
 }
 
+// Resolves 100% active resource-pack & biome foliage RGB via BedrockHostApiV2 so Autumn Forest / custom pack
+// leaves & biome canopies match native chunks 1:1 (eliminates hardcoded vanilla-green fallback dilution!).
+void ResolvePackTreeCanopyRgb(
+    const BedrockHostApiV2* hostApiV2,
+    uint16_t                biomeId,
+    uint8_t                 treeKind,
+    uint8_t&                ioR,
+    uint8_t&                ioG,
+    uint8_t&                ioB
+) noexcept {
+    if (hostApiV2 == nullptr) return;
+    if (treeKind == BEDROCK_TREE_CHERRY_GROVE || treeKind == BEDROCK_TREE_PALE_GARDEN ||
+        treeKind == BEDROCK_TREE_CRIMSON_FUNGI || treeKind == BEDROCK_TREE_WARPED_FUNGI ||
+        treeKind == BEDROCK_TREE_BASALT_PILLARS || treeKind == BEDROCK_TREE_END_CHORUS) {
+        return;
+    }
+    const char* leafBlock = "oak_leaves";
+    if (treeKind == BEDROCK_TREE_BIRCH) leafBlock = "birch_leaves";
+    else if (treeKind == BEDROCK_TREE_TAIGA_SPRUCE || treeKind == BEDROCK_TREE_SNOWY_TAIGA || treeKind == BEDROCK_TREE_OLD_GROWTH_SPRUCE) leafBlock = "spruce_leaves";
+    else if (treeKind == BEDROCK_TREE_DARK_FOREST) leafBlock = "dark_oak_leaves";
+    else if (treeKind == BEDROCK_TREE_JUNGLE_EMERGENT) leafBlock = "jungle_leaves";
+    else if (treeKind == BEDROCK_TREE_SAVANNA_ACACIA) leafBlock = "acacia_leaves";
+    else if (treeKind == BEDROCK_TREE_SWAMP_MANGROVE) leafBlock = "mangrove_leaves";
+
+    // Preserve per-tree cluster shade factor (~0.92..1.08) relative to neutral green so canopies keep subtle depth variation
+    const float varScale = std::clamp((static_cast<float>(ioR) + static_cast<float>(ioG) + static_cast<float>(ioB)) / 270.0f, 0.85f, 1.12f);
+
+    if (hostApiV2->QueryBlockVisualByName != nullptr) {
+        BedrockHostBlockVisualV2 hv{};
+        if (hostApiV2->QueryBlockVisualByName(leafBlock, &hv) != 0 && hv.valid != 0u && hv.topRgb24 != 0u && hv.tintMode == 0u) {
+            // Active resource pack provides pre-colored leaves (e.g. Autumn Forest crimson/amber/gold)!
+            const uint8_t pr = static_cast<uint8_t>((hv.topRgb24 >> 16u) & 0xFFu);
+            const uint8_t pg = static_cast<uint8_t>((hv.topRgb24 >> 8u)  & 0xFFu);
+            const uint8_t pb = static_cast<uint8_t>( hv.topRgb24         & 0xFFu);
+            ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pr * varScale), 16, 248) & ~7);
+            ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pg * varScale), 16, 248) & ~7);
+            ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pb * varScale), 16, 248) & ~7);
+            return;
+        }
+    }
+    if (hostApiV2->QueryBiomeVisualById != nullptr) {
+        BedrockHostBiomeVisualV2 bv{};
+        if (hostApiV2->QueryBiomeVisualById(biomeId, &bv) != 0 && bv.foliageRgb24 != 0u) {
+            const uint8_t fr = static_cast<uint8_t>((bv.foliageRgb24 >> 16u) & 0xFFu);
+            const uint8_t fg = static_cast<uint8_t>((bv.foliageRgb24 >> 8u)  & 0xFFu);
+            const uint8_t fb = static_cast<uint8_t>( bv.foliageRgb24         & 0xFFu);
+            ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fr * varScale), 16, 248) & ~7);
+            ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fg * varScale), 16, 248) & ~7);
+            ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fb * varScale), 16, 248) & ~7);
+        }
+    }
+}
+
 void BuildSectionFromHostColumnsV2(
     const BedrockHostApiV2*    hostApiV2,
     int32_t                    dimId,
@@ -469,18 +522,9 @@ void BuildSectionFromHostColumnsV2(
                 const int32_t wz = originZ + static_cast<int32_t>(z) * step;
                 SynthCanopyHit tree = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, surfY, c.treeKind);
                 if (tree.active && tree.topY > surfY + 1) {
-                    // Blend pack biome foliage tint into Overworld tree canopy (preserve Cherry/Pale/End hues!)
-                    if (dimId == 0 && hostApiV2 != nullptr && hostApiV2->QueryBiomeVisualById != nullptr &&
-                        c.treeKind != BEDROCK_TREE_CHERRY_GROVE && c.treeKind != BEDROCK_TREE_PALE_GARDEN) {
-                        BedrockHostBiomeVisualV2 bv{};
-                        if (hostApiV2->QueryBiomeVisualById(c.biomeId, &bv) != 0 && bv.foliageRgb24 != 0u) {
-                            const uint8_t fr = static_cast<uint8_t>((bv.foliageRgb24 >> 16u) & 0xFFu);
-                            const uint8_t fg = static_cast<uint8_t>((bv.foliageRgb24 >> 8u)  & 0xFFu);
-                            const uint8_t fb = static_cast<uint8_t>( bv.foliageRgb24         & 0xFFu);
-                            tree.r = static_cast<uint8_t>(((static_cast<uint32_t>(tree.r) * 45u + static_cast<uint32_t>(fr) * 55u) / 100u) & ~7u);
-                            tree.g = static_cast<uint8_t>(((static_cast<uint32_t>(tree.g) * 45u + static_cast<uint32_t>(fg) * 55u) / 100u) & ~7u);
-                            tree.b = static_cast<uint8_t>(((static_cast<uint32_t>(tree.b) * 45u + static_cast<uint32_t>(fb) * 55u) / 100u) & ~7u);
-                        }
+                    // Use 100% active resource-pack leaf texture or biome colormap RGB (eliminates vanilla-green canopy mismatch!)
+                    if (dimId == 0) {
+                        ResolvePackTreeCanopyRgb(hostApiV2, c.biomeId, c.treeKind, tree.r, tree.g, tree.b);
                     }
                     const int32_t clampedTop = std::min(tree.topY, 319);
                     const uint8_t cFlags = static_cast<uint8_t>(kSpanFlagSolid |
@@ -729,8 +773,9 @@ void BuildSectionFromHostSamples(
                 if (enableGeneratedTrees && treeKind != 0u && (s.flags & BEDROCK_SAMPLE_FLAG_FLAT) == 0u && maxSlope <= (3 * step)) {
                     const int32_t wx = originX + static_cast<int32_t>(x) * step;
                     const int32_t wz = originZ + static_cast<int32_t>(z) * step;
-                    const SynthCanopyHit tree = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, surfY, treeKind);
+                    SynthCanopyHit tree = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, surfY, treeKind);
                     if (tree.active && tree.topY > surfY + 1) {
+                        ResolvePackTreeCanopyRgb(QueryHostApiV2(), s.biomeId, treeKind, tree.r, tree.g, tree.b);
                         const int32_t clampedTop = std::min(tree.topY, 384);
                         if (key.detailLevel >= 2u) {
                             // On DL2..DL3, fold canopy into a single solid foliage cap anchored to -64
@@ -1134,6 +1179,7 @@ void LodManager::WorldPollerLoop() {
             const bool hostEpochChanged = (curHostEpoch != 0ull && curHostEpoch != mLastPolledHostEpoch.load(std::memory_order_relaxed));
             if (inWorld) {
                 const bool isRemoteServer = (haveHostMeta && hostMeta.isLocalServer == 0u);
+                mIsRemoteServer.store(isRemoteServer, std::memory_order_release);
                 if (isRemoteServer) {
                     // Realm / multiplayer server: NEVER run local filesystem mtime_active fallback!
                     // Immediately lock to persistent remote_<sanitizedLevelName> (zero flicker, zero local-save pollution).
@@ -1188,6 +1234,7 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
     // Zero synchronous disk I/O here (may run on Present/render thread): pause in-world fallback until
     // camera frames resume so menu_exit never latches a closed save, and let WorldPollerLoop re-detect!
     mInWorldActive.store(false, std::memory_order_release);
+    mIsRemoteServer.store(false, std::memory_order_release);
     mMenuBaselineNeeded.store(true, std::memory_order_release);
     if (newDimensionId < 0) {
         mMenuExitCooldownUntilMs.store(::GetTickCount64() + 2500ull, std::memory_order_release);
@@ -1757,7 +1804,9 @@ void LodManager::WorkerLoop() {
 
         const auto cfg = core::SettingsManager::Instance().Snapshot();
         const bool lowVramNow = mLowVramTier.load(std::memory_order_relaxed);
+        // Disable HostGen on Realms / remote servers (isLocalServer == 0) so stale local seeds never paint phantom hills!
         const bool allowHostGen = cfg.enableHostWorldGen &&
+            !mIsRemoteServer.load(std::memory_order_acquire) &&
             HasSamplerForDimension(mHostSamplerMask.load(std::memory_order_acquire), dimId);
 
         LodSection sec{};
@@ -1956,6 +2005,7 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
 
         const auto cfg = core::SettingsManager::Instance().Snapshot();
         if (!cfg.enableHostWorldGen ||
+            mIsRemoteServer.load(std::memory_order_acquire) ||
             !HasSamplerForDimension(mHostSamplerMask.load(std::memory_order_acquire), dimId)) {
             continue;
         }
@@ -2057,10 +2107,12 @@ void LodManager::LivePatchLoop() {
                     bool    sawWater     = false;
 
                     if (beg < end && end <= live->spans.size()) {
+                        int32_t lowestNewBot = 384;
                         for (uint16_t si = beg; si < end; ++si) {
                             const BedrockLodLiveSpanV1& sp = live->spans[si];
                             const int32_t sTop = std::clamp<int32_t>(sp.yTop, kWorldMinY, 384);
                             const int32_t sBot = std::clamp<int32_t>(sp.yBottom, kWorldMinY, sTop);
+                            lowestNewBot = std::min(lowestNewBot, sBot);
                             const uint32_t sH  = static_cast<uint32_t>(std::clamp(sTop - sBot + 1, 1, 1024));
                             const bool isWater = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_WATER) != 0u;
                             if (isWater) {
@@ -2095,6 +2147,20 @@ void LodManager::LivePatchLoop() {
                             }
                             if (!wroteAny || sTop > topY) topY = sTop;
                             wroteAny = true;
+                        }
+                        // If incoming snapshot only contained sky subchunks (cy = -4..3 / Y < 64 absent) and existing
+                        // section already had grounded terrain below, preserve existing grounded spans under the sky build!
+                        if ((live->subchunkMask & 0x0FFu) == 0u && !existing.Empty()) {
+                            const uint32_t eb = existing.colOffsets[secCol];
+                            const uint32_t ee = existing.colOffsets[secCol + 1u];
+                            for (uint32_t ei = eb; ei < ee; ++ei) {
+                                const ColumnSpan esp = existing.spans[ei];
+                                if (esp.YTopWorld() < lowestNewBot - 1) {
+                                    outSec.spans.push_back(esp);
+                                    if (!wroteAny || esp.YTopWorld() > topY) topY = esp.YTopWorld();
+                                    wroteAny = true;
+                                }
+                            }
                         }
                     }
                     outSec.maxHeightMap[secCol] = wroteAny
@@ -2190,6 +2256,7 @@ void LodManager::LivePatchLoop() {
             LodSection merged{};
             patchChunkIntoDl0Section(existing, chunkList, k0, merged);
             if (!merged.Empty()) {
+                ColumnBuilder::PropagateSectionBlockLight(merged);
                 changedDl0.push_back(k0);
                 patchedBatch.push_back(std::move(merged));
             }

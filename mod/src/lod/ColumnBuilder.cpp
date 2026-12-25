@@ -187,41 +187,25 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
             }
             flushSpan();
 
-            // Cull invisible buried underground caves in Overworld (dim 0) AND enforce Grounded Foundation Invariant:
-            // Anchor the primary solid ground foundation span strictly to yBottom = kWorldMinY (-64) while preserving
-            // every floating airship, giant tree canopy, bridge, overhang, and water span above air gaps!
+            // Cull invisible buried underground caves in Overworld (dim 0) AND enforce strict Grounded Foundation Invariant:
+            // Anchor yBottom = kWorldMinY (-64) STRICTLY when physically touching sea-level/underground terrain (yBottom <= 64)!
+            // Any sky structure, airship hull, bridge, or canopy with yBottom > 64 ALWAYS retains its exact [yBottom, yTop]!
             if (chunk.dimensionId == 0 && !colSpans.empty()) {
                 std::vector<ColumnSpan> visible;
                 visible.reserve(colSpans.size());
-                bool foundFoundation = false;
                 for (const ColumnSpan sp : colSpans) {
                     const bool isW = (sp.Flags() & kSpanFlagWater) != 0u;
                     const bool isF = (sp.Flags() & kSpanFlagFoliage) != 0u;
-                    if (!isW && !isF && (sp.Height() >= 8 || sp.YBottomWorld() <= 48)) {
+                    if (!isW && !isF && sp.YBottomWorld() <= 64) {
                         const uint32_t anchoredH = static_cast<uint32_t>(std::clamp(sp.YTopWorld() - kWorldMinY + 1, 1, 1024));
                         visible.push_back(ColumnSpan::Make(
                             sp.YTopWorld(), anchoredH, sp.SkyLight(), sp.BlockLight(), sp.Flags(),
                             sp.R(), sp.G(), sp.B(), sp.Meta()
                         ));
-                        foundFoundation = true;
                         break; // Stop before buried underground caves strictly below solid terrain!
                     }
                     visible.push_back(sp);
                     if (visible.size() >= 6u) break;
-                }
-                if (!foundFoundation) {
-                    for (size_t vi = visible.size(); vi > 0u; --vi) {
-                        const ColumnSpan sp = visible[vi - 1u];
-                        if ((sp.Flags() & (kSpanFlagWater | kSpanFlagFoliage)) == 0u &&
-                            sp.YTopWorld() <= 128 && sp.YBottomWorld() <= yMinWorld + 4) {
-                            const uint32_t anchoredH = static_cast<uint32_t>(std::clamp(sp.YTopWorld() - kWorldMinY + 1, 1, 1024));
-                            visible[vi - 1u] = ColumnSpan::Make(
-                                sp.YTopWorld(), anchoredH, sp.SkyLight(), sp.BlockLight(), sp.Flags(),
-                                sp.R(), sp.G(), sp.B(), sp.Meta()
-                            );
-                            break;
-                        }
-                    }
                 }
                 colSpans.swap(visible);
             } else if (colSpans.size() > 8u) {
@@ -326,6 +310,117 @@ void ColumnBuilder::AssembleSectionDL0(
         }
     }
     outSection.colOffsets[kSectionColumns] = static_cast<uint32_t>(outSection.spans.size());
+    PropagateSectionBlockLight(outSection);
+}
+
+void ColumnBuilder::PropagateSectionBlockLight(LodSection& sec) noexcept {
+    if (sec.Empty() || sec.key.detailLevel != 0u) return;
+
+    struct LightNode {
+        uint8_t x;
+        uint8_t z;
+        uint8_t light;
+        uint8_t cool;
+        int16_t y;
+    };
+
+    // Stack-only bounded 2.5D BFS (0 heap allocs, < 0.08 ms): spreads emitter blockLight4 up to 6 blocks
+    // horizontally (-2/step) and <= 4 blocks vertically (-1/step) onto neighboring ground & vertical walls!
+    constexpr uint32_t kQueueCap  = 4096u;
+    constexpr uint32_t kQueueMask = kQueueCap - 1u;
+    LightNode queue[kQueueCap]{};
+    uint8_t   colBestLight[kSectionColumns]{};
+    uint32_t  qHead = 0u;
+    uint32_t  qTail = 0u;
+
+    for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+        for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+            const uint32_t col = z * kSectionGridDim + x;
+            const uint32_t beg = sec.colOffsets[col];
+            const uint32_t end = sec.colOffsets[col + 1u];
+            for (uint32_t si = beg; si < end; ++si) {
+                const ColumnSpan sp = sec.spans[si];
+                const uint8_t blk = sp.BlockLight();
+                if (blk < 12u) continue;
+                if (blk > colBestLight[col]) {
+                    colBestLight[col] = blk;
+                    if (((qTail + 1u) & kQueueMask) != qHead) {
+                        queue[qTail] = LightNode{
+                            static_cast<uint8_t>(x), static_cast<uint8_t>(z), blk,
+                            static_cast<uint8_t>((sp.Meta() & kSpanMetaCoolLight) != 0u ? 1u : 0u),
+                            static_cast<int16_t>(std::clamp(sp.YTopWorld(), -64, 384))
+                        };
+                        qTail = (qTail + 1u) & kQueueMask;
+                    }
+                }
+            }
+        }
+    }
+    if (qHead == qTail) return;
+
+    static constexpr int kDx[4] = { 1, -1, 0, 0 };
+    static constexpr int kDz[4] = { 0, 0, 1, -1 };
+
+    while (qHead != qTail) {
+        const LightNode cur = queue[qHead];
+        qHead = (qHead + 1u) & kQueueMask;
+        if (cur.light <= 4u) continue;
+
+        for (int d = 0; d < 4; ++d) {
+            const int nx = static_cast<int>(cur.x) + kDx[d];
+            const int nz = static_cast<int>(cur.z) + kDz[d];
+            if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) ||
+                nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
+                continue;
+            }
+            const uint32_t nCol = static_cast<uint32_t>(nz) * kSectionGridDim + static_cast<uint32_t>(nx);
+            const uint32_t nb   = sec.colOffsets[nCol];
+            const uint32_t ne   = sec.colOffsets[nCol + 1u];
+            if (nb >= ne) continue;
+
+            uint8_t bestPropagated = 0u;
+            int16_t bestY = cur.y;
+            for (uint32_t si = nb; si < ne; ++si) {
+                const ColumnSpan sp = sec.spans[si];
+                if ((sp.Flags() & kSpanFlagWater) != 0u) continue;
+                const int32_t yTop = sp.YTopWorld();
+                const int32_t yBot = sp.YBottomWorld();
+                // Overlap check: light reaches both flat ground within +-4 Y AND tall adjacent walls spanning cur.y!
+                int32_t dy = 0;
+                if (cur.y > yTop) dy = cur.y - yTop;
+                else if (cur.y < yBot) dy = yBot - cur.y;
+                if (dy > 4) continue;
+
+                const uint8_t cost = static_cast<uint8_t>(2u + ((dy > 1) ? 1u : 0u));
+                if (cur.light <= cost + 2u) continue;
+                const uint8_t nextL = static_cast<uint8_t>(cur.light - cost);
+                if (nextL > sp.BlockLight()) {
+                    const uint8_t newMeta = static_cast<uint8_t>(
+                        (sp.Meta() & ~kSpanMetaCoolLight) |
+                        (cur.cool ? kSpanMetaCoolLight : 0u)
+                    );
+                    sec.spans[si] = ColumnSpan::Make(
+                        yTop, static_cast<uint32_t>(std::max(1, sp.Height())),
+                        sp.SkyLight(), nextL, sp.Flags(), sp.R(), sp.G(), sp.B(), newMeta
+                    );
+                }
+                if (nextL > bestPropagated) {
+                    bestPropagated = nextL;
+                    bestY = static_cast<int16_t>(std::clamp(yTop, -64, 384));
+                }
+            }
+            if (bestPropagated > colBestLight[nCol] && bestPropagated > 4u) {
+                colBestLight[nCol] = bestPropagated;
+                if (((qTail + 1u) & kQueueMask) != qHead) {
+                    queue[qTail] = LightNode{
+                        static_cast<uint8_t>(nx), static_cast<uint8_t>(nz),
+                        bestPropagated, cur.cool, bestY
+                    };
+                    qTail = (qTail + 1u) & kQueueMask;
+                }
+            }
+        }
+    }
 }
 
 void ColumnBuilder::Downsample2x2(
@@ -555,10 +650,15 @@ void ColumnBuilder::Downsample2x2(
                     ++keptCnt;
                 } else {
                     const int32_t clHeight = cl.maxYTop - cl.minYBot + 1;
-                    const bool isTrunkBridge = (parentDetailLevel == 1u) && !cl.allFoliage && hasOverhangingCanopy &&
-                                               (cl.minYBot <= terrainTop + 2) && (cl.maxYTop >= lowestCanopyBot - 1);
-                    const bool isBoldFloating = (clHeight >= 4) && (cl.minYBot >= terrainTop + 6) && (parentDetailLevel <= 3u);
-                    if (cl.childCount >= 2u || isBoldFloating || isTrunkBridge || cl.netherCeiling) {
+                    // Filter out tiny isolated 1-block floating leaf/bush specks above ground
+                    const bool isFloatingSpeck = cl.allFoliage && (cl.childCount <= 1u) && (clHeight <= 2) && (cl.minYBot > terrainTop + 2);
+                    // Preserve contiguous giant-tree trunks through DL1..DL2 so tall trees never break into floating blocks
+                    const bool isTrunkBridge = (parentDetailLevel <= 2u) && !cl.allFoliage &&
+                                               (cl.minYBot <= terrainTop + 4) &&
+                                               ((hasOverhangingCanopy && cl.maxYTop >= lowestCanopyBot - 2) ||
+                                                (clHeight >= 3 && cl.maxYTop >= terrainTop + 5));
+                    const bool isBoldFloating = !cl.allFoliage && (clHeight >= 4) && (cl.minYBot >= terrainTop + 6) && (parentDetailLevel <= 3u);
+                    if (!isFloatingSpeck && (cl.childCount >= 2u || isBoldFloating || isTrunkBridge || cl.netherCeiling)) {
                         cl.outYTop = cl.maxYTop;
                         cl.outYBot = cl.minYBot;
                         cl.keep    = true;

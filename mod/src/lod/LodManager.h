@@ -181,6 +181,7 @@ private:
     std::atomic<uint32_t> mParityLoggedEpoch{ 0u };
     std::atomic<uint32_t> mAllowedGenWorkers{ 4u };
     std::atomic<bool>     mHostApiConnected{ false };
+    std::atomic<bool>     mIsRemoteServer{ false };
     std::atomic<uint32_t> mHostSamplerMask{ 0u };
     BedrockHostWorldMetaV1 mHostMeta{};
 };

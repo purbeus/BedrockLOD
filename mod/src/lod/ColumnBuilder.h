@@ -33,6 +33,9 @@ public:
         LodSection&                                  outSection
     );
 
+    // Stack-only 6-block 2.5D BFS blocklight propagation across a DL0 section (lights streets, grass & adjacent walls).
+    static void PropagateSectionBlockLight(LodSection& sec) noexcept;
+
     // Downsamples 2x2 child sections at detail level N into 1 parent section at detail level N+1.
     // children2x2 indexed as [dz * 2 + dx] (may contain nullptrs for unseeded quadrants).
     static void Downsample2x2(

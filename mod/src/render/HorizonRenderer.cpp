@@ -114,10 +114,10 @@ bool HorizonRenderer::InitializeLocked(ID3D12Device* device, ID3D12CommandQueue*
 }
 
 bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
-    // 1. Graphics Root Signature: b0 (CBV), b1 (4x32-bit root constants), t0..t2 (SRV table)
+    // 1. Graphics Root Signature: b0 (CBV), b1 (4x32-bit root constants), t0..t3 (SRV table)
     D3D12_DESCRIPTOR_RANGE srvRange{};
     srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors                    = 3u; // t0=QuadArena, t1=ShadowMap, t2=HeightClipmap
+    srvRange.NumDescriptors                    = 4u; // t0=QuadArena, t1=ShadowMap, t2=HeightClipmap, t3=ColorClipmap
     srvRange.BaseShaderRegister                = 0u;
     srvRange.RegisterSpace                     = 0u;
     srvRange.OffsetInDescriptorsFromTableStart = 0u;
@@ -1149,6 +1149,11 @@ bool HorizonRenderer::RecordLodPasses(
     cb.visualFlags[1]   = 0u;
     cb.visualFlags[2]   = 0u;
     cb.visualFlags[3]   = 0u;
+    const bool validShadOrigin = (std::fabs(mLastShadowCam[0]) < 1e8f && std::fabs(mLastShadowCam[2]) < 1e8f);
+    cb.shadowOrigin[0]  = validShadOrigin ? mLastShadowCam[0] : mFrameIn.cameraPos[0];
+    cb.shadowOrigin[1]  = validShadOrigin ? mLastShadowCam[1] : mFrameIn.cameraPos[1];
+    cb.shadowOrigin[2]  = validShadOrigin ? mLastShadowCam[2] : mFrameIn.cameraPos[2];
+    cb.shadowOrigin[3]  = 0.0f;
 
     const uint64_t cbOff = static_cast<uint64_t>(slot) * 1024ull;
     std::memcpy(mMappedCb + cbOff, &cb, sizeof(cb));
@@ -1176,6 +1181,12 @@ bool HorizonRenderer::RecordLodPasses(
 
     D3D12_CPU_DESCRIPTOR_HANDLE srv2 = srv1; srv2.ptr += mSrvStep;
     device->CreateShaderResourceView(mHeightClipTex.Get(), &smSrv, srv2);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srv3 = srv2; srv3.ptr += mSrvStep;
+    D3D12_SHADER_RESOURCE_VIEW_DESC colSrv{};
+    colSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; colSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    colSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; colSrv.Texture2D.MipLevels = 1u;
+    device->CreateShaderResourceView(mColorClipTex.Get(), &colSrv, srv3);
 
     ID3D12DescriptorHeap* heaps[] = { mSrvHeap.Get() };
     cmdList->SetDescriptorHeaps(1u, heaps);
@@ -1298,6 +1309,9 @@ bool HorizonRenderer::RecordLodPasses(
     out.clipSizeBlocks      = mClipSizeBlocks;
     out.shadowRadiusBlocks  = mShadowRadius;
     std::memcpy(out.sunViewProj, mCachedSunVP, sizeof(out.sunViewProj));
+    out.shadowOrigin[0]     = cb.shadowOrigin[0];
+    out.shadowOrigin[1]     = cb.shadowOrigin[1];
+    out.shadowOrigin[2]     = cb.shadowOrigin[2];
 
     LARGE_INTEGER tCpu1{};
     QueryPerformanceCounter(&tCpu1);

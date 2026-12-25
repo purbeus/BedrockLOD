@@ -3,6 +3,7 @@
 StructuredBuffer<LodQuad> g_QuadArena     : register(t0);
 Texture2D<float>          g_ShadowMap     : register(t1);
 Texture2D<float>          g_HeightClipmap : register(t2);
+Texture2D<float4>         g_ColorClipmap  : register(t3);
 
 SamplerComparisonState g_ShadowCmp : register(s0);
 SamplerState           g_LinearClp : register(s1);
@@ -123,10 +124,10 @@ struct PSOut {
     float  linearDepth : SV_Target1;
 };
 
-// Tier-1: 4-tap rotated PCF on texel-snapped orthographic sun shadow map
+// Tier-1: 4-tap rotated PCF on texel-snapped orthographic sun shadow map (world-locked to g_ShadowOrigin!)
 float SampleTier1Shadow(float3 worldPos, float3 N, float3 L) {
     float ndotl = max(dot(N, L), 0.0);
-    float3 biasedRel = (worldPos + N * (0.35 + 1.15 * (1.0 - ndotl))) - g_CamPos.xyz;
+    float3 biasedRel = (worldPos + N * (0.35 + 1.15 * (1.0 - ndotl))) - g_ShadowOrigin.xyz;
     float4 sc = mul(float4(biasedRel, 1.0), g_SunViewProj);
     float2 uv = float2(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
     float  z  = sc.z;
@@ -341,21 +342,24 @@ PSOut PSLodTerrain(VSOut i) {
             float3 hmRaw    = moonDir + V;
             float  hmLen    = length(hmRaw);
             float3 Hmoon    = (hmLen > 1e-4) ? (hmRaw * rcp(hmLen)) : wN;
-            float  fresnel  = 0.05 + 0.95 * pow(1.0 - saturate(dot(wN, V)), 4.0);
+            // Match VibrantPT Schlick Fresnel (F0=0.02, pow5) + midnight ocean brightness 1:1 across 8ch seam!
+            float  omvW     = saturate(1.0 - saturate(dot(wN, V)));
+            float  omvW2    = omvW * omvW;
+            float  fresnel  = saturate(0.02 + 0.98 * (omvW2 * omvW2 * omvW));
             float  sunSpec  = pow(max(dot(wN, H), 0.0), 72.0) * effSunVis * (1.0 - 0.78 * rain) * dayFactor;
             float  moonSpec = pow(max(dot(wN, Hmoon), 0.0), 48.0) * (1.0 - 0.78 * rain) * nightFactor;
 
-            // Match native water clarity & twilight absorption cleanly across 8ch seam (no sudden opaque-peach jump!)
+            // Match native water clarity & twilight absorption cleanly across 8ch seam (no sudden opaque-peach or night bay jump!)
             float  twiWaterW  = smoothstep(-0.08, 0.04, sunEl) * (1.0 - smoothstep(0.08, 0.28, sunEl));
             float  waterDepth = max(float(i.quadMeta) * 0.25, 0.25);
             float3 dayDeep    = float3(0.024, 0.135, 0.205) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis);
             float3 dayShallow = float3(0.075, 0.265, 0.285) * (1.0 - 0.30 * rain) * (0.72 + 0.28 * effSunVis);
-            float3 nightBody  = float3(0.0012, 0.0025, 0.0050) * (1.0 - 0.30 * rain);
+            float3 nightBody  = float3(0.0004, 0.0010, 0.0022) * (1.0 - 0.30 * rain);
             float3 dayBody    = ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u)
                 ? lerp(dayShallow, dayDeep, saturate(1.0 - exp(-waterDepth * 0.34)))
                 : (float3(0.048, 0.195, 0.255) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis));
             float3 waterBody  = lerp(nightBody, dayBody, dayFactor) * lerp(1.0, 0.72, twiWaterW);
-            float3 waterBase  = lerp(outRgb, waterBody, isInterop ? 0.78 : 0.48);
+            float3 waterBase  = lerp(outRgb, waterBody, isInterop ? lerp(0.94, 0.78, dayFactor) : 0.48);
 
             // Shallow LOD riverbed translucency (waterDepth <= 4 blocks): blend Beer-Lambert attenuated sandy bed
             // before Fresnel sky reflection so clear shallow lakes transition smoothly into deep blue across 8ch!
@@ -379,11 +383,11 @@ PSOut PSLodTerrain(VSOut i) {
             float3 skyRefl = max(lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, saturate(R.y * 0.65 + 0.15)), float3(0.0, 0.0, 0.0));
             float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
             skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
-            skyRefl        = lerp(min(skyRefl, float3(0.012, 0.022, 0.036)), skyRefl, dayFactor);
-            float  reflExp = isInterop ? lerp(0.28, 0.88, dayFactor) : scale;
+            skyRefl        = lerp(min(skyRefl, float3(0.007, 0.013, 0.024)), skyRefl, dayFactor);
+            float  reflExp = isInterop ? lerp(0.18, 0.88, dayFactor) : scale;
             outRgb = lerp(waterBase, skyRefl * reflExp, fresnel * 0.85)
                    + sunRad * (sunSpec * 0.48 * scale)
-                   + float3(0.03, 0.05, 0.09) * (moonSpec * 0.30 * scale);
+                   + float3(0.03, 0.05, 0.09) * (moonSpec * 0.26 * scale);
         }
     } else if (dimId == 1u) {
         // Nether warm cavern bounce + directional rock relief
@@ -395,20 +399,41 @@ PSOut PSLodTerrain(VSOut i) {
         outRgb = (surfAlb * endAmb) * scale;
     }
 
-    // Distant emissive blocks & stamped torch/lantern pools (warm golden vs cool soul/sea-lantern cyan)
-    if (isEmissive || blkL > 0.04) {
-        const bool   glowBoost  = (vFlags & LOD_VFLAG_EMISSIVE_GLOW) != 0u;
-        const float  headroom   = glowBoost ? lerp(1.55, 1.05, dayFactor) : 1.0;
-        const float3 emitTint   = isCoolEmit ? float3(0.45, 0.88, 1.00) : float3(1.00, 0.68, 0.28);
-        const float  todWeight  = (dimId == 0u) ? lerp(1.0, 0.28, dayFactor) : 1.0;
+    // Distant emissive blocks & 2.5D BFS local light pools (warm golden vs cool soul/sea-lantern cyan)
+    const bool  glowBoost = (vFlags & LOD_VFLAG_EMISSIVE_GLOW) != 0u;
+    const float headroom  = glowBoost ? lerp(1.55, 1.05, dayFactor) : 1.0;
+    const float todWeight = (dimId == 0u) ? lerp(1.0, 0.25, dayFactor) : 1.0;
+    if (isEmissive || blkL > 0.01) {
+        const float3 emitTint = isCoolEmit ? float3(0.45, 0.88, 1.00) : float3(1.00, 0.68, 0.28);
         if (isEmissive) {
             float3 directCol = lerp(surfAlb, emitTint, 0.45);
-            float  directMul = (dimId == 0u) ? lerp(2.55, 1.65, dayFactor) : 2.25;
+            float  directMul = (dimId == 0u) ? lerp(2.25, 1.55, dayFactor) : 2.20;
             outRgb += directCol * (directMul * headroom * scale);
         } else {
-            // Soft albedo-modulated blocklight (prevents flat cream-yellow slabs; high HDR bloom reserved for isEmissive!)
-            float blkPow = blkL * blkL;
-            outRgb += surfAlb * emitTint * (blkPow * 0.55 + blkL * 0.14) * (todWeight * headroom * scale);
+            // Albedo-lit 2.5D BFS warm/cool light pools: grass stays warm-lit green, brick stays warm-lit red (zero yellow slabs!)
+            float3 litPool = surfAlb * emitTint * (pow(blkL, 1.40) * 1.45) * (todWeight * headroom * scale);
+            outRgb += litPool;
+        }
+    }
+
+    // Soft DL1..DL3 distant town glow at night via 4-tap blurred g_ColorClipmap emissive hints (0 extra VRAM)
+    if (dimId == 0u && !isWater && !isEmissive && nightFactor > 0.20 && dist > 190.0 && glowBoost) {
+        float clipSize = max(g_ClipmapParams.x, 64.0);
+        float2 cuv = (i.worldPos.xz - g_ShadowParams.zw) / clipSize;
+        if (cuv.x > 0.01 && cuv.x < 0.99 && cuv.y > 0.01 && cuv.y < 0.99) {
+            const float stepUv = 1.5 / 512.0;
+            static const float2 kTownOff[4] = {
+                float2(-stepUv, 0.0), float2(stepUv, 0.0), float2(0.0, -stepUv), float2(0.0, stepUv)
+            };
+            float townHit = 0.0;
+            [unroll] for (uint ti = 0u; ti < 4u; ++ti) {
+                float4 ct = g_ColorClipmap.SampleLevel(g_LinearClp, cuv + kTownOff[ti], 0);
+                if (ct.a > 0.68 && ct.a < 0.82) townHit += 0.25;
+            }
+            if (townHit > 0.01) {
+                float distW = smoothstep(190.0, 320.0, dist) * (1.0 - smoothstep(1400.0, 2400.0, dist));
+                outRgb += surfAlb * float3(1.00, 0.72, 0.36) * (townHit * nightFactor * distW * 0.55 * scale);
+            }
         }
     }
 
