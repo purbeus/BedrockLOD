@@ -31,11 +31,12 @@ int UiSliderInt(const char* lbl, int* v, int mn, int mx) { return (lbl && v && I
 int UiSliderFloat(const char* lbl, float* v, float mn, float mx, const char* fmt) { return (lbl && v && ImGui::SliderFloat(lbl, v, mn, mx, fmt ? fmt : "%.2f")) ? 1 : 0; }
 int UiCombo(const char* lbl, int* cur, const char* const* items, int cnt) { return (lbl && cur && items && cnt > 0 && ImGui::Combo(lbl, cur, items, cnt)) ? 1 : 0; }
 int UiButton(const char* lbl) { return (lbl && ImGui::Button(lbl)) ? 1 : 0; }
+int UiCollapsingHeader(const char* lbl) { return (lbl && ImGui::CollapsingHeader(lbl)) ? 1 : 0; }
 
 const BedrockLodUiApiV1 kStandaloneUiApi{
     sizeof(BedrockLodUiApiV1), BEDROCK_MOD_INTEROP_ABI_V1,
     &UiText, &UiTextColored, &UiTextDisabled, &UiSeparator, &UiSameLine, &UiProgressBar,
-    &UiCheckbox, &UiSliderInt, &UiSliderFloat, &UiCombo, &UiButton
+    &UiCheckbox, &UiSliderInt, &UiSliderFloat, &UiCombo, &UiButton, &UiCollapsingHeader
 };
 
 } // namespace

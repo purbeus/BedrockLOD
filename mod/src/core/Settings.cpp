@@ -75,6 +75,7 @@ void Clamp(BedrockLodSettings& s) noexcept {
     s.fogDensityScale       = finClamp(s.fogDensityScale, 0.0f, 2.5f, 1.0f);
     s.fadeWidthChunks       = finClamp(s.fadeWidthChunks, 0.5f, 4.0f, 1.5f);
     s.standaloneExposure    = finClamp(s.standaloneExposure, 0.05f, 1.50f, 0.25f);
+    s.planetaryCurvatureStrength = finClamp(s.planetaryCurvatureStrength, 0.0f, 3.0f, 1.0f);
     if (s.hostGenCacheCapMb <= 0) {
         s.hostGenCacheCapMb = 0;
     } else {
@@ -110,6 +111,16 @@ void SettingsManager::Initialize() noexcept {
         ExtractInt(txt, "hostGenCacheCapMb", mSettings.hostGenCacheCapMb);
         ExtractBool(txt, "hideNetherCeiling", mSettings.hideNetherCeiling);
         ExtractBool(txt, "simulate4GbLaptopMode", mSettings.simulate4GbLaptopMode);
+        ExtractBool(txt, "enableLodWaterRipples", mSettings.enableLodWaterRipples);
+        ExtractBool(txt, "enableLodWaterDepthAbsorption", mSettings.enableLodWaterDepthAbsorption);
+        ExtractBool(txt, "enableProceduralFlora", mSettings.enableProceduralFlora);
+        ExtractBool(txt, "enableMicroSurfaceDetail", mSettings.enableMicroSurfaceDetail);
+        ExtractBool(txt, "enableGeneratedTrees", mSettings.enableGeneratedTrees);
+        ExtractBool(txt, "enableDimensionFlora", mSettings.enableDimensionFlora);
+        ExtractBool(txt, "enableDistantEmissiveGlow", mSettings.enableDistantEmissiveGlow);
+        ExtractBool(txt, "enableCloudShadows", mSettings.enableCloudShadows);
+        ExtractBool(txt, "enablePlanetaryCurvature", mSettings.enablePlanetaryCurvature);
+        ExtractFloat(txt, "planetaryCurvatureStrength", mSettings.planetaryCurvatureStrength);
         Clamp(mSettings);
     }
 }
@@ -157,7 +168,17 @@ bool SettingsManager::Save() const noexcept {
         out << "  \"enableHostWorldGen\": " << bStr(s.enableHostWorldGen) << ",\n";
         out << "  \"hostGenCacheCapMb\": " << s.hostGenCacheCapMb << ",\n";
         out << "  \"hideNetherCeiling\": " << bStr(s.hideNetherCeiling) << ",\n";
-        out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << "\n";
+        out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << ",\n";
+        out << "  \"enableLodWaterRipples\": " << bStr(s.enableLodWaterRipples) << ",\n";
+        out << "  \"enableLodWaterDepthAbsorption\": " << bStr(s.enableLodWaterDepthAbsorption) << ",\n";
+        out << "  \"enableProceduralFlora\": " << bStr(s.enableProceduralFlora) << ",\n";
+        out << "  \"enableMicroSurfaceDetail\": " << bStr(s.enableMicroSurfaceDetail) << ",\n";
+        out << "  \"enableGeneratedTrees\": " << bStr(s.enableGeneratedTrees) << ",\n";
+        out << "  \"enableDimensionFlora\": " << bStr(s.enableDimensionFlora) << ",\n";
+        out << "  \"enableDistantEmissiveGlow\": " << bStr(s.enableDistantEmissiveGlow) << ",\n";
+        out << "  \"enableCloudShadows\": " << bStr(s.enableCloudShadows) << ",\n";
+        out << "  \"enablePlanetaryCurvature\": " << bStr(s.enablePlanetaryCurvature) << ",\n";
+        out << "  \"planetaryCurvatureStrength\": " << s.planetaryCurvatureStrength << "\n";
         out << "}\n";
         out.flush();
         if (!out.good()) {

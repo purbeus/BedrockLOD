@@ -5,6 +5,15 @@ static const uint LOD_FLAG_DISTANT_SHADOWS     = 1u << 0;
 static const uint LOD_FLAG_VIBRANTPT_SCALE     = 1u << 1;
 static const uint LOD_FLAG_HIDE_NETHER_CEILING = 1u << 2;
 
+static const uint LOD_VFLAG_WATER_RIPPLES      = 1u << 0;
+static const uint LOD_VFLAG_WATER_ABSORPTION   = 1u << 1;
+static const uint LOD_VFLAG_PROC_FLORA         = 1u << 2;
+static const uint LOD_VFLAG_MICRO_DETAIL       = 1u << 3;
+static const uint LOD_VFLAG_EMISSIVE_GLOW      = 1u << 4;
+static const uint LOD_VFLAG_CLOUD_SHADOWS      = 1u << 5;
+static const uint LOD_VFLAG_CURVATURE          = 1u << 6;
+static const uint LOD_VFLAG_DITHER_TRACER      = 1u << 7;
+
 static const uint SPAN_FLAG_SOLID      = 1u << 0;
 static const uint SPAN_FLAG_WATER      = 1u << 1;
 static const uint SPAN_FLAG_FOLIAGE    = 1u << 2;
@@ -28,6 +37,9 @@ cbuffer LodFrameCB : register(b0) {
     float4             g_ShadowParams;  // x=shadowRadiusBlocks, y=shadowTexelSize, z=clipOriginX, w=clipOriginZ
     float4             g_ClipmapParams; // x=clipSizeBlocks, y=fadeStartBlocks, z=fadeEndBlocks, w=maxLodDistBlocks
     uint4              g_FlagsAndDim;   // x=flags, y=dimensionId, z=outW, w=outH
+    float4             g_CloudParams;   // x=windOffX, y=windOffZ, z=cloudScale, w=cloudCoverage
+    float4             g_VisualParamsA; // x=animTimeSec, y=cloudShadowStrength, z=curvatureCoeff, w=biomeHumidity
+    uint4              g_VisualFlags;   // x=LOD_VFLAG_*, y/z/w=0
 };
 
 cbuffer LodSectionCB : register(b1) {

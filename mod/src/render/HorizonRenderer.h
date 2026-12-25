@@ -25,8 +25,11 @@ struct alignas(16) LodFrameCBData {
     float    shadowParams[4];
     float    clipmapParams[4];
     uint32_t flagsAndDim[4];
+    float    cloudParams[4];    // x=windOffX, y=windOffZ, z=cloudScale, w=cloudCoverage
+    float    visualParamsA[4];  // x=animTimeSec, y=cloudShadowStrength, z=curvatureCoeff, w=biomeHumidity
+    uint32_t visualFlags[4];    // x=LOD_VFLAG_*, y/z/w=0
 };
-static_assert(sizeof(LodFrameCBData) == 256u, "LodFrameCBData must be 256 bytes");
+static_assert(sizeof(LodFrameCBData) == 304u, "LodFrameCBData must be 304 bytes");
 
 // Reverse-Z LOD Terrain Renderer + 2-Tier Distant Simple Shadows (D16 Shadow Map + 512^2 R16 Heightfield Clipmap)
 // + Standalone Vibrant Visuals CMD[70] Composite Pass + Live Telemetry.
@@ -81,7 +84,11 @@ private:
     bool ReallocateForTier(ID3D12Device* device, bool lowVram) noexcept;
     void BuildReverseZViewProj(const BedrockLodFrameInputV1& in, float zNear, float zFar, float out16[16]) const noexcept;
     void BuildTexelSnappedSunVP(const float camPos[3], const float sunDir[3], float radiusBlocks, uint32_t mapRes, float out16[16]) const noexcept;
-    void SplatSectionHeightmap(const lod::SectionKey& key, const uint16_t maxH[lod::kSectionColumns]) noexcept;
+    void SplatSectionHeightmap(
+        const lod::SectionKey& key,
+        const uint16_t         maxH[lod::kSectionColumns],
+        const uint32_t         topCol[lod::kSectionColumns]
+    ) noexcept;
     bool UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept;
 
     static constexpr uint32_t kFrameSlots     = 4u;
@@ -141,11 +148,15 @@ private:
     uint64_t                                     mLastShadowRefreshMs  = 0ull;
     uint64_t                                     mLastShadowLogMs      = 0ull;
 
-    // Tier 2 Horizon-Wide Macro Heightfield Clipmap (512x512 R16_UNORM = 0.5 MB)
-    Microsoft::WRL::ComPtr<ID3D12Resource>       mHeightClipTex;    // State: PIXEL_SHADER_RESOURCE
+    // Tier 2 Horizon-Wide Macro Heightfield + Top-Color Clipmaps (512x512 R16_UNORM 0.5 MB + RGBA8_UNORM 1.0 MB)
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mHeightClipTex;    // State: PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE
     Microsoft::WRL::ComPtr<ID3D12Resource>       mHeightClipUpload;
     uint8_t*                                     mMappedHeightClip = nullptr;
     std::vector<uint16_t>                        mHeightClipCpu;    // 512x512 biased height (0..65535 -> 0..1023)
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mColorClipTex;     // State: PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mColorClipUpload;
+    uint8_t*                                     mMappedColorClip  = nullptr;
+    std::vector<uint32_t>                        mColorClipCpu;     // 512x512 packed RGBA8888 top surface color
     float                                        mClipOriginX = -2048.0f;
     float                                        mClipOriginZ = -2048.0f;
     float                                        mClipSizeBlocks = 4096.0f;

@@ -24,8 +24,20 @@ struct BedrockLodSettings {
     bool  enableBackgroundSeeder   = true;  // Live-safe read-only LevelDB seeder
     bool  enableHostWorldGen       = true;  // Ahead-of-time 1:1 Mojang WorldGenerator via BedrockInjector.dll
     int   hostGenCacheCapMb        = 0;     // 0=Auto (128MB on 4GB tier, 512MB Desktop), else 32..2048
-    bool  hideNetherCeiling        = false; // F9 instant toggle: hides Nether ceiling spans (meta8 bit 6)
-    bool  simulate4GbLaptopMode    = false; // Forces LowVram4GB budgets on desktop hardware
+    bool  hideNetherCeiling           = false; // F9 instant toggle: hides Nether ceiling spans (meta8 bit 6)
+    bool  simulate4GbLaptopMode       = false; // Forces LowVram4GB budgets on desktop hardware
+
+    // Visuals & Atmosphere (all live-toggleable in F9, atomically persisted)
+    bool  enableLodWaterRipples       = true;  // Dual-scroll animated wave normals on distant water
+    bool  enableLodWaterDepthAbsorption = true;// Physical depth absorption & shoreline sparkle
+    bool  enableProceduralFlora       = true;  // Procedural biome grass sheen & wildflower flecks
+    bool  enableMicroSurfaceDetail    = true;  // Cliff strata, sand ripples, snow sparkle, canopy dappling
+    bool  enableGeneratedTrees        = true;  // Species-accurate Overworld trees on generated sections
+    bool  enableDimensionFlora        = true;  // Nether crimson/warped fungi, basalt spires & End chorus
+    bool  enableDistantEmissiveGlow   = true;  // Calibrated night/twilight distant emissive bloom headroom
+    bool  enableCloudShadows          = true;  // Synchronized procedural cloud shadows across horizon
+    bool  enablePlanetaryCurvature    = false; // Optional planetary horizon drop (OFF by default)
+    float planetaryCurvatureStrength  = 1.00f; // [0.0..3.0] -> k = 1.8e-5 * strength
 };
 
 struct LodTelemetry {

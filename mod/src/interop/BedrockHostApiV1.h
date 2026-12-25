@@ -38,6 +38,26 @@ extern "C" {
 #define BEDROCK_SURFACE_ICE        10u
 #define BEDROCK_SURFACE_WATER      11u
 
+// Biome canopy / dimension flora species IDs (V1 flags[7:4] for 0..13 Overworld; V2 treeKind for 0..17 all dims)
+#define BEDROCK_TREE_NONE              0u
+#define BEDROCK_TREE_PLAINS_SPARSE     1u
+#define BEDROCK_TREE_FOREST_OAK        2u
+#define BEDROCK_TREE_BIRCH             3u
+#define BEDROCK_TREE_DARK_FOREST       4u
+#define BEDROCK_TREE_TAIGA_SPRUCE      5u
+#define BEDROCK_TREE_JUNGLE_EMERGENT   6u
+#define BEDROCK_TREE_SAVANNA_ACACIA    7u
+#define BEDROCK_TREE_CHERRY_GROVE      8u
+#define BEDROCK_TREE_SWAMP_MANGROVE    9u
+#define BEDROCK_TREE_PALE_GARDEN       10u
+#define BEDROCK_TREE_SNOWY_TAIGA       11u
+#define BEDROCK_TREE_OLD_GROWTH_SPRUCE 12u
+#define BEDROCK_TREE_FLOWER_FOREST     13u
+#define BEDROCK_TREE_CRIMSON_FUNGI     14u
+#define BEDROCK_TREE_WARPED_FUNGI      15u
+#define BEDROCK_TREE_BASALT_PILLARS    16u
+#define BEDROCK_TREE_END_CHORUS        17u
+
 // Flag bits for BedrockHostTerrainSampleV1::flags
 #define BEDROCK_SAMPLE_FLAG_VALID      (1u << 0)
 #define BEDROCK_SAMPLE_FLAG_UNDERWATER (1u << 1)

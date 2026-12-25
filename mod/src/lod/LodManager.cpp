@@ -153,25 +153,34 @@ struct TreeBiomeProfile {
 
 constexpr TreeBiomeProfile GetTreeBiomeProfile(uint8_t treeKind) noexcept {
     switch (treeKind) {
-    case 1u:  return { 0.018f, 5u,  7u, 2u, 2u,  96u, 152u,  48u, 114u, 168u,  58u, 15u }; // Plains / Meadow (very sparse)
-    case 2u:  return { 0.340f, 5u,  7u, 3u, 2u,  82u, 146u,  44u, 118u, 162u,  74u, 22u }; // Forest / Flower Forest (oak + birch)
-    case 3u:  return { 0.300f, 5u,  8u, 3u, 2u, 118u, 162u,  76u, 134u, 174u,  88u, 20u }; // Birch Forest
-    case 4u:  return { 0.680f, 6u,  9u, 4u, 3u,  58u, 108u,  36u,  74u, 126u,  46u, 25u }; // Dark Forest (dense overlapping canopy)
-    case 5u:  return { 0.400f, 7u, 12u, 4u, 2u,  68u, 114u,  72u,  84u, 130u,  86u, 20u }; // Taiga / Old Growth Spruce
-    case 6u:  return { 0.640f, 8u, 16u, 5u, 3u,  52u, 166u,  28u,  76u, 186u,  42u, 25u }; // Jungle / Bamboo Jungle
-    case 7u:  return { 0.110f, 5u,  7u, 2u, 3u, 154u, 152u,  52u, 168u, 160u,  62u, 20u }; // Savanna (sparse flat acacia)
-    case 8u:  return { 0.260f, 5u,  8u, 3u, 3u, 244u, 167u, 193u, 250u, 194u, 212u, 35u }; // Cherry Grove (vivid 0xF4A7C1 pink!)
-    case 9u:  return { 0.340f, 5u,  8u, 3u, 3u,  92u, 112u,  54u,  78u,  98u,  48u, 25u }; // Swamp / Mangrove
-    case 10u: return { 0.620f, 6u,  9u, 4u, 3u, 132u, 138u, 120u, 118u, 124u, 110u, 30u }; // Pale Garden (desaturated pale oak)
-    case 11u: return { 0.380f, 7u, 11u, 4u, 2u,  74u, 118u,  84u, 224u, 236u, 244u, 35u }; // Snowy Taiga / Grove (frost-capped spruce)
-    default:  return { 0.0f,   0u,  0u, 0u, 0u,   0u,   0u,   0u,   0u,   0u,   0u,  0u };
+    case BEDROCK_TREE_PLAINS_SPARSE:     return { 0.018f,  5u,  7u, 2u, 2u,  96u, 152u,  48u, 114u, 168u,  58u, 15u }; // Plains / Meadow
+    case BEDROCK_TREE_FOREST_OAK:        return { 0.340f,  5u,  7u, 3u, 2u,  82u, 146u,  44u, 118u, 162u,  74u, 22u }; // Forest (oak + birch)
+    case BEDROCK_TREE_BIRCH:             return { 0.300f,  5u,  8u, 3u, 2u, 118u, 162u,  76u, 134u, 174u,  88u, 20u }; // Birch Forest
+    case BEDROCK_TREE_DARK_FOREST:       return { 0.680f,  6u,  9u, 4u, 3u,  58u, 108u,  36u,  74u, 126u,  46u, 25u }; // Dark Forest
+    case BEDROCK_TREE_TAIGA_SPRUCE:      return { 0.400f,  7u, 12u, 4u, 2u,  68u, 114u,  72u,  84u, 130u,  86u, 20u }; // Taiga (conical spire)
+    case BEDROCK_TREE_JUNGLE_EMERGENT:   return { 0.640f, 10u, 20u, 5u, 3u,  52u, 166u,  28u,  76u, 186u,  42u, 25u }; // Jungle (tall emergent)
+    case BEDROCK_TREE_SAVANNA_ACACIA:    return { 0.120f,  5u,  7u, 2u, 4u, 154u, 152u,  52u, 168u, 160u,  62u, 20u }; // Savanna (wide flat umbrella)
+    case BEDROCK_TREE_CHERRY_GROVE:      return { 0.280f,  5u,  8u, 3u, 3u, 244u, 167u, 193u, 250u, 194u, 212u, 35u }; // Cherry Grove (#F4A7C1 pink!)
+    case BEDROCK_TREE_SWAMP_MANGROVE:    return { 0.360f,  5u,  8u, 4u, 3u,  88u, 110u,  52u,  74u,  96u,  46u, 25u }; // Swamp / Mangrove (weeping crown)
+    case BEDROCK_TREE_PALE_GARDEN:       return { 0.620f,  6u,  9u, 4u, 3u, 132u, 138u, 120u, 118u, 124u, 110u, 30u }; // Pale Garden
+    case BEDROCK_TREE_SNOWY_TAIGA:       return { 0.380f,  7u, 12u, 4u, 2u,  74u, 118u,  84u, 224u, 236u, 244u, 35u }; // Snowy Taiga (frost spire)
+    case BEDROCK_TREE_OLD_GROWTH_SPRUCE: return { 0.480f, 11u, 18u, 5u, 2u,  60u, 104u,  68u,  76u, 120u,  80u, 22u }; // Old Growth Spruce (tall spire)
+    case BEDROCK_TREE_FLOWER_FOREST:     return { 0.280f,  5u,  8u, 3u, 2u,  88u, 154u,  50u, 130u, 172u,  82u, 30u }; // Flower Forest
+    case BEDROCK_TREE_CRIMSON_FUNGI:     return { 0.260f,  6u, 10u, 3u, 3u, 142u,  28u,  34u, 244u, 162u,  66u, 18u }; // Nether Crimson Fungi + Shroomlight
+    case BEDROCK_TREE_WARPED_FUNGI:      return { 0.260f,  6u, 10u, 3u, 3u,  24u, 138u, 130u, 244u, 168u,  70u, 18u }; // Nether Warped Fungi + Shroomlight
+    case BEDROCK_TREE_BASALT_PILLARS:    return { 0.220f,  5u, 12u, 5u, 1u,  72u,  74u,  80u,  58u,  60u,  66u, 30u }; // Nether Basalt Spires
+    case BEDROCK_TREE_END_CHORUS:        return { 0.140f,  5u, 11u, 4u, 1u, 143u, 107u, 168u, 226u, 212u, 236u, 24u }; // End Outer-Island Chorus (#8F6BA8)
+    default:                             return { 0.0f,    0u,  0u, 0u, 0u,   0u,   0u,   0u,   0u,   0u,   0u,  0u };
     }
 }
 
 struct SynthCanopyHit {
-    bool    active = false;
-    int32_t topY   = 0;
-    uint8_t thick  = 2u;
+    bool    active      = false;
+    bool    isEmissive  = false;
+    bool    isFoliage   = true;
+    int32_t topY        = 0;
+    uint8_t thick       = 2u;
+    uint8_t blockLight4 = 0u;
     uint8_t r = 0u, g = 0u, b = 0u;
 };
 
@@ -221,22 +230,39 @@ SynthCanopyHit EvaluateDeterministicCanopy(
 
                 const uint32_t spanH = std::max<uint32_t>(1u, static_cast<uint32_t>(prof.maxH - prof.minH + 1u));
                 const int32_t  treeH = static_cast<int32_t>(prof.minH) + static_cast<int32_t>((h >> 32u) % spanH);
-                const int32_t  domeDrop = (treeKind == 5u || treeKind == 11u) ? ((d2 + 1) / 2) : (d2 / 3);
+                int32_t domeDrop = d2 / 3;
+                if (treeKind == BEDROCK_TREE_TAIGA_SPRUCE || treeKind == BEDROCK_TREE_SNOWY_TAIGA ||
+                    treeKind == BEDROCK_TREE_OLD_GROWTH_SPRUCE) {
+                    domeDrop = (d2 * 3 + 1) / 2; // Sharp pointed conical spruce spire
+                } else if (treeKind == BEDROCK_TREE_SAVANNA_ACACIA) {
+                    domeDrop = (d2 >= 12) ? 1 : 0; // Wide flat umbrella acacia crown
+                } else if (treeKind == BEDROCK_TREE_BASALT_PILLARS || treeKind == BEDROCK_TREE_END_CHORUS) {
+                    domeDrop = d2; // Vertical basalt pillar / chorus stalk
+                }
                 // Quantize canopy top to clean 2-block tiers so neighboring columns merge into large greedy rectangles
                 const int32_t  rawTop   = groundY + std::max(2, treeH - domeDrop);
                 const int32_t  candTop  = (rawTop + 1) & ~1;
                 if (!out.active || candTop > out.topY) {
-                    const bool useAlt = (((h >> 40u) % 100u) < prof.altProbPct) ||
-                                        (treeKind == 11u && d2 <= 1); // Frost peak on snowy spruce
+                    const bool isShroom = (treeKind == BEDROCK_TREE_CRIMSON_FUNGI || treeKind == BEDROCK_TREE_WARPED_FUNGI);
+                    const bool isGlowCap = isShroom && (((h >> 40u) % 100u) < prof.altProbPct) && (d2 <= 2);
+                    const bool useAlt = isGlowCap ||
+                                        (!isShroom && (((h >> 40u) % 100u) < prof.altProbPct)) ||
+                                        (treeKind == BEDROCK_TREE_SNOWY_TAIGA && d2 <= 1) ||
+                                        (treeKind == BEDROCK_TREE_END_CHORUS && d2 == 0 && ((h >> 42u) & 3u) == 0u);
                     const uint8_t br = useAlt ? prof.altR : prof.r;
                     const uint8_t bg = useAlt ? prof.altG : prof.g;
                     const uint8_t bb = useAlt ? prof.altB : prof.b;
-                    out.active = true;
-                    out.topY   = candTop;
-                    out.thick  = prof.thick;
-                    out.r      = applyClusterTint(br, h, 48u);
-                    out.g      = applyClusterTint(bg, h, 52u);
-                    out.b      = applyClusterTint(bb, h, 56u);
+                    out.active      = true;
+                    out.topY        = candTop;
+                    out.thick       = (treeKind == BEDROCK_TREE_BASALT_PILLARS || treeKind == BEDROCK_TREE_END_CHORUS)
+                        ? static_cast<uint8_t>(std::clamp(candTop - groundY, 2, 12))
+                        : prof.thick;
+                    out.isFoliage   = (treeKind != BEDROCK_TREE_BASALT_PILLARS && treeKind != BEDROCK_TREE_END_CHORUS);
+                    out.isEmissive  = isGlowCap;
+                    out.blockLight4 = isGlowCap ? 14u : (isShroom ? 6u : 0u);
+                    out.r           = applyClusterTint(br, h, 48u);
+                    out.g           = applyClusterTint(bg, h, 52u);
+                    out.b           = applyClusterTint(bb, h, 56u);
                 }
             }
         }
@@ -252,16 +278,20 @@ SynthCanopyHit EvaluateDeterministicCanopy(
     if ((h & 0xFFFFu) < static_cast<uint32_t>(macroProb * 65535.0f)) {
         const uint32_t spanH = std::max<uint32_t>(1u, static_cast<uint32_t>(prof.maxH - prof.minH + 1u));
         const int32_t  treeH = static_cast<int32_t>(prof.minH) + static_cast<int32_t>((h >> 24u) % spanH);
-        const bool useAlt = (((h >> 36u) % 100u) < prof.altProbPct);
+        const bool isShroom = (treeKind == BEDROCK_TREE_CRIMSON_FUNGI || treeKind == BEDROCK_TREE_WARPED_FUNGI);
+        const bool useAlt   = (((h >> 36u) % 100u) < prof.altProbPct);
         const uint8_t br = useAlt ? prof.altR : prof.r;
         const uint8_t bg = useAlt ? prof.altG : prof.g;
         const uint8_t bb = useAlt ? prof.altB : prof.b;
-        out.active = true;
-        out.topY   = ((groundY + std::max(3, treeH - 1)) + 1) & ~1;
-        out.thick  = static_cast<uint8_t>(std::min<int32_t>(6, std::max<int32_t>(3, treeH - 2)));
-        out.r      = applyClusterTint(br, h, 44u);
-        out.g      = applyClusterTint(bg, h, 48u);
-        out.b      = applyClusterTint(bb, h, 52u);
+        out.active      = true;
+        out.topY        = ((groundY + std::max(3, treeH - 1)) + 1) & ~1;
+        out.thick       = static_cast<uint8_t>(std::min<int32_t>(6, std::max<int32_t>(3, treeH - 2)));
+        out.isFoliage   = (treeKind != BEDROCK_TREE_BASALT_PILLARS && treeKind != BEDROCK_TREE_END_CHORUS);
+        out.isEmissive  = isShroom && useAlt;
+        out.blockLight4 = (isShroom && useAlt) ? 13u : 0u;
+        out.r           = applyClusterTint(br, h, 44u);
+        out.g           = applyClusterTint(bg, h, 48u);
+        out.b           = applyClusterTint(bb, h, 52u);
     }
     return out;
 }
@@ -365,6 +395,8 @@ void BuildSectionFromHostColumnsV2(
     const SectionKey&          key,
     const BedrockHostColumnV2* cols,
     uint64_t                   worldSeed,
+    bool                       enableGeneratedTrees,
+    bool                       enableDimensionFlora,
     LodSection&                outSec
 ) noexcept {
     outSec = {};
@@ -390,17 +422,20 @@ void BuildSectionFromHostColumnsV2(
             const uint32_t nSpans = std::min<uint32_t>(c.spanCount, BEDROCK_HOST_MAX_SPANS);
             const BedrockHostSpanV2& topSp = c.spans[nSpans - 1u];
 
-            // Deterministic Overworld biome tree canopy (tinted with active pack foliage colormap when available!)
+            // Deterministic Overworld species trees + Nether/End dimension flora (live-toggleable in F9!)
             bool foldedCoarseCanopy = false;
-            if (dimId == 0 && c.treeKind != 0u && key.detailLevel <= 3u &&
-                (topSp.flags & (BEDROCK_SPAN_FLAG_WATER | BEDROCK_SPAN_FLAG_LAVA)) == 0u) {
+            const bool allowOwTree  = (dimId == 0 && enableGeneratedTrees && c.treeKind != 0u && key.detailLevel <= 3u &&
+                                       (topSp.flags & (BEDROCK_SPAN_FLAG_WATER | BEDROCK_SPAN_FLAG_LAVA)) == 0u);
+            const bool allowEndFl   = (dimId == 2 && enableDimensionFlora && c.treeKind == BEDROCK_TREE_END_CHORUS && key.detailLevel <= 2u);
+            if (allowOwTree || allowEndFl) {
                 const int32_t surfY = std::clamp<int32_t>(topSp.yTop, kWorldMinY, 319);
                 const int32_t wx = originX + static_cast<int32_t>(x) * step;
                 const int32_t wz = originZ + static_cast<int32_t>(z) * step;
                 SynthCanopyHit tree = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, surfY, c.treeKind);
                 if (tree.active && tree.topY > surfY + 1) {
-                    // Blend pack biome foliage tint into tree canopy so custom packs (e.g. Autumn Forest) match 1:1!
-                    if (hostApiV2 != nullptr && hostApiV2->QueryBiomeVisualById != nullptr && c.treeKind != 8u && c.treeKind != 10u) {
+                    // Blend pack biome foliage tint into Overworld tree canopy (preserve Cherry/Pale/End hues!)
+                    if (dimId == 0 && hostApiV2 != nullptr && hostApiV2->QueryBiomeVisualById != nullptr &&
+                        c.treeKind != BEDROCK_TREE_CHERRY_GROVE && c.treeKind != BEDROCK_TREE_PALE_GARDEN) {
                         BedrockHostBiomeVisualV2 bv{};
                         if (hostApiV2->QueryBiomeVisualById(c.biomeId, &bv) != 0 && bv.foliageRgb24 != 0u) {
                             const uint8_t fr = static_cast<uint8_t>((bv.foliageRgb24 >> 16u) & 0xFFu);
@@ -412,20 +447,21 @@ void BuildSectionFromHostColumnsV2(
                         }
                     }
                     const int32_t clampedTop = std::min(tree.topY, 319);
-                    if (key.detailLevel >= 2u && nSpans == 1u) {
+                    const uint8_t cFlags = static_cast<uint8_t>(kSpanFlagSolid |
+                        (tree.isFoliage ? kSpanFlagFoliage : 0u) |
+                        (tree.isEmissive ? kSpanFlagEmissive : 0u));
+                    if (dimId == 0 && key.detailLevel >= 2u && nSpans == 1u) {
                         const int32_t skirtBot = std::max(kWorldMinY, std::min(surfY - 14, 50));
                         const int32_t mergedH  = std::max(1, clampedTop - skirtBot + 1);
                         outSec.spans.push_back(ColumnSpan::Make(
-                            clampedTop, static_cast<uint32_t>(mergedH), 15u, 0u,
-                            static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
+                            clampedTop, static_cast<uint32_t>(mergedH), 15u, tree.blockLight4, cFlags,
                             tree.r, tree.g, tree.b, 0u
                         ));
                         foldedCoarseCanopy = true;
                     } else {
                         const uint32_t canopyH = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(tree.thick), 1, clampedTop - surfY));
                         outSec.spans.push_back(ColumnSpan::Make(
-                            clampedTop, canopyH, 15u, 0u,
-                            static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
+                            clampedTop, canopyH, 15u, tree.blockLight4, cFlags,
                             tree.r, tree.g, tree.b, 0u
                         ));
                     }
@@ -435,11 +471,46 @@ void BuildSectionFromHostColumnsV2(
 
             if (!foldedCoarseCanopy) {
                 // Emit host spans TOP-DOWN (c.spans is bottom-to-top)
+                // For Nether dimension flora (Crimson/Warped giant fungi + shroomlight, Basalt pillars),
+                // check cavern headroom between floor and ceiling before sprouting!
+                int32_t netherCeilBot = 128;
+                int32_t netherFloorTop = -1;
+                if (dimId == 1 && enableDimensionFlora && c.treeKind >= BEDROCK_TREE_CRIMSON_FUNGI &&
+                    c.treeKind <= BEDROCK_TREE_BASALT_PILLARS && key.detailLevel <= 2u) {
+                    for (uint32_t ni = 0u; ni < nSpans; ++ni) {
+                        if ((c.spans[ni].flags & BEDROCK_SPAN_FLAG_CEILING) != 0u) {
+                            netherCeilBot = std::min<int32_t>(netherCeilBot, c.spans[ni].yBottom);
+                        } else if ((c.spans[ni].flags & BEDROCK_SPAN_FLAG_LAVA) == 0u && c.spans[ni].yTop >= 32) {
+                            netherFloorTop = std::max<int32_t>(netherFloorTop, c.spans[ni].yTop);
+                        }
+                    }
+                }
+                bool emittedNetherFlora = false;
+
                 for (uint32_t si = nSpans; si > 0u; --si) {
                     const BedrockHostSpanV2& sp = c.spans[si - 1u];
                     const int32_t yTop = std::clamp<int32_t>(sp.yTop, kWorldMinY, 384);
                     const int32_t yBot = std::clamp<int32_t>(sp.yBottom, kWorldMinY, yTop);
                     const uint32_t h   = static_cast<uint32_t>(std::max(1, yTop - yBot + 1));
+
+                    if (!emittedNetherFlora && dimId == 1 && netherFloorTop >= 32 &&
+                        (netherCeilBot - netherFloorTop) >= 9 && yTop == netherFloorTop &&
+                        (sp.flags & (BEDROCK_SPAN_FLAG_CEILING | BEDROCK_SPAN_FLAG_LAVA)) == 0u) {
+                        emittedNetherFlora = true;
+                        const int32_t wx = originX + static_cast<int32_t>(x) * step;
+                        const int32_t wz = originZ + static_cast<int32_t>(z) * step;
+                        const SynthCanopyHit nf = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, netherFloorTop, c.treeKind);
+                        if (nf.active && nf.topY > netherFloorTop + 1 && nf.topY < netherCeilBot - 2) {
+                            const uint8_t nfFlags = static_cast<uint8_t>(kSpanFlagSolid |
+                                (nf.isFoliage ? kSpanFlagFoliage : 0u) |
+                                (nf.isEmissive ? kSpanFlagEmissive : 0u));
+                            const uint32_t nfH = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(nf.thick), 1, nf.topY - netherFloorTop));
+                            outSec.spans.push_back(ColumnSpan::Make(
+                                nf.topY, nfH, 2u, nf.blockLight4, nfFlags, nf.r, nf.g, nf.b, 0u
+                            ));
+                            highestY = std::max(highestY, nf.topY);
+                        }
+                    }
 
                     uint8_t spanFlags = 0u;
                     if ((sp.flags & BEDROCK_SPAN_FLAG_SOLID) != 0u)    spanFlags |= kSpanFlagSolid;
@@ -539,6 +610,7 @@ void BuildSectionFromHostSamples(
     const SectionKey&                 key,
     const BedrockHostTerrainSampleV1* samples,
     uint64_t                          worldSeed,
+    bool                              enableGeneratedTrees,
     LodSection&                       outSec
 ) noexcept {
     outSec = {};
@@ -570,7 +642,7 @@ void BuildSectionFromHostSamples(
             if ((s.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u && surfY < seaY) {
                 // Topmost translucent water column FIRST, seafloor solid span SECOND
                 const int32_t depth = std::clamp(seaY - surfY, 1, 127);
-                const uint8_t wMeta = static_cast<uint8_t>(std::min(127, depth * 4) & kSpanMetaPayloadMask);
+                const uint8_t wMeta = static_cast<uint8_t>(std::min<int32_t>(63, depth * 4) & kSpanMetaPayloadMask);
                 outSec.spans.push_back(ColumnSpan::Make(
                     seaY, static_cast<uint32_t>(depth), 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
                     r, g, b, wMeta
@@ -596,7 +668,7 @@ void BuildSectionFromHostSamples(
                     ? kWorldMinY
                     : std::max(kWorldMinY, std::min(surfY - 14, seaY - 12));
 
-                if (treeKind != 0u && (s.flags & BEDROCK_SAMPLE_FLAG_FLAT) == 0u && maxSlope <= (3 * step)) {
+                if (enableGeneratedTrees && treeKind != 0u && (s.flags & BEDROCK_SAMPLE_FLAG_FLAT) == 0u && maxSlope <= (3 * step)) {
                     const int32_t wx = originX + static_cast<int32_t>(x) * step;
                     const int32_t wz = originZ + static_cast<int32_t>(z) * step;
                     const SynthCanopyHit tree = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, surfY, treeKind);
@@ -671,6 +743,10 @@ bool GenerateHostSectionForKey(
     const int32_t originX = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
     const int32_t originZ = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
 
+    const auto cfg = core::SettingsManager::Instance().Snapshot();
+    const bool enTrees = cfg.enableGeneratedTrees;
+    const bool enDimFl = cfg.enableDimensionFlora;
+
     if (const BedrockHostApiV2* apiV2 = QueryHostApiV2(); apiV2 != nullptr && apiV2->SampleColumnGridV2 != nullptr) {
         // Exact 3D prepareHeights / getHeights for DL0 (4x4=16 chunks -> 100% 1:1 seam parity!),
         // ALL Nether & End rings (stack-only, fast!), and Desktop DL1..DL3 (8x8=64 sparse chunks!).
@@ -691,7 +767,7 @@ bool GenerateHostSectionForKey(
         if (apiV2->SampleColumnGridV2(dimId, originX, originZ, stepBlocks, coarseDim, quality, tlsCoarseCols.data()) != 0) {
             if (tlsFullCols.size() != kSectionColumns) tlsFullCols.resize(kSectionColumns);
             ExpandCoarseColumnsV2To64x64(tlsCoarseCols.data(), coarseDim, dimId, tlsFullCols.data());
-            BuildSectionFromHostColumnsV2(apiV2, dimId, key, tlsFullCols.data(), worldSeed, outSec);
+            BuildSectionFromHostColumnsV2(apiV2, dimId, key, tlsFullCols.data(), worldSeed, enTrees, enDimFl, outSec);
             return !outSec.Empty();
         }
     }
@@ -706,7 +782,7 @@ bool GenerateHostSectionForKey(
     }
     if (full64.size() != kSectionColumns) full64.resize(kSectionColumns);
     ExpandCoarseSamplesTo64x64(coarseBuf.data(), coarseDim, full64.data());
-    BuildSectionFromHostSamples(key, full64.data(), worldSeed, outSec);
+    BuildSectionFromHostSamples(key, full64.data(), worldSeed, enTrees, outSec);
     return !outSec.Empty();
 }
 
@@ -1683,6 +1759,7 @@ void LodManager::WorkerLoop() {
         up.quads.insert(up.quads.end(), mesh.opaqueQuads.begin(), mesh.opaqueQuads.end());
         up.quads.insert(up.quads.end(), mesh.waterQuads.begin(), mesh.waterQuads.end());
         std::memcpy(up.maxHeightMap, mesh.maxHeightMap, sizeof(up.maxHeightMap));
+        std::memcpy(up.topColorMap, mesh.topColorMap, sizeof(up.topColorMap));
 
         {
             std::lock_guard<std::mutex> slk(mStateMutex);
@@ -1806,6 +1883,7 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
             up.quads.insert(up.quads.end(), mesh.opaqueQuads.begin(), mesh.opaqueQuads.end());
             up.quads.insert(up.quads.end(), mesh.waterQuads.begin(), mesh.waterQuads.end());
             std::memcpy(up.maxHeightMap, mesh.maxHeightMap, sizeof(up.maxHeightMap));
+        std::memcpy(up.topColorMap, mesh.topColorMap, sizeof(up.topColorMap));
 
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
@@ -1880,7 +1958,7 @@ void LodManager::LivePatchLoop() {
                             const int32_t wTop = std::clamp<int32_t>(col.waterTopY, kWorldMinY, 384);
                             const int32_t wBot = std::clamp<int32_t>(col.waterBottomY, kWorldMinY, wTop);
                             const uint32_t wH  = static_cast<uint32_t>(std::max(1, wTop - wBot + 1));
-                            const uint8_t  wMeta = static_cast<uint8_t>(std::min<uint32_t>(wH, 127u) & kSpanMetaPayloadMask);
+                            const uint8_t  wMeta = static_cast<uint8_t>(std::min<uint32_t>(wH * 4u, 63u) & kSpanMetaPayloadMask);
                             // Decode 4-bit biome water tint index packed in reserved (0 = default Bedrock blue; zero ABI change!)
                             static constexpr uint8_t kWaterTintTable[12][3] = {
                                 {  45u, 115u, 210u }, // 0: default / river / forest / plains

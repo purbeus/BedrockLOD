@@ -26,6 +26,7 @@ struct ReadySectionUpload {
     SectionKey           key{};
     std::vector<LodQuad> quads;
     uint16_t             maxHeightMap[kSectionColumns]{};
+    uint32_t             topColorMap[kSectionColumns]{};
     uint8_t              retryCount = 0u;
 };
 

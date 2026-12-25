@@ -38,7 +38,15 @@ typedef struct BedrockLodUiApiV1 {
     int  (*SliderFloat)(const char* label, float* v, float vMin, float vMax, const char* fmt);
     int  (*Combo)(const char* label, int* currentItem, const char* const* items, int itemsCount);
     int  (*Button)(const char* label);
+    int  (*CollapsingHeader)(const char* label); // Guarded by structSize
 } BedrockLodUiApiV1;
+
+// Bitflags for BedrockLodFrameInputV1::visualFlags
+#define BEDROCK_LOD_VFLAG_CLOUD_SHADOWS       (1u << 0)
+#define BEDROCK_LOD_VFLAG_DITHER_TRACER       (1u << 1)
+#define BEDROCK_LOD_VFLAG_PHYSICAL_ATMOSPHERE (1u << 2)
+#define BEDROCK_LOD_VFLAG_VALLEY_MIST         (1u << 3)
+#define BEDROCK_LOD_VFLAG_ALPENGLOW           (1u << 4)
 
 typedef struct BedrockLodFrameInputV1 {
     uint32_t structSize;
@@ -70,6 +78,16 @@ typedef struct BedrockLodFrameInputV1 {
     uint32_t frameIndex;
     float    frameTimeSec;
     uint32_t bypassToNativeVv;
+
+    // Extended atmosphere & cloud synchronization (guarded by structSize)
+    float    cloudWindOffsetX;
+    float    cloudWindOffsetZ;
+    float    cloudScale;
+    float    cloudCoverage;
+    float    cloudShadowStrength;
+    float    animTimeSec;
+    float    biomeHumidity;
+    uint32_t visualFlags;              // BEDROCK_LOD_VFLAG_*
 } BedrockLodFrameInputV1;
 
 typedef struct BedrockLodRenderContextV1 {
@@ -96,6 +114,18 @@ typedef struct BedrockLodOutputsV1 {
     float           fogColor[3];
     float           fogDensity;
     uint32_t        hasValidOutput;
+
+    // Extended world-space clipmap & Tier-1 shadow exports for VibrantPT water reflections,
+    // distant shadows on native chunks, and volumetric LOD godrays (guarded by structSize).
+    // All 3 textures are left in PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE after RecordLodPasses.
+    ID3D12Resource* heightClipmapTex;    // 512x512 R16_UNORM
+    ID3D12Resource* colorClipmapTex;     // 512x512 R8G8B8A8_UNORM (RGB=top surface, A=hint)
+    ID3D12Resource* distantShadowMapTex; // R16_TYPELESS / D16_UNORM
+    float           clipOriginX;
+    float           clipOriginZ;
+    float           clipSizeBlocks;
+    float           shadowRadiusBlocks;
+    float           sunViewProj[16];     // Row-major camera-relative world -> ortho shadow NDC
 } BedrockLodOutputsV1;
 
 // Flags for BedrockLodLiveColV1::solidFlags

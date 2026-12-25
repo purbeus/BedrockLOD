@@ -108,6 +108,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
     out.opaqueQuads.clear();
     out.waterQuads.clear();
     std::memcpy(out.maxHeightMap, sec.maxHeightMap, sizeof(out.maxHeightMap));
+    std::memset(out.topColorMap, 0, sizeof(out.topColorMap));
     if (sec.Empty()) return;
 
     out.opaqueQuads.reserve(sec.spans.size() * 2u);
@@ -191,9 +192,23 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                 if (isWater && !placedTopWater) {
                     placedTopWater = true;
                     watGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 255u };
+                    if (out.topColorMap[col] == 0u) {
+                        out.topColorMap[col] = static_cast<uint32_t>(sp.R()) |
+                                               (static_cast<uint32_t>(sp.G()) << 8u) |
+                                               (static_cast<uint32_t>(sp.B()) << 16u) |
+                                               (0xFFu << 24u); // 0xFF alpha = water surface hint
+                    }
                 } else if (!isWater && !placedTopSolid) {
                     placedTopSolid = true;
                     topGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), macroAo };
+                    if (out.topColorMap[col] == 0u && (sp.Meta() & kSpanMetaNetherCeiling) == 0u) {
+                        const uint32_t aHint = ((sp.Flags() & kSpanFlagEmissive) != 0u) ? 0xC0u
+                                             : (((sp.Flags() & kSpanFlagFoliage) != 0u) ? 0x80u : 0x40u);
+                        out.topColorMap[col] = static_cast<uint32_t>(sp.R()) |
+                                               (static_cast<uint32_t>(sp.G()) << 8u) |
+                                               (static_cast<uint32_t>(sp.B()) << 16u) |
+                                               (aHint << 24u);
+                    }
                 } else {
                     // Secondary overhang / ground beneath airship / cavern ceiling / seafloor top face
                     auto& dst = isWater ? out.waterQuads : out.opaqueQuads;

@@ -62,6 +62,9 @@ void Mul4x4RowMajor(const float a[16], const float b[16], float out[16]) noexcep
     }
 }
 
+constexpr D3D12_RESOURCE_STATES kSharedSrvState =
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
 struct alignas(16) LodCompCBData {
     float    compParams[4];
     float    fogColor[4];
@@ -242,7 +245,7 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
     D3D12_HEAP_PROPERTIES upHp{}; upHp.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC cbd{};
     cbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    cbd.Width = kFrameSlots * 512ull; cbd.Height = 1u; cbd.DepthOrArraySize = 1u; cbd.MipLevels = 1u;
+    cbd.Width = kFrameSlots * 1024ull; cbd.Height = 1u; cbd.DepthOrArraySize = 1u; cbd.MipLevels = 1u;
     cbd.SampleDesc.Count = 1u; cbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     if (FAILED(device->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &cbd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&mCbUpload)))) {
         return false;
@@ -322,9 +325,15 @@ bool HorizonRenderer::ReallocateForTier(ID3D12Device* device, bool lowVram) noex
         mHeightClipUpload->Unmap(0u, nullptr);
         mMappedHeightClip = nullptr;
     }
+    if (mColorClipUpload && mMappedColorClip) {
+        mColorClipUpload->Unmap(0u, nullptr);
+        mMappedColorClip = nullptr;
+    }
     mShadowMap.Reset();
     mHeightClipTex.Reset();
     mHeightClipUpload.Reset();
+    mColorClipTex.Reset();
+    mColorClipUpload.Reset();
     if (!EnsureShadowAndClipmap(device, lowVram)) {
         core::LogError("[HorizonRenderer] ReallocateForTier: EnsureShadowAndClipmap failed!");
         mInitialized = false;
@@ -364,7 +373,7 @@ bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram)
     sd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     D3D12_CLEAR_VALUE sClr{}; sClr.Format = DXGI_FORMAT_D16_UNORM; sClr.DepthStencil.Depth = 1.0f;
     if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &sd,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &sClr, IID_PPV_ARGS(&mShadowMap)))) {
+            kSharedSrvState, &sClr, IID_PPV_ARGS(&mShadowMap)))) {
         return false;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE shadDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -373,7 +382,7 @@ bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram)
     dsvD.Format = DXGI_FORMAT_D16_UNORM; dsvD.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
     device->CreateDepthStencilView(mShadowMap.Get(), &dsvD, shadDsv);
 
-    // Tier 2: 512x512 R16_UNORM Heightfield Clipmap (0.5 MB texture + kFrameSlots-ringed upload buffer)
+    // Tier 2: 512x512 R16_UNORM Heightfield Clipmap (0.5 MB GPU VRAM) + 512x512 RGBA8_UNORM Top-Color Clipmap (1.0 MB GPU VRAM)
     D3D12_RESOURCE_DESC hd{};
     hd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     hd.Width = kHeightClipDim; hd.Height = kHeightClipDim;
@@ -381,7 +390,14 @@ bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram)
     hd.Format = DXGI_FORMAT_R16_UNORM;
     hd.SampleDesc.Count = 1u;
     if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &hd,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&mHeightClipTex)))) {
+            kSharedSrvState, nullptr, IID_PPV_ARGS(&mHeightClipTex)))) {
+        return false;
+    }
+
+    D3D12_RESOURCE_DESC cd = hd;
+    cd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &cd,
+            kSharedSrvState, nullptr, IID_PPV_ARGS(&mColorClipTex)))) {
         return false;
     }
 
@@ -398,7 +414,16 @@ bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram)
     const D3D12_RANGE emptyR{ 0u, 0u };
     if (FAILED(mHeightClipUpload->Map(0u, &emptyR, reinterpret_cast<void**>(&mMappedHeightClip)))) return false;
 
+    D3D12_RESOURCE_DESC cud = hud;
+    cud.Width = static_cast<uint64_t>(kFrameSlots) * static_cast<uint64_t>(kHeightClipDim) * kHeightClipDim * 4ull;
+    if (FAILED(device->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &cud,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&mColorClipUpload)))) {
+        return false;
+    }
+    if (FAILED(mColorClipUpload->Map(0u, &emptyR, reinterpret_cast<void**>(&mMappedColorClip)))) return false;
+
     mHeightClipCpu.assign(static_cast<size_t>(kHeightClipDim) * kHeightClipDim, 0u);
+    mColorClipCpu.assign(static_cast<size_t>(kHeightClipDim) * kHeightClipDim, 0u);
     mShadowDirty.store(true, std::memory_order_release);
     mHeightClipDirty = true;
     return true;
@@ -472,9 +497,11 @@ void HorizonRenderer::Shutdown(bool processTerminating) noexcept {
     DrainQueueIdle();
     if (mCbUpload && mMappedCb) { mCbUpload->Unmap(0u, nullptr); mMappedCb = nullptr; }
     if (mHeightClipUpload && mMappedHeightClip) { mHeightClipUpload->Unmap(0u, nullptr); mMappedHeightClip = nullptr; }
+    if (mColorClipUpload && mMappedColorClip) { mColorClipUpload->Unmap(0u, nullptr); mMappedColorClip = nullptr; }
     mArena.Shutdown();
     mLodColor.Reset(); mLodLinearDepth.Reset(); mLodReverseZ.Reset();
     mShadowMap.Reset(); mHeightClipTex.Reset(); mHeightClipUpload.Reset();
+    mColorClipTex.Reset(); mColorClipUpload.Reset();
     mCbUpload.Reset(); mSrvHeap.Reset(); mRtvHeap.Reset(); mDsvHeap.Reset();
     mTerrainPso.Reset(); mShadowPso.Reset(); mCompPso.Reset();
     mGfxRootSig.Reset(); mCompRootSig.Reset();
@@ -487,6 +514,7 @@ void HorizonRenderer::OnWorldReset(int32_t newDimId) noexcept {
         std::lock_guard<std::mutex> lock(mMutex);
         // Defer mArena.ClearAllSections() to RecordLodPasses after DrainQueueIdle() so in-flight GPU draws never race!
         std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
+        std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
         mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
         mShadowDirty.store(true, std::memory_order_release);
         mHeightClipDirty = true;
@@ -504,10 +532,25 @@ void HorizonRenderer::UpdateFrameInput(const BedrockLodFrameInputV1& input) noex
     for (int i = 0; i < 16; ++i) {
         if (!std::isfinite(input.viewMatrix[i])) return;
     }
-    BedrockLodFrameInputV1 clean = input;
+    BedrockLodFrameInputV1 clean{};
+    const size_t copyBytes = std::min<size_t>(
+        (input.structSize > 0u) ? static_cast<size_t>(input.structSize) : sizeof(BedrockLodFrameInputV1),
+        sizeof(BedrockLodFrameInputV1)
+    );
+    std::memcpy(&clean, &input, copyBytes);
+    clean.structSize = sizeof(BedrockLodFrameInputV1);
     auto sanitizeFloat = [](float v, float fallback) noexcept -> float {
         return std::isfinite(v) ? v : fallback;
     };
+    const bool hasExtEnv = (copyBytes >= sizeof(BedrockLodFrameInputV1));
+    clean.cloudWindOffsetX    = hasExtEnv ? sanitizeFloat(clean.cloudWindOffsetX, 0.0f) : 0.0f;
+    clean.cloudWindOffsetZ    = hasExtEnv ? sanitizeFloat(clean.cloudWindOffsetZ, 0.0f) : 0.0f;
+    clean.cloudScale          = hasExtEnv ? std::clamp(sanitizeFloat(clean.cloudScale, 1.0f), 0.1f, 8.0f) : 1.0f;
+    clean.cloudCoverage       = hasExtEnv ? std::clamp(sanitizeFloat(clean.cloudCoverage, 0.42f), 0.0f, 1.0f) : 0.42f;
+    clean.cloudShadowStrength = hasExtEnv ? std::clamp(sanitizeFloat(clean.cloudShadowStrength, 0.65f), 0.0f, 1.0f) : 0.65f;
+    clean.animTimeSec         = hasExtEnv ? sanitizeFloat(clean.animTimeSec, clean.frameTimeSec) : sanitizeFloat(clean.frameTimeSec, 0.0f);
+    clean.biomeHumidity       = hasExtEnv ? std::clamp(sanitizeFloat(clean.biomeHumidity, 0.5f), 0.0f, 1.0f) : 0.5f;
+    clean.visualFlags         = hasExtEnv ? clean.visualFlags : BEDROCK_LOD_VFLAG_CLOUD_SHADOWS;
     clean.detectedNativeRenderDistBlocks = sanitizeFloat(clean.detectedNativeRenderDistBlocks, 256.0f);
     clean.nearPlane      = sanitizeFloat(clean.nearPlane, 0.05f);
     clean.farPlane       = sanitizeFloat(clean.farPlane, 4096.0f);
@@ -637,8 +680,13 @@ void HorizonRenderer::BuildTexelSnappedSunVP(
     out16[15] = 1.0f;
 }
 
-void HorizonRenderer::SplatSectionHeightmap(const lod::SectionKey& key, const uint16_t maxH[lod::kSectionColumns]) noexcept {
+void HorizonRenderer::SplatSectionHeightmap(
+    const lod::SectionKey& key,
+    const uint16_t         maxH[lod::kSectionColumns],
+    const uint32_t         topCol[lod::kSectionColumns]
+) noexcept {
     if (mHeightClipCpu.size() != static_cast<size_t>(kHeightClipDim) * kHeightClipDim) return;
+    const bool hasColor = (mColorClipCpu.size() == mHeightClipCpu.size());
     const float step = static_cast<float>(1u << key.detailLevel);
     const float ox   = static_cast<float>(key.secX * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel));
     const float oz   = static_cast<float>(key.secZ * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel));
@@ -650,12 +698,19 @@ void HorizonRenderer::SplatSectionHeightmap(const lod::SectionKey& key, const ui
         for (uint32_t x = 0u; x < lod::kSectionGridDim; x += 2u) {
             const int tx = static_cast<int>((ox + static_cast<float>(x) * step - mClipOriginX) * invClip);
             if (tx < 0 || tx >= static_cast<int>(kHeightClipDim)) continue;
-            const uint16_t hBiased = maxH[z * lod::kSectionGridDim + x];
+            const uint32_t colIdx  = z * lod::kSectionGridDim + x;
+            const uint16_t hBiased = maxH[colIdx];
             const uint16_t unorm16 = static_cast<uint16_t>(std::min<uint32_t>(65535u, static_cast<uint32_t>(hBiased) * 64u));
             const size_t idx = static_cast<size_t>(ty) * kHeightClipDim + static_cast<size_t>(tx);
             if (unorm16 > mHeightClipCpu[idx]) {
                 mHeightClipCpu[idx] = unorm16;
-                mHeightClipDirty    = true;
+                if (hasColor && topCol[colIdx] != 0u) {
+                    mColorClipCpu[idx] = topCol[colIdx];
+                }
+                mHeightClipDirty = true;
+            } else if (hasColor && mColorClipCpu[idx] == 0u && topCol[colIdx] != 0u) {
+                mColorClipCpu[idx] = topCol[colIdx];
+                mHeightClipDirty   = true;
             }
         }
     }
@@ -663,13 +718,24 @@ void HorizonRenderer::SplatSectionHeightmap(const lod::SectionKey& key, const ui
 
 bool HorizonRenderer::UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept {
     if (!mHeightClipDirty || !mHeightClipTex || !mHeightClipUpload || mMappedHeightClip == nullptr) return false;
-    const size_t   bytes = mHeightClipCpu.size() * sizeof(uint16_t);
-    const uint64_t slot  = mFrameCounter % kFrameSlots;
-    const uint64_t sliceOff = slot * static_cast<uint64_t>(bytes);
-    std::memcpy(mMappedHeightClip + sliceOff, mHeightClipCpu.data(), bytes);
+    const size_t   hBytes = mHeightClipCpu.size() * sizeof(uint16_t);
+    const uint64_t slot   = mFrameCounter % kFrameSlots;
+    const uint64_t hOff   = slot * static_cast<uint64_t>(hBytes);
+    std::memcpy(mMappedHeightClip + hOff, mHeightClipCpu.data(), hBytes);
 
-    D3D12_RESOURCE_BARRIER pre = MakeBarrier(mHeightClipTex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    cmdList->ResourceBarrier(1u, &pre);
+    const bool doColor = (mColorClipTex && mColorClipUpload && mMappedColorClip != nullptr &&
+                          mColorClipCpu.size() == mHeightClipCpu.size());
+    const size_t   cBytes = mColorClipCpu.size() * sizeof(uint32_t);
+    const uint64_t cOff   = slot * static_cast<uint64_t>(cBytes);
+    if (doColor) {
+        std::memcpy(mMappedColorClip + cOff, mColorClipCpu.data(), cBytes);
+    }
+
+    D3D12_RESOURCE_BARRIER pre[2]{};
+    uint32_t nBar = 0u;
+    pre[nBar++] = MakeBarrier(mHeightClipTex.Get(), kSharedSrvState, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (doColor) pre[nBar++] = MakeBarrier(mColorClipTex.Get(), kSharedSrvState, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->ResourceBarrier(nBar, pre);
 
     D3D12_TEXTURE_COPY_LOCATION dst{};
     dst.pResource        = mHeightClipTex.Get();
@@ -679,17 +745,30 @@ bool HorizonRenderer::UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdL
     D3D12_TEXTURE_COPY_LOCATION src{};
     src.pResource = mHeightClipUpload.Get();
     src.Type      = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint.Offset             = sliceOff;
+    src.PlacedFootprint.Offset             = hOff;
     src.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R16_UNORM;
     src.PlacedFootprint.Footprint.Width    = kHeightClipDim;
     src.PlacedFootprint.Footprint.Height   = kHeightClipDim;
     src.PlacedFootprint.Footprint.Depth    = 1u;
-    src.PlacedFootprint.Footprint.RowPitch = kHeightClipDim * 2u; // 1024 B (256-byte aligned!)
-
+    src.PlacedFootprint.Footprint.RowPitch = kHeightClipDim * 2u; // 1024 B (256-byte aligned)
     cmdList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
 
-    D3D12_RESOURCE_BARRIER post = MakeBarrier(mHeightClipTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    cmdList->ResourceBarrier(1u, &post);
+    if (doColor) {
+        D3D12_TEXTURE_COPY_LOCATION cdst = dst;
+        cdst.pResource = mColorClipTex.Get();
+        D3D12_TEXTURE_COPY_LOCATION csrc = src;
+        csrc.pResource                          = mColorClipUpload.Get();
+        csrc.PlacedFootprint.Offset             = cOff;
+        csrc.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
+        csrc.PlacedFootprint.Footprint.RowPitch = kHeightClipDim * 4u; // 2048 B (256-byte aligned)
+        cmdList->CopyTextureRegion(&cdst, 0u, 0u, 0u, &csrc, nullptr);
+    }
+
+    D3D12_RESOURCE_BARRIER post[2]{};
+    uint32_t nPost = 0u;
+    post[nPost++] = MakeBarrier(mHeightClipTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kSharedSrvState);
+    if (doColor) post[nPost++] = MakeBarrier(mColorClipTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kSharedSrvState);
+    cmdList->ResourceBarrier(nPost, post);
     mHeightClipDirty = false;
     return true;
 }
@@ -751,6 +830,7 @@ bool HorizonRenderer::RecordLodPasses(
         mClipOriginX = std::floor((mFrameIn.cameraPos[0] - mClipSizeBlocks * 0.5f) / 64.0f) * 64.0f;
         mClipOriginZ = std::floor((mFrameIn.cameraPos[2] - mClipSizeBlocks * 0.5f) / 64.0f) * 64.0f;
         std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
+        std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
         mHeightClipDirty = true;
     }
 
@@ -762,6 +842,7 @@ bool HorizonRenderer::RecordLodPasses(
         mArena.ClearAllSections();
         lod::LodManager::Instance().ClearResidentGpuKeys();
         std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
+        std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
         mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
         mShadowDirty.store(true, std::memory_order_release);
         mHeightClipDirty  = true;
@@ -795,7 +876,7 @@ bool HorizonRenderer::RecordLodPasses(
         if (mArena.UploadSection(cmdList, up.key, up.quads, mFrameCounter, evictCtx)) {
             recordedGpuWork = true;
             lod::LodManager::Instance().NotifySectionUploaded(up.key);
-            SplatSectionHeightmap(up.key, up.maxHeightMap);
+            SplatSectionHeightmap(up.key, up.maxHeightMap, up.topColorMap);
             const float ox = static_cast<float>(up.key.secX * (64 << up.key.detailLevel));
             const float oz = static_cast<float>(up.key.secZ * (64 << up.key.detailLevel));
             if (std::hypot(ox - mFrameIn.cameraPos[0], oz - mFrameIn.cameraPos[2]) < mShadowRadius + 256.0f) {
@@ -1044,7 +1125,32 @@ bool HorizonRenderer::RecordLodPasses(
     cb.flagsAndDim[2]   = ctx.outputWidth;
     cb.flagsAndDim[3]   = ctx.outputHeight;
 
-    const uint64_t cbOff = static_cast<uint64_t>(slot) * 512ull;
+    const bool effectiveCloudShadows = cfg.enableCloudShadows &&
+        (!vibrantPtInterop || ((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_CLOUD_SHADOWS) != 0u));
+    const float animSec = (mFrameIn.animTimeSec > 0.0f) ? mFrameIn.animTimeSec : (static_cast<float>(mFrameCounter & 0xFFFFFu) * (1.0f / 60.0f));
+    const float curvCoeff = cfg.enablePlanetaryCurvature ? (1.8e-5f * cfg.planetaryCurvatureStrength) : 0.0f;
+    cb.cloudParams[0]   = mFrameIn.cloudWindOffsetX;
+    cb.cloudParams[1]   = mFrameIn.cloudWindOffsetZ;
+    cb.cloudParams[2]   = (mFrameIn.cloudScale > 0.05f) ? mFrameIn.cloudScale : 1.0f;
+    cb.cloudParams[3]   = std::clamp(mFrameIn.cloudCoverage, 0.0f, 1.0f);
+    cb.visualParamsA[0] = animSec;
+    cb.visualParamsA[1] = effectiveCloudShadows ? std::clamp(mFrameIn.cloudShadowStrength, 0.0f, 1.0f) : 0.0f;
+    cb.visualParamsA[2] = curvCoeff;
+    cb.visualParamsA[3] = std::clamp(mFrameIn.biomeHumidity, 0.0f, 1.0f);
+    cb.visualFlags[0]   =
+        (cfg.enableLodWaterRipples         ? (1u << 0) : 0u) |
+        (cfg.enableLodWaterDepthAbsorption ? (1u << 1) : 0u) |
+        (cfg.enableProceduralFlora         ? (1u << 2) : 0u) |
+        (cfg.enableMicroSurfaceDetail      ? (1u << 3) : 0u) |
+        (cfg.enableDistantEmissiveGlow     ? (1u << 4) : 0u) |
+        (effectiveCloudShadows             ? (1u << 5) : 0u) |
+        (cfg.enablePlanetaryCurvature      ? (1u << 6) : 0u) |
+        (((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_DITHER_TRACER) != 0u) ? (1u << 7) : 0u);
+    cb.visualFlags[1]   = 0u;
+    cb.visualFlags[2]   = 0u;
+    cb.visualFlags[3]   = 0u;
+
+    const uint64_t cbOff = static_cast<uint64_t>(slot) * 1024ull;
     std::memcpy(mMappedCb + cbOff, &cb, sizeof(cb));
     const D3D12_GPU_VIRTUAL_ADDRESS cbVa = mCbUpload->GetGPUVirtualAddress() + cbOff;
 
@@ -1084,7 +1190,7 @@ bool HorizonRenderer::RecordLodPasses(
     if (needShadowUpdate) {
         LARGE_INTEGER sT0{}, sT1{};
         QueryPerformanceCounter(&sT0);
-        D3D12_RESOURCE_BARRIER bToDsv = MakeBarrier(mShadowMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        D3D12_RESOURCE_BARRIER bToDsv = MakeBarrier(mShadowMap.Get(), kSharedSrvState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         cmdList->ResourceBarrier(1u, &bToDsv);
 
         D3D12_CPU_DESCRIPTOR_HANDLE shadDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -1114,7 +1220,7 @@ bool HorizonRenderer::RecordLodPasses(
             ++shadowDraws;
         }
 
-        D3D12_RESOURCE_BARRIER bToSrv = MakeBarrier(mShadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_BARRIER bToSrv = MakeBarrier(mShadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, kSharedSrvState);
         cmdList->ResourceBarrier(1u, &bToSrv);
         QueryPerformanceCounter(&sT1);
         if (qpcFreq.QuadPart > 0) shadowCpuMs = static_cast<double>(sT1.QuadPart - sT0.QuadPart) * 1000.0 / static_cast<double>(qpcFreq.QuadPart);
@@ -1182,8 +1288,16 @@ bool HorizonRenderer::RecordLodPasses(
     out.fogColor[0]      = mFrameIn.fogColor[0] * expScale;
     out.fogColor[1]      = mFrameIn.fogColor[1] * expScale;
     out.fogColor[2]      = mFrameIn.fogColor[2] * expScale;
-    out.fogDensity       = std::clamp(2.65f / std::max(targetLodBlocks, 512.0f), 0.00035f, 0.00150f) * cfg.fogDensityScale;
-    out.hasValidOutput   = !drawList.empty() ? 1u : 0u;
+    out.fogDensity          = std::clamp(2.65f / std::max(targetLodBlocks, 512.0f), 0.00035f, 0.00150f) * cfg.fogDensityScale;
+    out.hasValidOutput      = !drawList.empty() ? 1u : 0u;
+    out.heightClipmapTex    = mHeightClipTex.Get();
+    out.colorClipmapTex     = mColorClipTex.Get();
+    out.distantShadowMapTex = (cfg.enableDistantShadows && mFrameIn.dimensionId == 0) ? mShadowMap.Get() : nullptr;
+    out.clipOriginX         = mClipOriginX;
+    out.clipOriginZ         = mClipOriginZ;
+    out.clipSizeBlocks      = mClipSizeBlocks;
+    out.shadowRadiusBlocks  = mShadowRadius;
+    std::memcpy(out.sunViewProj, mCachedSunVP, sizeof(out.sunViewProj));
 
     LARGE_INTEGER tCpu1{};
     QueryPerformanceCounter(&tCpu1);
@@ -1196,7 +1310,7 @@ bool HorizonRenderer::RecordLodPasses(
     auto tel = core::SettingsManager::Instance().Telemetry();
     tel.vramTier              = isLowTier ? 1u : 0u;
     const uint64_t rtBytes    = static_cast<uint64_t>(ctx.outputWidth) * ctx.outputHeight * (mColorFmt == DXGI_FORMAT_R11G11B10_FLOAT ? 12ull : 16ull);
-    const uint64_t shadBytes  = static_cast<uint64_t>(mShadowMapRes) * mShadowMapRes * 2ull + 512ull * 512ull * 2ull;
+    const uint64_t shadBytes  = static_cast<uint64_t>(mShadowMapRes) * mShadowMapRes * 2ull + 512ull * 512ull * 6ull;
     tel.lodVramUsedMb         = static_cast<uint32_t>((mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024ull * 1024ull));
     tel.lodVramCapMb          = isLowTier ? 128u : 384u;
     if (dxgiBudg > 0u) { tel.dxgiLocalUsedMb = dxgiUsed; tel.dxgiLocalBudgetMb = dxgiBudg; }
@@ -1277,7 +1391,7 @@ void HorizonRenderer::RecordStandaloneComposite(
     ccb.sizes[2]      = mFrameIn.depthInverted;
     std::memcpy(&ccb.sizes[3], &mFrameIn.farPlane, sizeof(uint32_t));
 
-    const uint64_t cbOff = static_cast<uint64_t>(slot) * 512ull + 256ull;
+    const uint64_t cbOff = static_cast<uint64_t>(slot) * 1024ull + 512ull;
     std::memcpy(mMappedCb + cbOff, &ccb, sizeof(ccb));
 
     D3D12_CPU_DESCRIPTOR_HANDLE baseC = mSrvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -1453,6 +1567,36 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     if (ui->Checkbox("4 GB Laptop Simulation Mode (RTX 3050 Tier)", &sim4)) {
         s.simulate4GbLaptopMode = (sim4 != 0);
         changed = true;
+    }
+
+    const bool hasCollapse = (ui->structSize >= sizeof(BedrockLodUiApiV1)) && (ui->CollapsingHeader != nullptr);
+    const bool showVisAtmo = hasCollapse ? (ui->CollapsingHeader("Visuals & Atmosphere") != 0) : true;
+    if (!hasCollapse) {
+        ui->Separator();
+        ui->TextColored(0.55f, 0.85f, 1.0f, 1.0f, "Visuals & Atmosphere");
+    }
+    if (showVisAtmo) {
+        int wr = s.enableLodWaterRipples ? 1 : 0;
+        if (ui->Checkbox("Animated LOD Water Ripples", &wr)) { s.enableLodWaterRipples = (wr != 0); changed = true; }
+        int wd = s.enableLodWaterDepthAbsorption ? 1 : 0;
+        if (ui->Checkbox("Water Depth Absorption & Shoreline Sparkle", &wd)) { s.enableLodWaterDepthAbsorption = (wd != 0); changed = true; }
+        int pf = s.enableProceduralFlora ? 1 : 0;
+        if (ui->Checkbox("Procedural Grass Sheen & Biome Wildflowers", &pf)) { s.enableProceduralFlora = (pf != 0); changed = true; }
+        int md = s.enableMicroSurfaceDetail ? 1 : 0;
+        if (ui->Checkbox("Micro Surface Detail (Strata, Sand, Snow, Canopy)", &md)) { s.enableMicroSurfaceDetail = (md != 0); changed = true; }
+        int gt = s.enableGeneratedTrees ? 1 : 0;
+        if (ui->Checkbox("Species-Accurate Generated Trees (Overworld)", &gt)) { s.enableGeneratedTrees = (gt != 0); changed = true; }
+        int df = s.enableDimensionFlora ? 1 : 0;
+        if (ui->Checkbox("Dimension Flora (Nether Fungi/Basalt & End Chorus)", &df)) { s.enableDimensionFlora = (df != 0); changed = true; }
+        int eg = s.enableDistantEmissiveGlow ? 1 : 0;
+        if (ui->Checkbox("Distant Emissive Night Glow", &eg)) { s.enableDistantEmissiveGlow = (eg != 0); changed = true; }
+        int cs = s.enableCloudShadows ? 1 : 0;
+        if (ui->Checkbox("Synchronized Cloud Shadows on Horizon", &cs)) { s.enableCloudShadows = (cs != 0); changed = true; }
+        int pc = s.enablePlanetaryCurvature ? 1 : 0;
+        if (ui->Checkbox("Planetary Horizon Curvature (Optional)", &pc)) { s.enablePlanetaryCurvature = (pc != 0); changed = true; }
+        if (s.enablePlanetaryCurvature) {
+            if (ui->SliderFloat("Curvature Strength", &s.planetaryCurvatureStrength, 0.0f, 3.0f, "%.2f")) changed = true;
+        }
     }
 
     if (ui->Button("Refresh Shadows")) { mShadowDirty.store(true, std::memory_order_release); }

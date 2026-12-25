@@ -11,6 +11,7 @@ struct SectionMeshResult {
     std::vector<LodQuad> opaqueQuads;
     std::vector<LodQuad> waterQuads;
     uint16_t             maxHeightMap[kSectionColumns]{};
+    uint32_t             topColorMap[kSectionColumns]{}; // Packed RGBA8888 (R|G<<8|B<<16|hint<<24) for 512x512 color clipmap
 };
 
 // Greedy 2D mesher with neighbor-column face culling -> 12-byte vertex-pulled LodQuads.
