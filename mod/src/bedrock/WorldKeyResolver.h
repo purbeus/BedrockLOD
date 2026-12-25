@@ -22,7 +22,10 @@ struct ActiveWorldInfo {
 class WorldKeyResolver {
 public:
     static void CaptureMenuBaseline() noexcept;
-    static ActiveWorldInfo DetectActiveLocalWorld(bool allowInWorldFallback = false) noexcept;
+    static ActiveWorldInfo DetectActiveLocalWorld(
+        bool        allowInWorldFallback = false,
+        const char* expectedLevelName    = nullptr
+    ) noexcept;
 };
 
 } // namespace bedrocklod::bedrock

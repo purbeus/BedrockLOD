@@ -187,13 +187,25 @@ void WorldKeyResolver::CaptureMenuBaseline() noexcept {
     g_MenuBaselineMtimes = std::move(snap);
 }
 
-ActiveWorldInfo WorldKeyResolver::DetectActiveLocalWorld(bool allowInWorldFallback) noexcept {
+ActiveWorldInfo WorldKeyResolver::DetectActiveLocalWorld(
+    bool        allowInWorldFallback,
+    const char* expectedLevelName
+) noexcept {
+    const std::string expectedName = (expectedLevelName != nullptr) ? std::string(expectedLevelName) : std::string{};
+    const bool hasExpectedName = !expectedName.empty();
+
+    ActiveWorldInfo bestLockedNameMatch{};
+    ActiveWorldInfo bestNameMatchDelta{};
+    ActiveWorldInfo bestNameMatchRecent{};
     ActiveWorldInfo bestLocked{};
     ActiveWorldInfo bestUpdatedSinceMenu{};
     ActiveWorldInfo bestRecent{};
-    uint64_t bestLockedTicks  = 0ull;
-    uint64_t bestUpdatedTicks = 0ull;
-    uint64_t bestRecentTicks  = 0ull;
+    uint64_t bestLockedNameTicks  = 0ull;
+    uint64_t bestNameDeltaTicks   = 0ull;
+    uint64_t bestNameRecentTicks  = 0ull;
+    uint64_t bestLockedTicks      = 0ull;
+    uint64_t bestUpdatedTicks     = 0ull;
+    uint64_t bestRecentTicks      = 0ull;
 
     std::unordered_map<std::string, uint64_t> baseline;
     {
@@ -231,26 +243,62 @@ ActiveWorldInfo WorldKeyResolver::DetectActiveLocalWorld(bool allowInWorldFallba
             else if (err2 != 0u) lastProbeErr = err2;
             else if (err3 != 0u) lastProbeErr = err3;
 
-            const std::string key = e.path().filename().string();
+            const std::string key   = e.path().filename().string();
+            const std::string wName = lod::BedrockLevelDbReader::ReadWorldName(e.path());
+            const bool nameMatch    = hasExpectedName && (wName == expectedName);
+
+            auto bit = baseline.find(key);
+            const bool modifiedSinceMenu = (bit != baseline.end() && mtimeTicks > bit->second);
+
             if (method != nullptr) {
+                if (nameMatch && (!bestLockedNameMatch.isLocked || mtimeTicks > bestLockedNameTicks)) {
+                    bestLockedNameTicks            = mtimeTicks;
+                    bestLockedNameMatch.worldDir   = e.path();
+                    bestLockedNameMatch.worldKey   = key;
+                    bestLockedNameMatch.worldName  = wName;
+                    bestLockedNameMatch.detectMethod = method;
+                    bestLockedNameMatch.lastWriteTicks = mtimeTicks;
+                    bestLockedNameMatch.isLocalSave = true;
+                    bestLockedNameMatch.isLocked    = true;
+                }
                 if (!bestLocked.isLocked || mtimeTicks > bestLockedTicks) {
-                    bestLockedTicks         = mtimeTicks;
-                    bestLocked.worldDir     = e.path();
-                    bestLocked.worldKey     = key;
-                    bestLocked.worldName    = lod::BedrockLevelDbReader::ReadWorldName(e.path());
-                    bestLocked.detectMethod = method;
+                    bestLockedTicks           = mtimeTicks;
+                    bestLocked.worldDir       = e.path();
+                    bestLocked.worldKey       = key;
+                    bestLocked.worldName      = wName;
+                    bestLocked.detectMethod   = method;
                     bestLocked.lastWriteTicks = mtimeTicks;
-                    bestLocked.isLocalSave  = true;
-                    bestLocked.isLocked     = true;
+                    bestLocked.isLocalSave    = true;
+                    bestLocked.isLocked       = true;
                 }
             } else if (allowInWorldFallback) {
-                auto bit = baseline.find(key);
-                const bool modifiedSinceMenu = (bit != baseline.end() && mtimeTicks > bit->second);
+                if (nameMatch) {
+                    if (modifiedSinceMenu && (bestNameMatchDelta.worldKey.empty() || mtimeTicks > bestNameDeltaTicks)) {
+                        bestNameDeltaTicks              = mtimeTicks;
+                        bestNameMatchDelta.worldDir     = e.path();
+                        bestNameMatchDelta.worldKey     = key;
+                        bestNameMatchDelta.worldName    = wName;
+                        bestNameMatchDelta.detectMethod = "name_mtime_delta";
+                        bestNameMatchDelta.lastWriteTicks = mtimeTicks;
+                        bestNameMatchDelta.isLocalSave  = true;
+                        bestNameMatchDelta.isLocked     = false;
+                    }
+                    if (bestNameMatchRecent.worldKey.empty() || mtimeTicks > bestNameRecentTicks) {
+                        bestNameRecentTicks              = mtimeTicks;
+                        bestNameMatchRecent.worldDir     = e.path();
+                        bestNameMatchRecent.worldKey     = key;
+                        bestNameMatchRecent.worldName    = wName;
+                        bestNameMatchRecent.detectMethod = "name_match";
+                        bestNameMatchRecent.lastWriteTicks = mtimeTicks;
+                        bestNameMatchRecent.isLocalSave  = true;
+                        bestNameMatchRecent.isLocked     = false;
+                    }
+                }
                 if (modifiedSinceMenu && (bestUpdatedSinceMenu.worldKey.empty() || mtimeTicks > bestUpdatedTicks)) {
                     bestUpdatedTicks               = mtimeTicks;
                     bestUpdatedSinceMenu.worldDir  = e.path();
                     bestUpdatedSinceMenu.worldKey  = key;
-                    bestUpdatedSinceMenu.worldName = lod::BedrockLevelDbReader::ReadWorldName(e.path());
+                    bestUpdatedSinceMenu.worldName = wName;
                     bestUpdatedSinceMenu.detectMethod = "mtime_delta";
                     bestUpdatedSinceMenu.lastWriteTicks = mtimeTicks;
                     bestUpdatedSinceMenu.isLocalSave = true;
@@ -260,7 +308,7 @@ ActiveWorldInfo WorldKeyResolver::DetectActiveLocalWorld(bool allowInWorldFallba
                     bestRecentTicks           = mtimeTicks;
                     bestRecent.worldDir       = e.path();
                     bestRecent.worldKey       = key;
-                    bestRecent.worldName      = lod::BedrockLevelDbReader::ReadWorldName(e.path());
+                    bestRecent.worldName      = wName;
                     bestRecent.detectMethod   = "mtime_active";
                     bestRecent.lastWriteTicks = mtimeTicks;
                     bestRecent.isLocalSave    = true;
@@ -270,18 +318,31 @@ ActiveWorldInfo WorldKeyResolver::DetectActiveLocalWorld(bool allowInWorldFallba
         }
     }
 
+    // Authoritative selection priority:
+    //   When BedrockHostApiV1 provides expectedLevelName (e.g. "our world - Copy"), NEVER latch a
+    //   differently-named save (e.g. recently closed "test") — match expectedLevelName strictly!
     ActiveWorldInfo chosen{};
-    if (bestLocked.isLocked) {
-        chosen = std::move(bestLocked);
-    } else if (allowInWorldFallback && !bestUpdatedSinceMenu.worldKey.empty()) {
-        chosen = std::move(bestUpdatedSinceMenu);
-    } else if (allowInWorldFallback && !bestRecent.worldKey.empty()) {
-        chosen = std::move(bestRecent);
+    if (hasExpectedName) {
+        if (bestLockedNameMatch.isLocked) {
+            chosen = std::move(bestLockedNameMatch);
+        } else if (allowInWorldFallback && !bestNameMatchDelta.worldKey.empty()) {
+            chosen = std::move(bestNameMatchDelta);
+        } else if (allowInWorldFallback && !bestNameMatchRecent.worldKey.empty()) {
+            chosen = std::move(bestNameMatchRecent);
+        }
+    } else {
+        if (bestLocked.isLocked) {
+            chosen = std::move(bestLocked);
+        } else if (allowInWorldFallback && !bestUpdatedSinceMenu.worldKey.empty()) {
+            chosen = std::move(bestUpdatedSinceMenu);
+        } else if (allowInWorldFallback && !bestRecent.worldKey.empty()) {
+            chosen = std::move(bestRecent);
+        }
     }
 
     const std::string diagSig =
         std::to_string(roots.size()) + "|" + std::to_string(worldsScanned) + "|" +
-        chosen.worldKey + "|" + chosen.detectMethod + "|" + (allowInWorldFallback ? "1" : "0");
+        expectedName + "|" + chosen.worldKey + "|" + chosen.detectMethod;
     bool shouldLog = false;
     {
         std::lock_guard<std::mutex> lk(g_DiagMutex);
@@ -291,8 +352,8 @@ ActiveWorldInfo WorldKeyResolver::DetectActiveLocalWorld(bool allowInWorldFallba
         }
     }
     if (shouldLog) {
-        core::LogFormat("INFO", "[WorldKeyResolver] roots=%zu worlds=%zu best=\"%s\" (%s) method=%s fallback=%d err=%lu",
-                        roots.size(), worldsScanned, chosen.worldName.c_str(), chosen.worldKey.c_str(),
+        core::LogFormat("INFO", "[WorldKeyResolver] roots=%zu worlds=%zu expected=\"%s\" best=\"%s\" (%s) method=%s fallback=%d err=%lu",
+                        roots.size(), worldsScanned, expectedName.c_str(), chosen.worldName.c_str(), chosen.worldKey.c_str(),
                         chosen.detectMethod.empty() ? "none" : chosen.detectMethod.c_str(),
                         allowInWorldFallback ? 1 : 0, static_cast<unsigned long>(lastProbeErr));
     }

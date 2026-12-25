@@ -746,28 +746,29 @@ void LodManager::WorldPollerLoop() {
             }
 
             if (inWorld) {
-                // First probe strictly-locked local saves (db/LOCK or active wal_log).
-                // On Realms / remote servers (isLocalServer == 0 and no locked local save), NEVER fall back to
-                // an unrelated local singleplayer save — latch persistent remote_<sanitizedLevelName> in lod_cache\!
-                auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false);
-                if (!detected.isLocked) {
-                    if (haveHostMeta && hostMeta.isLocalServer == 0u) {
-                        const std::string cleanName = SanitizeRemoteLevelName(hostMeta.levelName);
+                const char* expectedName = (haveHostMeta && hostMeta.levelName[0] != '\0') ? hostMeta.levelName : nullptr;
+                // Single call per poll tick (eliminates alternating fallback=0/1 log spam!) and passes
+                // authoritative hostMeta.levelName so world switches NEVER latch a recently closed save.
+                const bool isRemoteServer = (haveHostMeta && hostMeta.isLocalServer == 0u);
+                auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(!isRemoteServer, expectedName);
+                if (detected.worldKey.empty()) {
+                    const std::string cleanName = haveHostMeta ? SanitizeRemoteLevelName(hostMeta.levelName) : std::string{};
+                    if (isRemoteServer) {
                         detected.worldKey     = cleanName.empty() ? std::string("remote_server") : (std::string("remote_") + cleanName);
                         detected.worldName    = (hostMeta.levelName[0] != '\0') ? std::string(hostMeta.levelName) : std::string("Remote Server");
                         detected.detectMethod = "remote_live";
                         detected.isLocalSave  = false;
                         detected.isLocked     = true;
-                    } else {
-                        detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(true);
-                        if (detected.worldKey.empty()) {
-                            const std::string cleanName = haveHostMeta ? SanitizeRemoteLevelName(hostMeta.levelName) : std::string{};
-                            detected.worldKey     = cleanName.empty() ? std::string("remote_server") : (std::string("remote_") + cleanName);
-                            detected.worldName    = (haveHostMeta && hostMeta.levelName[0] != '\0') ? std::string(hostMeta.levelName) : std::string("Remote Server");
-                            detected.detectMethod = "remote_fallback";
-                            detected.isLocalSave  = false;
-                            detected.isLocked     = true;
-                        }
+                    } else if (haveHostMeta && hostMeta.levelName[0] != '\0') {
+                        char keyBuf[160]{};
+                        std::snprintf(keyBuf, sizeof(keyBuf), "host_%s_%llX",
+                                      cleanName.empty() ? "world" : cleanName.c_str(),
+                                      static_cast<unsigned long long>(hostMeta.randomSeed));
+                        detected.worldKey     = keyBuf;
+                        detected.worldName    = hostMeta.levelName;
+                        detected.detectMethod = "host_api";
+                        detected.isLocalSave  = false;
+                        detected.isLocked     = true;
                     }
                 }
                 if (!detected.worldKey.empty()) {
@@ -777,7 +778,8 @@ void LodManager::WorldPollerLoop() {
                 // On main menu (or within 2.5s cooldown after menu_exit): NEVER latch a closing save's WAL!
                 if (nowMs >= mMenuExitCooldownUntilMs.load(std::memory_order_acquire) &&
                     haveHostMeta && hostMeta.isLocalServer != 0u) {
-                    const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false);
+                    const char* expectedName = (hostMeta.levelName[0] != '\0') ? hostMeta.levelName : nullptr;
+                    const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false, expectedName);
                     if (detected.isLocked) {
                         ApplyDetectedWorld(detected);
                     }
