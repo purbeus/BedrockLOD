@@ -3,6 +3,7 @@
 #include "bedrock/WorldKeyResolver.h"
 #include "core/Settings.h"
 #include "interop/BedrockHostApiV1.h"
+#include "interop/BedrockModInteropV1.h"
 #include "lod/BedrockLevelDbReader.h"
 #include "lod/ColumnBuilder.h"
 #include "lod/LodDatabase.h"
@@ -29,8 +30,8 @@ struct ReadySectionUpload {
 };
 
 // Orchestrates quadtree ring selection (variable R_native & R_lod), SQLite WAL section loading,
-// live-safe background LevelDB seeding, worker-pool greedy meshing (min(4, cores/2) @ BELOW_NORMAL),
-// and RAM-budgeted LRU section eviction.
+// live-safe background LevelDB seeding, live RAM chunk patching (Realms + local),
+// worker-pool greedy meshing (min(4, cores/2) @ BELOW_NORMAL), and RAM-budgeted LRU section eviction.
 class LodManager {
 public:
     static LodManager& Instance() noexcept;
@@ -51,11 +52,12 @@ public:
 
     void NotifyLiveChunkBuilt(int32_t cx, int32_t cy, int32_t cz) noexcept;
     void NotifyLiveBlockChanged(int32_t bx, int32_t by, int32_t bz) noexcept;
+    void OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noexcept;
 
-    // Drains ready greedy-meshed sections to upload on the GPU render thread (bounded per frame).
+    // Drains ready greedy-meshed sections to upload on the GPU render thread (bounded per frame, strict priority).
     void DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept;
 
-    // Pushes an upload back to the front of the ready queue if GPU staging or arena retirement deferred it.
+    // Pushes an upload back to the ready queue if GPU staging or arena retirement deferred it.
     void RequeueReadyUpload(ReadySectionUpload&& up) noexcept;
 
     // Returns current visible section keys desired for this frame's quadtree rings.
@@ -92,6 +94,7 @@ private:
 
     void WorkerLoop();
     void HostGenLoop(uint32_t workerIndex);
+    void LivePatchLoop();
     void FlushPendingGenWritesLocked(bool force) noexcept;
     void SeederLoop();
     void WorldPollerLoop();
@@ -100,6 +103,7 @@ private:
     void BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, bool rebuildChangedParents);
     void RebuildAncestorParents(LodDatabase& bgDb, uint32_t curEpoch, const std::vector<SectionKey>& changedDl0);
     void EnqueueRealUpgradeLocked(const SectionKey& key, bool isCompleteReal) noexcept;
+    void PushReadyUploadLocked(ReadySectionUpload&& up, size_t maxReady) noexcept;
     void RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks);
     bool EnsureDatabaseOpenForDim(int32_t dimId);
 
@@ -137,19 +141,23 @@ private:
     std::unordered_set<SectionKey, SectionKeyHash>   mMissingDbKeys;
     std::unordered_set<SectionKey, SectionKeyHash>   mKnownRealSections;
     std::unordered_set<SectionKey, SectionKeyHash>   mDirtyLiveDl0Sections;
-    std::deque<SectionKey>                           mLoadQueue;
+    std::vector<SectionKey>                          mLoadQueue;
     std::vector<SectionKey>                          mHostGenQueue;
-    std::deque<ReadySectionUpload>                   mReadyUploads;
+    std::vector<ReadySectionUpload>                  mReadyUploads;
 
     std::mutex                                       mWorkerMutex;
     std::condition_variable                          mWorkerCv;
     std::mutex                                       mHostGenMutex;
     std::condition_variable                          mHostGenCv;
+    std::mutex                                       mLivePatchMutex;
+    std::condition_variable                          mLivePatchCv;
+    std::deque<BedrockLodLiveChunkV1>                mLiveSnapshotQueue;
     std::mutex                                       mGenWriteMutex;
     std::vector<LodSection>                          mPendingGenDbWrites;
     uint64_t                                         mLastGenFlushMs = 0ull;
     std::vector<std::thread>                         mWorkers;
     std::vector<std::thread>                         mHostGenThreads;
+    std::thread                                      mLivePatchThread;
     std::thread                                      mSeederThread;
     std::thread                                      mPollerThread;
 

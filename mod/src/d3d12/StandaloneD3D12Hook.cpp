@@ -45,11 +45,12 @@ bool                       g_LoggedFirstSplice   = false;
 bool                       g_GbufSeenThisFrame   = false;
 bool                       g_HdrSeenThisFrame    = false;
 
-Microsoft::WRL::ComPtr<ID3D12CommandAllocator>    g_SpliceAlloc[3];
-Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> g_SpliceList[3];
+static constexpr uint32_t                         kSpliceSlots = 4u;
+Microsoft::WRL::ComPtr<ID3D12CommandAllocator>    g_SpliceAlloc[kSpliceSlots];
+Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> g_SpliceList[kSpliceSlots];
 Microsoft::WRL::ComPtr<ID3D12Fence>               g_SpliceFence;
 HANDLE                                            g_SpliceEvent = nullptr;
-uint64_t                                          g_SpliceFenceVal[3]{};
+uint64_t                                          g_SpliceFenceVal[kSpliceSlots]{};
 uint64_t                                          g_NextFenceVal = 0ull;
 bool                                              g_SplicedThisFrame = false;
 
@@ -103,7 +104,7 @@ bool EnsureSpliceLists(ID3D12Device* dev) noexcept {
         if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_SpliceFence)))) return false;
     }
     if (!g_SpliceEvent) g_SpliceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    for (int i = 0; i < 3; ++i) {
+    for (uint32_t i = 0u; i < kSpliceSlots; ++i) {
         if (!g_SpliceAlloc[i] && FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_SpliceAlloc[i])))) return false;
         if (!g_SpliceList[i]) {
             if (FAILED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, g_SpliceAlloc[i].Get(), nullptr, IID_PPV_ARGS(&g_SpliceList[i])))) return false;
@@ -282,7 +283,7 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         return;
     }
 
-    const uint32_t slot = g_FrameIndex % 3u;
+    const uint32_t slot = g_FrameIndex % kSpliceSlots;
     if (g_SpliceFenceVal[slot] > 0ull && g_SpliceFence->GetCompletedValue() < g_SpliceFenceVal[slot]) {
         g_SpliceFence->SetEventOnCompletion(g_SpliceFenceVal[slot], g_SpliceEvent);
         WaitForSingleObject(g_SpliceEvent, 100u);
@@ -298,10 +299,16 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         rctx.nativeOpaqueDepth = dep;
 
         BedrockLodOutputsV1 rout{};
-        if (render::HorizonRenderer::Instance().RecordLodPasses(dev, g_SpliceList[slot].Get(), rctx, rout, false)) {
+        bool recordedGpuWork = false;
+        const bool hasValid = render::HorizonRenderer::Instance().RecordLodPasses(
+            dev, g_SpliceList[slot].Get(), rctx, rout, false, &recordedGpuWork
+        );
+        if (hasValid) {
             render::HorizonRenderer::Instance().RecordStandaloneComposite(
                 g_SpliceList[slot].Get(), hdr, hdrState, dep, depState, w, h
             );
+        }
+        if (hasValid || recordedGpuWork) {
             splicedOk = SUCCEEDED(g_SpliceList[slot]->Close());
         } else {
             g_SpliceList[slot]->Close();
@@ -503,8 +510,12 @@ void StandaloneD3D12Hook::Uninstall() noexcept {
         render::StandaloneOverlay::Instance().Shutdown(true);
         return;
     }
+    if (g_SpliceFence && g_SpliceEvent && g_NextFenceVal > g_SpliceFence->GetCompletedValue()) {
+        g_SpliceFence->SetEventOnCompletion(g_NextFenceVal, g_SpliceEvent);
+        WaitForSingleObject(g_SpliceEvent, 500u);
+    }
     render::StandaloneOverlay::Instance().Shutdown(false);
-    for (int i = 0; i < 3; ++i) { g_SpliceList[i].Reset(); g_SpliceAlloc[i].Reset(); }
+    for (uint32_t i = 0u; i < kSpliceSlots; ++i) { g_SpliceList[i].Reset(); g_SpliceAlloc[i].Reset(); }
     g_SpliceFence.Reset();
     if (g_SpliceEvent) { CloseHandle(g_SpliceEvent); g_SpliceEvent = nullptr; }
 }

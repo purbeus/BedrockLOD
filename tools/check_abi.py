@@ -79,8 +79,14 @@ def main() -> int:
             errors.append("C++ LodFrameCBData static_assert(256u) missing")
 
     if INTEROP_LOD.is_file() and INTEROP_VPT.is_file():
-        if INTEROP_LOD.read_bytes() != INTEROP_VPT.read_bytes():
+        b_interop = INTEROP_LOD.read_bytes()
+        if b_interop != INTEROP_VPT.read_bytes():
             errors.append("BedrockModInteropV1.h diverged between BedrockLOD and VibrantPT!")
+        interop_txt = b_interop.decode("utf-8", errors="replace")
+        if "struct BedrockLodLiveColV1" not in interop_txt or "OnLiveChunkSnapshot" not in interop_txt:
+            errors.append("BedrockModInteropV1.h missing BedrockLodLiveColV1 / OnLiveChunkSnapshot!")
+    else:
+        errors.append("Missing BedrockModInteropV1.h in BedrockLOD or VibrantPT!")
 
     if HOST_API_LOD.is_file() and HOST_API_VPT.is_file() and HOST_API_INJ.is_file():
         b_lod = HOST_API_LOD.read_bytes()

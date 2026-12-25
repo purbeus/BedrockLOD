@@ -61,6 +61,7 @@ struct ChunkCoordKeyHash {
 class BedrockLevelDbReader {
 public:
     BedrockLevelDbReader() = default;
+    ~BedrockLevelDbReader();
 
     // Scans CURRENT + MANIFEST-* + live .ldb tables + active .log WAL.
     bool OpenReadOnly(const std::filesystem::path& worldDir);
@@ -93,9 +94,12 @@ private:
     };
 
     struct ChunkFileIndex {
-        int32_t finalizedState = 2; // default finalized if tag absent
+        int32_t   finalizedState = 2; // default finalized if tag absent
+        uint64_t  finalizedSeq   = 0ull;
+        bool      finalizedSeen  = false;
         RecordLoc data3d{};
-        bool      hasData3d = false;
+        bool      data3dSeen     = false;
+        bool      hasData3d      = false;
         std::unordered_map<int8_t, RecordLoc> subChunks;
     };
 
@@ -114,6 +118,7 @@ private:
 
     bool ReadRecordBytes(const RecordLoc& loc, std::vector<uint8_t>& out) const;
 
+    uint64_t                                                           mReaderEpoch = 0ull;
     std::filesystem::path                                              mWorldDir;
     std::filesystem::path                                              mDbDir;
     WorldDbStats                                                       mStats{};

@@ -62,6 +62,8 @@ bool ReadFileRangeWithHandle(HANDLE h, uint64_t offset, uint32_t length, std::ve
 
 bool DecompressLevelDbBlock(const uint8_t* raw, size_t blockSizeWithTrailer, std::vector<uint8_t>& out);
 
+std::atomic<uint64_t> g_NextReaderEpoch{ 1ull };
+
 struct ThreadBlockCache {
     struct Entry {
         uint64_t             tag      = 0xFFFFFFFFFFFFFFFFull;
@@ -71,7 +73,7 @@ struct ThreadBlockCache {
     static constexpr size_t kSlots = 64u;
     Entry        entries[kSlots]{};
     uint64_t     tick = 0ull;
-    std::wstring worldRoot;
+    uint64_t     cachedEpoch = 0ull;
     std::unordered_map<uint32_t, HANDLE> handles;
 
     void ClearHandles() {
@@ -80,15 +82,15 @@ struct ThreadBlockCache {
         }
         handles.clear();
         for (auto& e : entries) { e.tag = 0xFFFFFFFFFFFFFFFFull; e.decomp.clear(); }
+        cachedEpoch = 0ull;
     }
 
     ~ThreadBlockCache() { ClearHandles(); }
 
-    const std::vector<uint8_t>* GetDecompressedBlock(uint32_t fileIdx, const std::filesystem::path& path, uint64_t blockOff, uint32_t blockSz) {
-        const std::wstring dirW = path.parent_path().wstring();
-        if (worldRoot != dirW) {
+    const std::vector<uint8_t>* GetDecompressedBlock(uint64_t readerEpoch, uint32_t fileIdx, const std::filesystem::path& path, uint64_t blockOff, uint32_t blockSz) {
+        if (cachedEpoch != readerEpoch) {
             ClearHandles();
-            worldRoot = dirW;
+            cachedEpoch = readerEpoch;
         }
         const uint64_t tag = (static_cast<uint64_t>(fileIdx) << 40u) ^ blockOff;
         for (size_t i = 0u; i < kSlots; ++i) {
@@ -102,16 +104,19 @@ struct ThreadBlockCache {
         if (hit != handles.end()) {
             h = hit->second;
         } else {
-            if (handles.size() >= 64u) {
-                auto first = handles.begin();
-                if (first->second != INVALID_HANDLE_VALUE) ::CloseHandle(first->second);
-                handles.erase(first);
-            }
             h = ::CreateFileW(
                 path.c_str(), GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
             );
+            if (h == INVALID_HANDLE_VALUE) {
+                return nullptr;
+            }
+            if (handles.size() >= 64u) {
+                auto first = handles.begin();
+                if (first->second != INVALID_HANDLE_VALUE) ::CloseHandle(first->second);
+                handles.erase(first);
+            }
             handles[fileIdx] = h;
         }
         std::vector<uint8_t> rawBlock;
@@ -728,15 +733,22 @@ void BedrockLevelDbReader::RecordKeyValue(
             entry.subChunks[subY] = makeLoc();
         }
     } else if (tag == 0x2Bu) {
-        if (!entry.hasData3d || seq >= entry.data3d.seq) {
-            entry.data3d    = makeLoc();
-            entry.hasData3d = !isDel;
+        if (!entry.data3dSeen || seq >= entry.data3d.seq) {
+            entry.data3d     = makeLoc();
+            entry.data3dSeen = true;
+            entry.hasData3d  = !isDel;
         }
     } else if (tag == 0x36u && !isDel) {
-        if (inlineVal != nullptr && valLen >= 4u) {
-            entry.finalizedState = ReadI32LE(inlineVal);
-        } else if (inlineVal != nullptr && valLen >= 1u) {
-            entry.finalizedState = static_cast<int32_t>(inlineVal[0]);
+        if (!entry.finalizedSeen || seq >= entry.finalizedSeq) {
+            if (inlineVal != nullptr && valLen >= 4u) {
+                entry.finalizedState = ReadI32LE(inlineVal);
+                entry.finalizedSeq   = seq;
+                entry.finalizedSeen  = true;
+            } else if (inlineVal != nullptr && valLen >= 1u) {
+                entry.finalizedState = static_cast<int32_t>(inlineVal[0]);
+                entry.finalizedSeq   = seq;
+                entry.finalizedSeen  = true;
+            }
         }
     }
 }
@@ -758,7 +770,7 @@ void BedrockLevelDbReader::IndexSstFile(uint32_t fileIdx) {
         !DecodeVarint64(fp, fend, idxOff)  || !DecodeVarint64(fp, fend, idxSz)) {
         return;
     }
-    if (idxOff + idxSz + 5u > fileBytes.size()) return;
+    if (idxOff > fileBytes.size() || idxSz > fileBytes.size() - idxOff || 5u > fileBytes.size() - idxOff - idxSz) return;
 
     std::vector<uint8_t> indexBlock;
     if (!DecompressLevelDbBlock(fileBytes.data() + idxOff, static_cast<size_t>(idxSz) + 5u, indexBlock)) {
@@ -772,7 +784,8 @@ void BedrockLevelDbReader::IndexSstFile(uint32_t fileIdx) {
         const uint8_t* vend = vp + valLen;
         uint64_t bOff = 0ull, bSz = 0ull;
         if (DecodeVarint64(vp, vend, bOff) && DecodeVarint64(vp, vend, bSz)) {
-            if (bOff + bSz + 5u <= fileBytes.size()) {
+            if (bOff <= fileBytes.size() && bSz <= fileBytes.size() - bOff &&
+                5u <= fileBytes.size() - bOff - bSz && bSz <= 0x7FFFFFFFu) {
                 dataBlocks.emplace_back(bOff, static_cast<uint32_t>(bSz));
             }
         }
@@ -808,7 +821,7 @@ void BedrockLevelDbReader::IndexWalFile(uint32_t fileIdx) {
         if (rec.size() < 12u) return;
         uint64_t seq = ReadU64LE(rec.data());
         const uint32_t count = ReadU32LE(rec.data() + 8u);
-        const uint8_t* p   = rec.data() + 12u;
+        const uint8_t* p = rec.data() + 12u;
         const uint8_t* end = rec.data() + rec.size();
         for (uint32_t i = 0u; i < count && p < end; ++i, ++seq) {
             const uint8_t vType = *p++;
@@ -831,7 +844,17 @@ void BedrockLevelDbReader::IndexWalFile(uint32_t fileIdx) {
     });
 }
 
+BedrockLevelDbReader::~BedrockLevelDbReader() {
+    if (mReaderEpoch != 0ull && g_TlsBlockCache.cachedEpoch == mReaderEpoch) {
+        g_TlsBlockCache.ClearHandles();
+    }
+}
+
 bool BedrockLevelDbReader::OpenReadOnly(const std::filesystem::path& worldDir) {
+    if (mReaderEpoch != 0ull && g_TlsBlockCache.cachedEpoch == mReaderEpoch) {
+        g_TlsBlockCache.ClearHandles();
+    }
+    mReaderEpoch = g_NextReaderEpoch.fetch_add(1ull, std::memory_order_relaxed);
     mWorldDir = worldDir;
     mDbDir    = worldDir / L"db";
     mStats    = {};
@@ -935,7 +958,7 @@ bool BedrockLevelDbReader::ReadRecordBytes(const RecordLoc& loc, std::vector<uin
         return true;
     }
     if (loc.fileIdx >= mFiles.size()) return false;
-    const auto* decomp = g_TlsBlockCache.GetDecompressedBlock(loc.fileIdx, mFiles[loc.fileIdx].path, loc.blockOff, loc.blockSz);
+    const auto* decomp = g_TlsBlockCache.GetDecompressedBlock(mReaderEpoch, loc.fileIdx, mFiles[loc.fileIdx].path, loc.blockOff, loc.blockSz);
     if (decomp == nullptr) return false;
     if (static_cast<size_t>(loc.valOff) + loc.valLen > decomp->size()) return false;
     out.assign(decomp->begin() + loc.valOff, decomp->begin() + loc.valOff + loc.valLen);

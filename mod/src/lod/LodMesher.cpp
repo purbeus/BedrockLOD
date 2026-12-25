@@ -22,10 +22,12 @@ inline LodQuad PackQuad(
     uint8_t  b,
     uint8_t  ao
 ) noexcept {
-    const uint32_t yBiased = static_cast<uint32_t>(std::clamp(yWorld - kWorldMinY, 0, 1023));
-    const uint32_t wEnc    = std::clamp(spanW, 1u, 64u) - 1u;
-    const uint32_t hEnc    = std::clamp(spanH, 1u, 1024u) - 1u;
-    const uint32_t isWat   = ((flags & kSpanFlagWater) != 0u) ? 1u : 0u;
+    const uint32_t yBiased    = static_cast<uint32_t>(std::clamp(yWorld - kWorldMinY, 0, 1023));
+    const uint32_t wEnc       = std::clamp(spanW, 1u, 64u) - 1u;
+    const uint32_t hEnc       = std::clamp(spanH, 1u, 1024u) - 1u;
+    const uint32_t isWat      = ((flags & kSpanFlagWater) != 0u) ? 1u : 0u;
+    const uint32_t directEmit = ((flags & kSpanFlagEmissive) != 0u) ? 1u : 0u;
+    const uint32_t coolLight  = ((blockLight > 0u) && ((meta & kSpanMetaCoolLight) != 0u)) ? 1u : 0u;
 
     LodQuad q{};
     q.word0 = (x & 63u) |
@@ -38,7 +40,9 @@ inline LodQuad PackQuad(
               ((static_cast<uint32_t>(skyLight) & 15u) << 10u) |
               ((static_cast<uint32_t>(blockLight) & 15u) << 14u) |
               ((static_cast<uint32_t>(flags) & 15u) << 18u) |
-              ((static_cast<uint32_t>(meta) & 255u) << 22u);
+              ((static_cast<uint32_t>(meta & kSpanMetaPayloadMask)) << 22u) |
+              (directEmit << 29u) |
+              (coolLight << 30u);
     q.word2 = static_cast<uint32_t>(r) |
               (static_cast<uint32_t>(g) << 8u) |
               (static_cast<uint32_t>(b) << 16u) |
@@ -63,6 +67,25 @@ bool ColumnOccludes(const LodSection& sec, int nx, int nz, int32_t yTop, int32_t
     return false;
 }
 
+// Returns the topmost solid Y in neighbor column (nx, nz), or kWorldMinY if out-of-bounds or empty.
+int32_t NeighborTopSolidY(const LodSection& sec, int nx, int nz, bool& outHasNeighbor) noexcept {
+    outHasNeighbor = false;
+    if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) || nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
+        return kWorldMinY;
+    }
+    const uint32_t col = static_cast<uint32_t>(nz) * kSectionGridDim + static_cast<uint32_t>(nx);
+    const uint32_t beg = sec.colOffsets[col];
+    const uint32_t end = sec.colOffsets[col + 1u];
+    for (uint32_t i = beg; i < end; ++i) {
+        const ColumnSpan ns = sec.spans[i];
+        if ((ns.Flags() & kSpanFlagWater) == 0u) {
+            outHasNeighbor = true;
+            return ns.YTopWorld();
+        }
+    }
+    return kWorldMinY;
+}
+
 struct TopCell {
     bool    valid = false;
     int32_t y     = 0;
@@ -71,6 +94,7 @@ struct TopCell {
     bool SameMergeKey(const TopCell& o) const noexcept {
         return valid && o.valid &&
                y == o.y && flags == o.flags && sky == o.sky && blk == o.blk &&
+               ((meta & kSpanMetaCoolLight) == (o.meta & kSpanMetaCoolLight)) &&
                r == o.r && g == o.g && b == o.b && ao == o.ao;
     }
 };
@@ -111,6 +135,12 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
             bool placedTopSolid = false;
             bool placedTopWater = false;
 
+            // Track index of the deepest solid span in this column so DL0..DL1 skirts seal down to neighbor minY/bedrock
+            uint32_t lastSolidIdx = end;
+            for (uint32_t si = beg; si < end; ++si) {
+                if ((sec.spans[si].Flags() & kSpanFlagWater) == 0u) lastSolidIdx = si;
+            }
+
             for (uint32_t si = beg; si < end; ++si) {
                 const ColumnSpan sp = sec.spans[si];
                 const bool isWater  = (sp.Flags() & kSpanFlagWater) != 0u;
@@ -123,6 +153,13 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                 if (detailLevel >= 2u && !isWater && placedTopSolid) {
                     continue;
                 }
+
+                // Determine if this solid span should emit a full solid vertical skirt down to neighbor floor/bedrock
+                // (prevents floating paper-thin 1-block slabs over black void on DL1..DL5 and section borders!).
+                const bool needsSolidSkirt = !isWater && (
+                    (detailLevel >= 2u) ||
+                    (si == lastSolidIdx)
+                );
 
                 if (isWater && !placedTopWater) {
                     placedTopWater = true;
@@ -150,9 +187,9 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                     }
                 }
 
-                // Side faces (+X, -X, +Z, -Z) with strict exposed-interval neighbor-column culling
+                // Side faces (+X, -X, +Z, -Z) with strict exposed-interval neighbor-column culling + solid vertical skirts
                 uint8_t sideR = sp.R(), sideG = sp.G(), sideB = sp.B();
-                if (sp.Meta() == 1u && !isWater) {
+                if ((sp.Meta() & kSpanMetaPayloadMask) == 1u && !isWater) {
                     // Grass-block side blends gently toward earthy dirt-brown
                     sideR = static_cast<uint8_t>((int(sideR) + 134 * 2) / 3);
                     sideG = static_cast<uint8_t>((int(sideG) + 96 * 2) / 3);
@@ -164,12 +201,28 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                 static constexpr uint32_t kFace[4] = { kFacePosX, kFaceNegX, kFacePosZ, kFaceNegZ };
 
                 for (int d = 0; d < 4; ++d) {
-                    if (!ColumnOccludes(sec, static_cast<int>(x) + kDx[d], static_cast<int>(z) + kDz[d], yTop, yBot, isWater)) {
-                        // Trim exposed interval [emitBot .. emitTop] against all neighbor spans (multi-span aware!)
+                    const int nx = static_cast<int>(x) + kDx[d];
+                    const int nz = static_cast<int>(z) + kDz[d];
+                    if (!ColumnOccludes(sec, nx, nz, yTop, yBot, isWater)) {
                         int32_t emitBot = yBot;
                         int32_t emitTop = yTop;
-                        const int nx = static_cast<int>(x) + kDx[d];
-                        const int nz = static_cast<int>(z) + kDz[d];
+                        if (needsSolidSkirt) {
+                            bool hasNbr = false;
+                            const int32_t nTop = NeighborTopSolidY(sec, nx, nz, hasNbr);
+                            if (hasNbr) {
+                                // Seal cliff face completely down to neighbor top solid Y (with 1-block overlap to prevent T-cracks)
+                                if (nTop < yTop) {
+                                    emitBot = std::min(emitBot, nTop);
+                                }
+                            } else {
+                                // Section border or empty neighbor: extend solid skirt down to bedrock (DL2+) or deep shelf (DL0..DL1)
+                                const int32_t skirtFloor = (detailLevel >= 2u)
+                                    ? kWorldMinY
+                                    : std::max(kWorldMinY, std::min(yBot, yTop - 32));
+                                emitBot = std::min(emitBot, skirtFloor);
+                            }
+                        }
+
                         if (nx >= 0 && nx < 64 && nz >= 0 && nz < 64) {
                             const uint32_t nCol = static_cast<uint32_t>(nz * 64 + nx);
                             const uint32_t nb = sec.colOffsets[nCol];
@@ -191,8 +244,9 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                         }
                         if (emitBot > emitTop) continue;
                         const uint32_t emitH = static_cast<uint32_t>(emitTop - emitBot + 1);
+                        const uint32_t maxAllowedH = needsSolidSkirt ? 1024u : h;
                         sideDst.push_back(PackQuad(
-                            x, z, emitTop + 1, 1u, std::min(emitH, h), kFace[d],
+                            x, z, emitTop + 1, 1u, std::min(emitH, maxAllowedH), kFace[d],
                             sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
                             sideR, sideG, sideB, 235u
                         ));

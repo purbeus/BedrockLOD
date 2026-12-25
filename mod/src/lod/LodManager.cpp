@@ -48,36 +48,57 @@ inline float ComputeViewWeightedDist(
 }
 
 struct SectionPriority {
-    uint8_t wave  = 2u;
+    uint8_t wave  = 3u;
     float   score = 0.0f;
 };
 
-// Two-wave priority ranking shared by DB load queue, desired ring set, and parallel HostGen workers:
-//   Wave 0: Immediate DL0 sections within nativeBlocks + 192m (guarantees zero near-edge gaps)
-//   Wave 1: Coarse DL4..DL5 backdrop (64 samples each -> instant 360-degree skyline + parent fallback!)
-//   Wave 2: Mid-range outer DL0 & DL1..DL3 sorted by frustum-weighted distance
+// 4-tier strict priority ranking shared across mLoadQueue, mHostGenQueue, AND mReadyUploads:
+//   Tier 0: Near DL0 (frustum-weighted dist*(1.35f - 0.55f*dotFwd))
+//   Tier 1: DL1
+//   Tier 2: DL4..DL5 skyline shell (instant 360-degree horizon & quadtree parent fallback)
+//   Tier 3: DL2..DL3 mid-range fill
 inline SectionPriority ComputeSectionWaveAndScore(
     const SectionKey& key,
     float camX, float camZ,
     float fwdX, float fwdZ,
-    float nativeBlocks
+    float /*nativeBlocks*/
 ) noexcept {
     const float secBlocks = static_cast<float>(kSectionGridDim << key.detailLevel);
     const float cxW       = (static_cast<float>(key.secX) + 0.5f) * secBlocks;
     const float czW       = (static_cast<float>(key.secZ) + 0.5f) * secBlocks;
-    const float rawDist   = std::hypot(cxW - camX, czW - camZ);
     const float viewDist  = ComputeViewWeightedDist(cxW, czW, camX, camZ, fwdX, fwdZ);
-    if (key.detailLevel == 0u && rawDist <= nativeBlocks + 192.0f) {
+    if (key.detailLevel == 0u) {
         return SectionPriority{ 0u, viewDist };
     }
-    if (key.detailLevel >= 4u) {
+    if (key.detailLevel == 1u) {
         return SectionPriority{ 1u, viewDist };
     }
-    return SectionPriority{ 2u, viewDist + static_cast<float>(key.detailLevel) * 64.0f };
+    if (key.detailLevel >= 4u) {
+        return SectionPriority{ 2u, viewDist };
+    }
+    return SectionPriority{ 3u, viewDist + static_cast<float>(key.detailLevel) * 64.0f };
 }
 
 inline bool PriorityLess(const SectionPriority& a, const SectionPriority& b) noexcept {
     return (a.wave != b.wave) ? (a.wave < b.wave) : (a.score < b.score);
+}
+
+static_assert(sizeof(BedrockLodLiveColV1) == 16u, "BedrockLodLiveColV1 must be exactly 16 bytes");
+
+std::string SanitizeRemoteLevelName(const char* rawName) {
+    if (rawName == nullptr || rawName[0] == '\0') return {};
+    std::string out;
+    out.reserve(48u);
+    for (size_t i = 0u; rawName[i] != '\0' && out.size() < 48u; ++i) {
+        const unsigned char c = static_cast<unsigned char>(rawName[i]);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ' || c == '_' || c == '-') {
+            if (!out.empty() && out.back() != '_') out.push_back('_');
+        }
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    return out;
 }
 
 inline uint32_t CountEmptyColumns(const LodSection& sec) noexcept {
@@ -131,17 +152,17 @@ struct TreeBiomeProfile {
 
 constexpr TreeBiomeProfile GetTreeBiomeProfile(uint8_t treeKind) noexcept {
     switch (treeKind) {
-    case 1u:  return { 0.018f, 5u,  7u, 2u, 2u,  68u, 118u,  44u,  88u, 134u,  54u, 15u }; // Plains / Meadow (very sparse)
-    case 2u:  return { 0.340f, 5u,  7u, 3u, 2u,  58u, 108u,  36u,  94u, 138u,  62u, 22u }; // Forest / Flower Forest (oak + birch)
-    case 3u:  return { 0.300f, 5u,  8u, 3u, 2u,  94u, 138u,  64u, 112u, 152u,  78u, 20u }; // Birch Forest
-    case 4u:  return { 0.680f, 6u,  9u, 4u, 3u,  42u,  78u,  28u,  56u,  92u,  36u, 25u }; // Dark Forest (dense overlapping canopy)
-    case 5u:  return { 0.400f, 7u, 12u, 4u, 2u,  48u,  82u,  54u,  60u,  96u,  64u, 20u }; // Taiga / Old Growth Spruce
-    case 6u:  return { 0.640f, 8u, 16u, 5u, 3u,  46u, 126u,  32u,  66u, 148u,  42u, 25u }; // Jungle / Bamboo Jungle
-    case 7u:  return { 0.110f, 5u,  7u, 2u, 3u, 126u, 126u,  52u, 142u, 136u,  62u, 20u }; // Savanna (sparse flat acacia)
-    case 8u:  return { 0.260f, 5u,  8u, 3u, 3u, 244u, 167u, 193u, 250u, 194u, 212u, 35u }; // Cherry Grove (pastel pink!)
-    case 9u:  return { 0.340f, 5u,  8u, 3u, 3u,  72u,  94u,  48u,  58u,  80u,  44u, 25u }; // Swamp / Mangrove
-    case 10u: return { 0.620f, 6u,  9u, 4u, 3u, 122u, 128u, 118u, 108u, 114u, 106u, 30u }; // Pale Garden (desaturated pale oak)
-    case 11u: return { 0.380f, 7u, 11u, 4u, 2u,  54u,  86u,  64u, 218u, 232u, 240u, 35u }; // Snowy Taiga / Grove (frost-capped spruce)
+    case 1u:  return { 0.018f, 5u,  7u, 2u, 2u,  96u, 152u,  48u, 114u, 168u,  58u, 15u }; // Plains / Meadow (very sparse)
+    case 2u:  return { 0.340f, 5u,  7u, 3u, 2u,  82u, 146u,  44u, 118u, 162u,  74u, 22u }; // Forest / Flower Forest (oak + birch)
+    case 3u:  return { 0.300f, 5u,  8u, 3u, 2u, 118u, 162u,  76u, 134u, 174u,  88u, 20u }; // Birch Forest
+    case 4u:  return { 0.680f, 6u,  9u, 4u, 3u,  58u, 108u,  36u,  74u, 126u,  46u, 25u }; // Dark Forest (dense overlapping canopy)
+    case 5u:  return { 0.400f, 7u, 12u, 4u, 2u,  68u, 114u,  72u,  84u, 130u,  86u, 20u }; // Taiga / Old Growth Spruce
+    case 6u:  return { 0.640f, 8u, 16u, 5u, 3u,  52u, 166u,  28u,  76u, 186u,  42u, 25u }; // Jungle / Bamboo Jungle
+    case 7u:  return { 0.110f, 5u,  7u, 2u, 3u, 154u, 152u,  52u, 168u, 160u,  62u, 20u }; // Savanna (sparse flat acacia)
+    case 8u:  return { 0.260f, 5u,  8u, 3u, 3u, 244u, 167u, 193u, 250u, 194u, 212u, 35u }; // Cherry Grove (vivid 0xF4A7C1 pink!)
+    case 9u:  return { 0.340f, 5u,  8u, 3u, 3u,  92u, 112u,  54u,  78u,  98u,  48u, 25u }; // Swamp / Mangrove
+    case 10u: return { 0.620f, 6u,  9u, 4u, 3u, 132u, 138u, 120u, 118u, 124u, 110u, 30u }; // Pale Garden (desaturated pale oak)
+    case 11u: return { 0.380f, 7u, 11u, 4u, 2u,  74u, 118u,  84u, 224u, 236u, 244u, 35u }; // Snowy Taiga / Grove (frost-capped spruce)
     default:  return { 0.0f,   0u,  0u, 0u, 0u,   0u,   0u,   0u,   0u,   0u,   0u,  0u };
     }
 }
@@ -346,8 +367,8 @@ void BuildSectionFromHostSamples(
 
             if ((s.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u && surfY < seaY) {
                 // Topmost translucent water column FIRST, seafloor solid span SECOND
-                const int32_t depth = std::clamp(seaY - surfY, 1, 255);
-                const uint8_t wMeta = static_cast<uint8_t>(std::min(255, depth * 8));
+                const int32_t depth = std::clamp(seaY - surfY, 1, 127);
+                const uint8_t wMeta = static_cast<uint8_t>(std::min(127, depth * 4) & kSpanMetaPayloadMask);
                 outSec.spans.push_back(ColumnSpan::Make(
                     seaY, static_cast<uint32_t>(depth), 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
                     r, g, b, wMeta
@@ -501,6 +522,10 @@ void LodManager::Start(bool lowVramTier) noexcept {
             HostGenLoop(i);
         });
     }
+    mLivePatchThread = std::thread([this]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        LivePatchLoop();
+    });
     mSeederThread = std::thread([this]() {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         SeederLoop();
@@ -518,6 +543,7 @@ void LodManager::Stop() noexcept {
     if (!mRunning.exchange(false, std::memory_order_acq_rel)) return;
     mWorkerCv.notify_all();
     mHostGenCv.notify_all();
+    mLivePatchCv.notify_all();
     for (auto& th : mWorkers) {
         if (th.joinable()) th.join();
     }
@@ -526,6 +552,7 @@ void LodManager::Stop() noexcept {
         if (th.joinable()) th.join();
     }
     mHostGenThreads.clear();
+    if (mLivePatchThread.joinable()) mLivePatchThread.join();
     if (mPollerThread.joinable()) mPollerThread.join();
     if (mSeederThread.joinable()) mSeederThread.join();
     {
@@ -576,11 +603,12 @@ BedrockHostWorldMetaV1 LodManager::HostWorldMeta() const noexcept {
 
 void LodManager::ClearGeneratedCache() noexcept {
     {
-        std::lock_guard<std::mutex> wlk(mGenWriteMutex);
-        mPendingGenDbWrites.clear();
-    }
-    {
         std::lock_guard<std::mutex> lk(mStateMutex);
+        mWorldEpoch.fetch_add(1u, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+            mPendingGenDbWrites.clear();
+        }
         mDatabase.ClearGenSections();
         mCachedGenSectionCount.store(0u, std::memory_order_relaxed);
         mResidentGpuKeys.clear();
@@ -621,6 +649,8 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
             oldName = mActiveWorld.worldName;
             oldKey  = mActiveWorld.worldKey;
             if (keyChanged) {
+                // Bump epoch inside mStateMutex before releasing so in-flight workers cannot push stale sections into the new world
+                mWorldEpoch.fetch_add(1u, std::memory_order_acq_rel);
                 mDatabase.Close();
                 mDbOpenDim = -999;
                 mDesiredSections.clear();
@@ -652,12 +682,15 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
             std::lock_guard<std::mutex> wlk(mGenWriteMutex);
             mPendingGenDbWrites.clear();
         }
+        {
+            std::lock_guard<std::mutex> llk(mLivePatchMutex);
+            mLiveSnapshotQueue.clear();
+        }
         core::LogFormat("INFO", "[LodManager] World switched: \"%s\" (%s) -> \"%s\" (%s) [locked=%d method=%s]",
                         oldName.c_str(), oldKey.c_str(),
                         detected.worldName.c_str(), detected.worldKey.c_str(),
                         detected.isLocked ? 1 : 0,
                         detected.detectMethod.empty() ? "none" : detected.detectMethod.c_str());
-        mWorldEpoch.fetch_add(1u, std::memory_order_acq_rel);
         mPendingArenaClear.store(true, std::memory_order_release);
         mWorkerCv.notify_all();
     }
@@ -713,17 +746,29 @@ void LodManager::WorldPollerLoop() {
             }
 
             if (inWorld) {
-                auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(true);
-                if (detected.worldKey.empty() && haveHostMeta && hostMeta.levelName[0] != '\0') {
-                    // Realm / remote server / unindexed world identity from BedrockHostApiV1
-                    char keyBuf[160]{};
-                    std::snprintf(keyBuf, sizeof(keyBuf), "host_%s_%llX",
-                                  hostMeta.levelName, static_cast<unsigned long long>(hostMeta.randomSeed));
-                    detected.worldKey     = keyBuf;
-                    detected.worldName    = hostMeta.levelName;
-                    detected.detectMethod = "host_api";
-                    detected.isLocalSave  = false;
-                    detected.isLocked     = true;
+                // First probe strictly-locked local saves (db/LOCK or active wal_log).
+                // On Realms / remote servers (isLocalServer == 0 and no locked local save), NEVER fall back to
+                // an unrelated local singleplayer save — latch persistent remote_<sanitizedLevelName> in lod_cache\!
+                auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false);
+                if (!detected.isLocked) {
+                    if (haveHostMeta && hostMeta.isLocalServer == 0u) {
+                        const std::string cleanName = SanitizeRemoteLevelName(hostMeta.levelName);
+                        detected.worldKey     = cleanName.empty() ? std::string("remote_server") : (std::string("remote_") + cleanName);
+                        detected.worldName    = (hostMeta.levelName[0] != '\0') ? std::string(hostMeta.levelName) : std::string("Remote Server");
+                        detected.detectMethod = "remote_live";
+                        detected.isLocalSave  = false;
+                        detected.isLocked     = true;
+                    } else {
+                        detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(true);
+                        if (detected.worldKey.empty()) {
+                            const std::string cleanName = haveHostMeta ? SanitizeRemoteLevelName(hostMeta.levelName) : std::string{};
+                            detected.worldKey     = cleanName.empty() ? std::string("remote_server") : (std::string("remote_") + cleanName);
+                            detected.worldName    = (haveHostMeta && hostMeta.levelName[0] != '\0') ? std::string(hostMeta.levelName) : std::string("Remote Server");
+                            detected.detectMethod = "remote_fallback";
+                            detected.isLocalSave  = false;
+                            detected.isLocked     = true;
+                        }
+                    }
                 }
                 if (!detected.worldKey.empty()) {
                     ApplyDetectedWorld(detected);
@@ -761,6 +806,10 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         mPendingGenDbWrites.clear();
     }
     {
+        std::lock_guard<std::mutex> llk(mLivePatchMutex);
+        mLiveSnapshotQueue.clear();
+    }
+    {
         std::lock_guard<std::mutex> lk(mStateMutex);
         mDatabase.Close();
         mDbOpenDim = -999;
@@ -792,19 +841,24 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
 void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float nativeBlocks, float targetLodBlocks) {
     mDesiredSections.clear();
 
-    // Quadtree concentric rings (DL 0..5) + full-horizon coarse backdrop (DL4..DL5):
-    //   DL0 ( 64m): [minInnerR .. 384m] (~113 tiles)
-    //   DL1 (128m): [384m      .. 768m] (~113 tiles)
-    //   DL2 (256m): [768m     .. 1536m] (~113 tiles)
-    //   DL3 (512m): [1536m    .. 2560m] (~80  tiles)
-    //   DL4 (1024m): [0 .. maxR]        (~25-60 tiles, coarse parent fallback)
-    //   DL5 (2048m): [0 .. maxR]        (when maxR > 2048m, coarse skyline)
-    const bool  lowVram     = mLowVramTier.load(std::memory_order_relaxed);
-    const float maxR        = std::clamp(targetLodBlocks, 256.0f, lowVram ? 4096.0f : 8192.0f);
-    const float minInnerR   = std::max(0.0f, nativeBlocks - 128.0f);
+    // Quadtree concentric rings (DL 0..5) with exact AABB-overlap inclusion:
+    //   DL0 (  64m): [max(0, nativeBlocks - 64) .. nativeBlocks + 320m (Desktop) / +192m (4GB)]
+    //   DL1 ( 128m): [dl0Outer .. max(768m,  dl0Outer + 256m)]
+    //   DL2 ( 256m): [dl1Outer .. max(1536m, dl1Outer + 512m)]
+    //   DL3 ( 512m): [dl2Outer .. max(2560m, dl2Outer + 1024m)]
+    //   DL4 (1024m): [0 .. maxR] (full-horizon coarse skyline + parent fallback)
+    //   DL5 (2048m): [0 .. maxR] (when maxR > 2048m)
+    const bool   lowVram     = mLowVramTier.load(std::memory_order_relaxed);
+    const float  maxR        = std::clamp(targetLodBlocks, 256.0f, lowVram ? 4096.0f : 8192.0f);
+    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 64.0f);
+    const float  dl0Outer    = std::min(maxR, nativeBlocks + (lowVram ? 192.0f : 320.0f));
+    const float  dl1Outer    = std::min(maxR, std::max(768.0f,  dl0Outer + 256.0f));
+    const float  dl2Outer    = std::min(maxR, std::max(1536.0f, dl1Outer + 512.0f));
+    const float  dl3Outer    = std::min(maxR, std::max(2560.0f, dl2Outer + 1024.0f));
     const size_t maxSections = lowVram ? 640u : 2048u;
 
-    static constexpr float kRingOuter[6] = { 384.0f, 768.0f, 1536.0f, 2560.0f, 8192.0f, 16384.0f };
+    const float ringInner[6] = { dl0Inner, dl0Outer, dl1Outer, dl2Outer, 0.0f, 0.0f };
+    const float ringOuter[6] = { dl0Outer, dl1Outer, dl2Outer, dl3Outer, maxR, maxR };
 
     struct RingCand {
         SectionPriority prio;
@@ -814,28 +868,41 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     allCands.reserve(maxSections + 256u);
 
     for (uint8_t dl = 0u; dl < 6u; ++dl) {
-        const float rOuter = std::min(kRingOuter[dl], maxR);
-        // Coarse DL4..DL5 tiles always span [0 .. maxR] so every inner DL0..DL3 tile always has a resident parent fallback.
-        const float rInner = (dl >= 4u)
-            ? 0.0f
-            : ((dl == 0u) ? minInnerR : std::min(kRingOuter[dl - 1u], maxR));
+        const float rInner = ringInner[dl];
+        const float rOuter = ringOuter[dl];
         if (rOuter <= rInner) continue;
         // Skip DL5 when maxR <= 2048m (DL4 already covers 2048m in ~21 tiny tiles!)
         if (dl == 5u && maxR <= 2048.0f) continue;
 
         const int32_t secBlocks = static_cast<int32_t>(kSectionGridDim) << dl;
+        const float   secSizeF  = static_cast<float>(secBlocks);
         const int32_t cSx = FloorDivPow2(static_cast<int32_t>(std::floor(camPos[0])), 6 + dl);
         const int32_t cSz = FloorDivPow2(static_cast<int32_t>(std::floor(camPos[2])), 6 + dl);
-        const int32_t rad = static_cast<int32_t>(std::ceil(rOuter / static_cast<float>(secBlocks))) + 1;
+        const int32_t rad = static_cast<int32_t>(std::ceil(rOuter / secSizeF)) + 1;
 
         for (int32_t dz = -rad; dz <= rad; ++dz) {
             for (int32_t dx = -rad; dx <= rad; ++dx) {
-                const float cxW  = (static_cast<float>(cSx + dx) + 0.5f) * static_cast<float>(secBlocks);
-                const float czW  = (static_cast<float>(cSz + dz) + 0.5f) * static_cast<float>(secBlocks);
-                const float dist = std::hypot(cxW - camPos[0], czW - camPos[2]);
-                if (rInner > 0.0f && (dist + static_cast<float>(secBlocks) * 0.72f < rInner)) continue;
-                if (dist - static_cast<float>(secBlocks) * 0.72f > rOuter) continue;
-                const SectionKey k{ dl, cSx + dx, cSz + dz };
+                const int32_t sx   = cSx + dx;
+                const int32_t sz   = cSz + dz;
+                const float   minX = static_cast<float>(sx) * secSizeF;
+                const float   maxX = minX + secSizeF;
+                const float   minZ = static_cast<float>(sz) * secSizeF;
+                const float   maxZ = minZ + secSizeF;
+
+                // Exact AABB-vs-annulus overlap: NEVER skip a DL0 tile merely because its center < nativeBlocks!
+                const float nearX   = std::clamp(camPos[0], minX, maxX);
+                const float nearZ   = std::clamp(camPos[2], minZ, maxZ);
+                const float minDist = std::hypot(nearX - camPos[0], nearZ - camPos[2]);
+                if (minDist > rOuter) continue;
+
+                if (rInner > 0.0f) {
+                    const float farX    = (std::fabs(minX - camPos[0]) > std::fabs(maxX - camPos[0])) ? minX : maxX;
+                    const float farZ    = (std::fabs(minZ - camPos[2]) > std::fabs(maxZ - camPos[2])) ? minZ : maxZ;
+                    const float maxDist = std::hypot(farX - camPos[0], farZ - camPos[2]);
+                    if (maxDist < rInner) continue;
+                }
+
+                const SectionKey k{ dl, sx, sz };
                 const SectionPriority prio = ComputeSectionWaveAndScore(
                     k, camPos[0], camPos[2], mCamFwdXZ[0], mCamFwdXZ[1], nativeBlocks
                 );
@@ -844,7 +911,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
         }
     }
 
-    // Two-wave global sort: Wave 0 (near DL0) -> Wave 1 (coarse DL4..DL5 backdrop) -> Wave 2 (mid DL1..DL3)
+    // Strict 4-tier global sort: Tier 0 (near DL0) -> Tier 1 (DL1) -> Tier 2 (DL4..DL5 skyline) -> Tier 3 (DL2..DL3)
     std::sort(allCands.begin(), allCands.end(), [](const RingCand& a, const RingCand& b) {
         return PriorityLess(a.prio, b.prio);
     });
@@ -853,31 +920,21 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     const size_t cap = std::min(allCands.size(), maxSections);
     std::vector<SectionKey> nextDesired;
     nextDesired.reserve(cap);
-    std::vector<SectionKey> wave01Front;
-    wave01Front.reserve(128u);
 
     for (size_t i = 0u; i < cap; ++i) {
         const SectionKey& k = allCands[i].key;
         nextDesired.push_back(k);
-        // Skip any section already resident in LodGpuArena (eliminates qDb=897 redundant reload thrash every 32m!)
+        // Skip any section already resident in LodGpuArena (eliminates redundant reload thrash every 32m!)
         if (mResidentGpuKeys.find(k) != mResidentGpuKeys.end()) continue;
         if (mInFlightKeys.find(k) == mInFlightKeys.end() &&
             mHostGenQueuedKeys.find(k) == mHostGenQueuedKeys.end() &&
             mMissingDbKeys.find(k) == mMissingDbKeys.end() &&
             mLoadQueue.size() < 4096u) {
             mInFlightKeys.insert(k);
-            if (allCands[i].prio.wave <= 1u) {
-                wave01Front.push_back(k);
-            } else {
-                mLoadQueue.push_back(k);
-            }
+            mLoadQueue.push_back(k);
         }
     }
     mDesiredSections.swap(nextDesired);
-    // Prepend Wave 0 (near DL0) & Wave 1 (coarse skyline) in exact priority order ahead of Wave 2!
-    for (auto it = wave01Front.rbegin(); it != wave01Front.rend(); ++it) {
-        mLoadQueue.push_front(*it);
-    }
     mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
 }
 
@@ -888,20 +945,29 @@ void LodManager::UpdateCameraAndBudget(
     float       targetLodDistBlocks,
     bool        lowVramTier
 ) noexcept {
+    // G-06: Guard against NaN/Inf before std::floor / int32_t casts
+    if (camPos == nullptr ||
+        !std::isfinite(camPos[0]) || !std::isfinite(camPos[1]) || !std::isfinite(camPos[2]) ||
+        !std::isfinite(nativeRenderDistBlocks) || !std::isfinite(targetLodDistBlocks)) {
+        return;
+    }
+
     // O(1) render-thread update: ZERO synchronous filesystem I/O (WorldPollerLoop handles all disk probes!)
     mLowVramTier.store(lowVramTier, std::memory_order_relaxed);
     MarkInWorldActive(true);
 
-    const int32_t cx = FloorDivPow2(static_cast<int32_t>(std::floor(camPos[0])), 5); // 32m hysteresis
-    const int32_t cz = FloorDivPow2(static_cast<int32_t>(std::floor(camPos[2])), 5);
+    const float clampedX = std::clamp(camPos[0], -30000000.0f, 30000000.0f);
+    const float clampedZ = std::clamp(camPos[2], -30000000.0f, 30000000.0f);
+    const int32_t cx = FloorDivPow2(static_cast<int32_t>(std::floor(clampedX)), 5); // 32m hysteresis
+    const int32_t cz = FloorDivPow2(static_cast<int32_t>(std::floor(clampedZ)), 5);
 
     bool needWake = false;
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
-        mCamPos[0]       = camPos[0];
-        mCamPos[1]       = camPos[1];
-        mCamPos[2]       = camPos[2];
-        if (camFwdXZ != nullptr) {
+        mCamPos[0]       = clampedX;
+        mCamPos[1]       = std::clamp(camPos[1], -512.0f, 4096.0f);
+        mCamPos[2]       = clampedZ;
+        if (camFwdXZ != nullptr && std::isfinite(camFwdXZ[0]) && std::isfinite(camFwdXZ[1])) {
             const float fl = std::hypot(camFwdXZ[0], camFwdXZ[1]);
             if (fl > 1e-4f) {
                 mCamFwdXZ[0] = camFwdXZ[0] / fl;
@@ -919,7 +985,7 @@ void LodManager::UpdateCameraAndBudget(
             mLastRingCz     = cz;
             mLastRingNative = nativeRenderDistBlocks;
             mLastRingTarget = targetLodDistBlocks;
-            RebuildDesiredRingSetLocked(camPos, nativeRenderDistBlocks, targetLodDistBlocks);
+            RebuildDesiredRingSetLocked(mCamPos, nativeRenderDistBlocks, targetLodDistBlocks);
             needWake = !mLoadQueue.empty();
         }
     }
@@ -942,7 +1008,8 @@ void LodManager::NotifyLiveChunkBuilt(int32_t cx, int32_t /*cy*/, int32_t cz) no
             mMissingDbKeys.find(k) == mMissingDbKeys.end() &&
             mLoadQueue.size() < 2048u) {
             mInFlightKeys.insert(k);
-            mLoadQueue.push_front(k);
+            mLoadQueue.push_back(k);
+            mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
             needWake = true;
         }
     }
@@ -961,6 +1028,28 @@ void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t /*by*/, int32_t bz) 
     }
     mIncrementalSeedNeeded.store(true, std::memory_order_release);
     NotifyLiveChunkBuilt(bx >> 4, 0, bz >> 4);
+}
+
+void LodManager::OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noexcept {
+    if (!mRunning.load(std::memory_order_acquire) || snapshot.colCount == 0u || snapshot.colCount > 256u) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mLivePatchMutex);
+        // Replace existing queued snapshot for the same chunk, or append up to bounded 256-chunk queue
+        for (auto& existing : mLiveSnapshotQueue) {
+            if (existing.chunkX == snapshot.chunkX && existing.chunkZ == snapshot.chunkZ && existing.dimId == snapshot.dimId) {
+                existing = snapshot;
+                mLivePatchCv.notify_one();
+                return;
+            }
+        }
+        if (mLiveSnapshotQueue.size() >= 256u) {
+            mLiveSnapshotQueue.pop_front();
+        }
+        mLiveSnapshotQueue.push_back(snapshot);
+    }
+    mLivePatchCv.notify_one();
 }
 
 void LodManager::RequestSectionLoad(const SectionKey& key) noexcept {
@@ -998,13 +1087,66 @@ void LodManager::ClearResidentGpuKeys() noexcept {
     mLastRingCz = 0x7FFFFFFF;
 }
 
+void LodManager::PushReadyUploadLocked(ReadySectionUpload&& up, size_t maxReady) noexcept {
+    // Deduplicate: replace any pending upload for the same section key in place
+    for (auto& existing : mReadyUploads) {
+        if (existing.key == up.key) {
+            existing = std::move(up);
+            mInFlightKeys.insert(existing.key);
+            return;
+        }
+    }
+    if (mReadyUploads.size() < maxReady) {
+        mInFlightKeys.insert(up.key);
+        mReadyUploads.push_back(std::move(up));
+        return;
+    }
+    // Queue full: evict the strictly lowest-priority pending upload if incoming has higher priority (prevents DL0 starvation!)
+    const SectionPriority incPrio = ComputeSectionWaveAndScore(
+        up.key, mCamPos[0], mCamPos[2], mCamFwdXZ[0], mCamFwdXZ[1], mNativeBlocks
+    );
+    size_t worstIdx = mReadyUploads.size();
+    SectionPriority worstPrio = incPrio;
+    for (size_t i = 0u; i < mReadyUploads.size(); ++i) {
+        const SectionPriority p = ComputeSectionWaveAndScore(
+            mReadyUploads[i].key, mCamPos[0], mCamPos[2], mCamFwdXZ[0], mCamFwdXZ[1], mNativeBlocks
+        );
+        if (PriorityLess(worstPrio, p)) {
+            worstPrio = p;
+            worstIdx  = i;
+        }
+    }
+    if (worstIdx < mReadyUploads.size()) {
+        mInFlightKeys.erase(mReadyUploads[worstIdx].key);
+        mInFlightKeys.insert(up.key);
+        mReadyUploads[worstIdx] = std::move(up);
+    } else {
+        mInFlightKeys.erase(up.key);
+    }
+}
+
 void LodManager::DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept {
     outUploads.clear();
     std::lock_guard<std::mutex> lk(mStateMutex);
+    // Strict 4-tier priority dequeue on mReadyUploads (no blind FIFO!)
     while (!mReadyUploads.empty() && outUploads.size() < maxCount) {
-        mInFlightKeys.erase(mReadyUploads.front().key);
-        outUploads.push_back(std::move(mReadyUploads.front()));
-        mReadyUploads.pop_front();
+        size_t bestIdx = 0u;
+        SectionPriority bestPrio{ 255u, 1e30f };
+        for (size_t i = 0u; i < mReadyUploads.size(); ++i) {
+            const SectionPriority prio = ComputeSectionWaveAndScore(
+                mReadyUploads[i].key, mCamPos[0], mCamPos[2], mCamFwdXZ[0], mCamFwdXZ[1], mNativeBlocks
+            );
+            if (PriorityLess(prio, bestPrio)) {
+                bestPrio = prio;
+                bestIdx  = i;
+            }
+        }
+        mInFlightKeys.erase(mReadyUploads[bestIdx].key);
+        outUploads.push_back(std::move(mReadyUploads[bestIdx]));
+        if (bestIdx + 1u < mReadyUploads.size()) {
+            mReadyUploads[bestIdx] = std::move(mReadyUploads.back());
+        }
+        mReadyUploads.pop_back();
     }
 }
 
@@ -1016,12 +1158,7 @@ void LodManager::RequeueReadyUpload(ReadySectionUpload&& up) noexcept {
         return;
     }
     const size_t maxReady = mLowVramTier.load(std::memory_order_relaxed) ? 96u : 320u;
-    if (mReadyUploads.size() < maxReady) {
-        mInFlightKeys.insert(up.key);
-        mReadyUploads.push_back(std::move(up));
-    } else {
-        mInFlightKeys.erase(up.key);
-    }
+    PushReadyUploadLocked(std::move(up), maxReady);
 }
 
 void LodManager::EnqueueRealUpgradeLocked(const SectionKey& key, bool isCompleteReal) noexcept {
@@ -1038,12 +1175,13 @@ void LodManager::EnqueueRealUpgradeLocked(const SectionKey& key, bool isComplete
             mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
         }
     }
-    // Always re-enqueue currently desired keys at the front of mLoadQueue so real chunks instantly upgrade gen tiles!
+    // Always re-enqueue currently desired keys into mLoadQueue (strict priority dequeue picks Tier 0 DL0 first!)
     const bool isDesired = (std::find(mDesiredSections.begin(), mDesiredSections.end(), key) != mDesiredSections.end());
     if (isDesired && mLoadQueue.size() < 4096u) {
-        mInFlightKeys.insert(key);
-        mLoadQueue.push_front(key);
-        mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
+        if (mInFlightKeys.insert(key).second) {
+            mLoadQueue.push_back(key);
+            mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1148,8 +1286,23 @@ void LodManager::WorkerLoop() {
         {
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mLoadQueue.empty()) continue;
-            key = mLoadQueue.front();
-            mLoadQueue.pop_front();
+            // Strict 4-tier priority dequeue on mLoadQueue (no blind FIFO!)
+            const float camX    = mCamPos[0];
+            const float camZ    = mCamPos[2];
+            const float fwdX    = mCamFwdXZ[0];
+            const float fwdZ    = mCamFwdXZ[1];
+            const float natBlks = mNativeBlocks;
+            size_t bestIdx = 0u;
+            SectionPriority bestPrio{ 255u, 1e30f };
+            for (size_t i = 0u; i < mLoadQueue.size(); ++i) {
+                const SectionPriority prio = ComputeSectionWaveAndScore(
+                    mLoadQueue[i], camX, camZ, fwdX, fwdZ, natBlks
+                );
+                if (PriorityLess(prio, bestPrio)) { bestPrio = prio; bestIdx = i; }
+            }
+            key = mLoadQueue[bestIdx];
+            mLoadQueue[bestIdx] = mLoadQueue.back();
+            mLoadQueue.pop_back();
             mDbQueueDepth.store(static_cast<uint32_t>(mLoadQueue.size()), std::memory_order_relaxed);
             dimId      = mActiveDimId.load(std::memory_order_relaxed);
             startEpoch = mWorldEpoch.load(std::memory_order_acquire);
@@ -1183,8 +1336,8 @@ void LodManager::WorkerLoop() {
                     if (const BedrockHostApiV1* hostApi = QueryHostApi()) {
                         if (GenerateHostSectionForKey(hostApi, dimId, key, worldSeed, hybridCoarseBuf, hybridFull64, genSec)) {
                             haveGen = true;
+                            std::lock_guard<std::mutex> wlk(mGenWriteMutex);
                             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
-                                std::lock_guard<std::mutex> wlk(mGenWriteMutex);
                                 mPendingGenDbWrites.push_back(genSec);
                                 FlushPendingGenWritesLocked(false);
                             }
@@ -1208,12 +1361,14 @@ void LodManager::WorkerLoop() {
                     bool pushed = false;
                     {
                         std::lock_guard<std::mutex> slk(mStateMutex);
-                        mInFlightKeys.erase(key);
-                        if (mHostGenQueuedKeys.find(key) == mHostGenQueuedKeys.end() && mHostGenQueue.size() < 4096u) {
-                            mHostGenQueuedKeys.insert(key);
-                            mHostGenQueue.push_back(key);
-                            mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
-                            pushed = true;
+                        if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+                            mInFlightKeys.erase(key);
+                            if (mHostGenQueuedKeys.find(key) == mHostGenQueuedKeys.end() && mHostGenQueue.size() < 4096u) {
+                                mHostGenQueuedKeys.insert(key);
+                                mHostGenQueue.push_back(key);
+                                mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
+                                pushed = true;
+                            }
                         }
                     }
                     if (pushed) mHostGenCv.notify_one();
@@ -1224,21 +1379,27 @@ void LodManager::WorkerLoop() {
 
         if (!haveSection) {
             std::lock_guard<std::mutex> slk(mStateMutex);
-            mInFlightKeys.erase(key);
-            // NEVER permanently blacklist Overworld sections while HostWorldGen is enabled — even if the host
-            // sampler hasn't finished hooking on frame 0, they must remain eligible to generate once it locks!
-            if (dimId != 0 || !cfg.enableHostWorldGen) {
-                mMissingDbKeys.insert(key);
+            if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+                mInFlightKeys.erase(key);
+                // NEVER permanently blacklist Overworld sections while HostWorldGen is enabled — even if the host
+                // sampler hasn't finished hooking on frame 0, they must remain eligible to generate once it locks!
+                if (dimId != 0 || !cfg.enableHostWorldGen) {
+                    mMissingDbKeys.insert(key);
+                }
             }
             continue;
         }
+
+        if (mWorldEpoch.load(std::memory_order_acquire) != startEpoch) continue;
 
         SectionMeshResult mesh{};
         LodMesher::BuildSectionMesh(sec, mesh);
         if (mesh.opaqueQuads.empty() && mesh.waterQuads.empty()) {
             std::lock_guard<std::mutex> slk(mStateMutex);
-            mInFlightKeys.erase(key);
-            if (isCompleteReal) mKnownRealSections.insert(key);
+            if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+                mInFlightKeys.erase(key);
+                if (isCompleteReal) mKnownRealSections.insert(key);
+            }
             continue;
         }
 
@@ -1251,12 +1412,10 @@ void LodManager::WorkerLoop() {
 
         {
             std::lock_guard<std::mutex> slk(mStateMutex);
-            if (isCompleteReal) mKnownRealSections.insert(key);
-            const size_t maxReady = mLowVramTier.load(std::memory_order_relaxed) ? 96u : 320u;
-            if (mReadyUploads.size() < maxReady) {
-                mReadyUploads.push_back(std::move(up));
-            } else {
-                mInFlightKeys.erase(key);
+            if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+                if (isCompleteReal) mKnownRealSections.insert(key);
+                const size_t maxReady = mLowVramTier.load(std::memory_order_relaxed) ? 96u : 320u;
+                PushReadyUploadLocked(std::move(up), maxReady);
             }
         }
     }
@@ -1283,7 +1442,7 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
     // Multi-threaded lock-free HostWorldGen pool:
     //   - Desktop8GB+: 2..4 threads @ THREAD_PRIORITY_BELOW_NORMAL (0 Sleep per section!)
     //   - LowVram4GB : 2 threads @ THREAD_PRIORITY_LOWEST (Sleep(1) every 8 sections)
-    //   - View-cone weighted priority: sections in front of the camera pop in 2x-3x faster.
+    //   - View-cone weighted 4-tier priority: near DL0 -> DL1 -> DL4..DL5 skyline -> DL2..DL3.
     //   - Multi-res strides: DL0=64(quart-dedup 16x16), DL1..DL3=16x16, DL4..DL5=8x8 (<=256 lock-free queries/section!).
     uint32_t genCounter = 0u;
     std::vector<BedrockHostTerrainSampleV1> coarseBuf;
@@ -1313,36 +1472,42 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
         if (!mRunning.load(std::memory_order_acquire)) break;
         if (workerIndex >= mAllowedGenWorkers.load(std::memory_order_acquire)) continue;
 
+        bool flushIdle = false;
         {
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mHostGenQueue.empty()) {
-                std::lock_guard<std::mutex> wlk(mGenWriteMutex);
-                FlushPendingGenWritesLocked(true);
-                continue;
+                flushIdle = true;
+            } else {
+                // Strict 4-tier priority selection: Tier 0 (DL0) -> Tier 1 (DL1) -> Tier 2 (DL4..DL5) -> Tier 3 (DL2..DL3)
+                const float camX    = mCamPos[0];
+                const float camZ    = mCamPos[2];
+                const float fwdX    = mCamFwdXZ[0];
+                const float fwdZ    = mCamFwdXZ[1];
+                const float natBlks = mNativeBlocks;
+                size_t bestIdx = 0u;
+                SectionPriority bestPrio{ 255u, 1e30f };
+                for (size_t i = 0u; i < mHostGenQueue.size(); ++i) {
+                    const SectionPriority prio = ComputeSectionWaveAndScore(
+                        mHostGenQueue[i], camX, camZ, fwdX, fwdZ, natBlks
+                    );
+                    if (PriorityLess(prio, bestPrio)) { bestPrio = prio; bestIdx = i; }
+                }
+                key = mHostGenQueue[bestIdx];
+                mHostGenQueue[bestIdx] = mHostGenQueue.back();
+                mHostGenQueue.pop_back();
+                mHostGenQueuedKeys.erase(key);
+                mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
+                dimId      = mActiveDimId.load(std::memory_order_relaxed);
+                startEpoch = mWorldEpoch.load(std::memory_order_acquire);
+                worldSeed  = static_cast<uint64_t>(mHostMeta.randomSeed);
+                if (mActiveWorld.worldKey.empty() || !EnsureDatabaseOpenForDim(dimId)) continue;
             }
-            // Two-wave priority selection: Wave 0 (near DL0) -> Wave 1 (coarse DL4..DL5 skyline) -> Wave 2 (mid DL1..DL3)
-            const float camX    = mCamPos[0];
-            const float camZ    = mCamPos[2];
-            const float fwdX    = mCamFwdXZ[0];
-            const float fwdZ    = mCamFwdXZ[1];
-            const float natBlks = mNativeBlocks;
-            size_t bestIdx = 0u;
-            SectionPriority bestPrio{ 255u, 1e30f };
-            for (size_t i = 0u; i < mHostGenQueue.size(); ++i) {
-                const SectionPriority prio = ComputeSectionWaveAndScore(
-                    mHostGenQueue[i], camX, camZ, fwdX, fwdZ, natBlks
-                );
-                if (PriorityLess(prio, bestPrio)) { bestPrio = prio; bestIdx = i; }
-            }
-            key = mHostGenQueue[bestIdx];
-            mHostGenQueue[bestIdx] = mHostGenQueue.back();
-            mHostGenQueue.pop_back();
-            mHostGenQueuedKeys.erase(key);
-            mHostGenQueueDepth.store(static_cast<uint32_t>(mHostGenQueue.size()), std::memory_order_relaxed);
-            dimId      = mActiveDimId.load(std::memory_order_relaxed);
-            startEpoch = mWorldEpoch.load(std::memory_order_acquire);
-            worldSeed  = static_cast<uint64_t>(mHostMeta.randomSeed);
-            if (mActiveWorld.worldKey.empty() || !EnsureDatabaseOpenForDim(dimId)) continue;
+        }
+        if (flushIdle) {
+            // Release mStateMutex BEFORE taking mGenWriteMutex / running LZ4 + SQLite disk commit!
+            std::lock_guard<std::mutex> wlk(mGenWriteMutex);
+            FlushPendingGenWritesLocked(true);
+            continue;
         }
 
         const auto cfg = core::SettingsManager::Instance().Snapshot();
@@ -1371,24 +1536,222 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
                 const size_t maxReady = lowVramNow ? 96u : 320u;
-                if (mReadyUploads.size() < maxReady) {
-                    mInFlightKeys.insert(key);
-                    mReadyUploads.push_back(std::move(up));
-                }
+                PushReadyUploadLocked(std::move(up), maxReady);
             }
         }
 
         // Batched SQLite WAL persistence (flushes every 12 sections or 250ms, never serializing workers per section!)
-        if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+        {
             std::lock_guard<std::mutex> wlk(mGenWriteMutex);
-            mPendingGenDbWrites.push_back(std::move(sec));
-            FlushPendingGenWritesLocked(false);
+            if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
+                mPendingGenDbWrites.push_back(std::move(sec));
+                FlushPendingGenWritesLocked(false);
+            }
         }
 
         if (lowVramNow && ((++genCounter & 7u) == 0u)) {
             ::Sleep(1u); // Preserve RTX 3050 4GB laptop CPU/thermal headroom
         }
     }
+}
+
+void LodManager::LivePatchLoop() {
+    // Patches live client RAM LevelChunk snapshots (Realms + local builds/torches) directly into DL0 sections,
+    // persists to dim_<id>.sqlite (superseding generated columns), cascades DL1..DL4 preserving blockLight4, and queues GPU upload.
+    LodDatabase patchDb;
+    std::string openWorldKey;
+    int32_t     openDimId = -999;
+
+    auto patchChunkIntoDl0Section = [](const LodSection& existing, const std::vector<BedrockLodLiveChunkV1>& chunks, const SectionKey& dl0Key, LodSection& outSec) {
+        outSec = {};
+        outSec.key = dl0Key;
+        outSec.spans.reserve(std::max<size_t>(existing.spans.size(), 4096u));
+
+        // Map local chunk slot (0..15) -> pointer into chunks batch
+        const BedrockLodLiveChunkV1* liveGrid[16]{};
+        for (const auto& ch : chunks) {
+            const int32_t lx = ch.chunkX - dl0Key.secX * 4;
+            const int32_t lz = ch.chunkZ - dl0Key.secZ * 4;
+            if (lx >= 0 && lx < 4 && lz >= 0 && lz < 4) {
+                liveGrid[lz * 4 + lx] = &ch;
+            }
+        }
+
+        for (uint32_t sz = 0u; sz < kSectionGridDim; ++sz) {
+            const uint32_t czLocal = sz >> 4u;
+            const uint32_t bzLocal = sz & 15u;
+            for (uint32_t sx = 0u; sx < kSectionGridDim; ++sx) {
+                const uint32_t cxLocal = sx >> 4u;
+                const uint32_t bxLocal = sx & 15u;
+                const uint32_t secCol  = sz * kSectionGridDim + sx;
+                outSec.colOffsets[secCol] = static_cast<uint32_t>(outSec.spans.size());
+
+                const BedrockLodLiveChunkV1* live = liveGrid[czLocal * 4u + cxLocal];
+                if (live != nullptr) {
+                    const uint32_t chCol = bzLocal * 16u + bxLocal;
+                    if (chCol < live->colCount) {
+                        const BedrockLodLiveColV1& col = live->cols[chCol];
+                        const bool hasWater  = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_WATER) != 0u;
+                        const bool hasSolid  = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_SOLID) != 0u;
+                        const bool isFoliage = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE) != 0u;
+                        const bool isDirEmit = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u;
+                        const bool isCool    = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT) != 0u;
+                        const bool grassSide = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_GRASS_SIDE) != 0u;
+                        const uint8_t blkL   = static_cast<uint8_t>(col.blockLight4 & 0x0Fu);
+                        int32_t topY         = kWorldMinY;
+                        bool    wroteAny     = false;
+
+                        if (hasWater) {
+                            const int32_t wTop = std::clamp<int32_t>(col.waterTopY, kWorldMinY, 384);
+                            const int32_t wBot = std::clamp<int32_t>(col.waterBottomY, kWorldMinY, wTop);
+                            const uint32_t wH  = static_cast<uint32_t>(std::max(1, wTop - wBot + 1));
+                            const uint8_t  wMeta = static_cast<uint8_t>(std::min<uint32_t>(wH, 127u) & kSpanMetaPayloadMask);
+                            // Extract optional water tint from reserved or default rich Bedrock water blue
+                            const uint8_t wr = 45u, wg = 115u, wb = 210u;
+                            outSec.spans.push_back(ColumnSpan::Make(
+                                wTop, wH, 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
+                                wr, wg, wb, wMeta
+                            ));
+                            topY     = wTop;
+                            wroteAny = true;
+                        }
+                        if (hasSolid) {
+                            const int32_t sTop = std::clamp<int32_t>(col.solidTopY, kWorldMinY, 384);
+                            const int32_t sBot = std::clamp<int32_t>(col.solidBottomY, kWorldMinY, sTop);
+                            const uint32_t sH  = static_cast<uint32_t>(std::max(1, sTop - sBot + 1));
+                            const uint8_t  r   = static_cast<uint8_t>((col.solidRgb24 >> 16u) & 0xFFu);
+                            const uint8_t  g   = static_cast<uint8_t>((col.solidRgb24 >> 8u)  & 0xFFu);
+                            const uint8_t  b   = static_cast<uint8_t>( col.solidRgb24         & 0xFFu);
+                            const uint8_t  sFlags = static_cast<uint8_t>(
+                                kSpanFlagSolid |
+                                (isFoliage ? kSpanFlagFoliage : 0u) |
+                                (isDirEmit ? kSpanFlagEmissive : 0u)
+                            );
+                            const uint8_t  sMeta = static_cast<uint8_t>(
+                                (grassSide ? 1u : 0u) |
+                                ((blkL > 0u && isCool) ? kSpanMetaCoolLight : 0u)
+                            );
+                            const uint8_t  skyL = hasWater ? 6u : 15u;
+                            outSec.spans.push_back(ColumnSpan::Make(sTop, sH, skyL, blkL, sFlags, r, g, b, sMeta));
+                            if (!wroteAny || sTop > topY) topY = sTop;
+                            wroteAny = true;
+                        }
+                        outSec.maxHeightMap[secCol] = wroteAny
+                            ? static_cast<uint16_t>(std::clamp(topY - kWorldMinY, 0, 1023))
+                            : 0u;
+                        continue;
+                    }
+                }
+
+                // Preserve existing columns for chunks not in this patch batch
+                if (!existing.Empty()) {
+                    const uint32_t eb = existing.colOffsets[secCol];
+                    const uint32_t ee = existing.colOffsets[secCol + 1u];
+                    outSec.maxHeightMap[secCol] = existing.maxHeightMap[secCol];
+                    if (ee > eb) {
+                        outSec.spans.insert(outSec.spans.end(), existing.spans.begin() + eb, existing.spans.begin() + ee);
+                    }
+                } else {
+                    outSec.maxHeightMap[secCol] = 0u;
+                }
+            }
+        }
+        outSec.colOffsets[kSectionColumns] = static_cast<uint32_t>(outSec.spans.size());
+    };
+
+    while (mRunning.load(std::memory_order_acquire)) {
+        std::vector<BedrockLodLiveChunkV1> batch;
+        {
+            std::unique_lock<std::mutex> ulk(mLivePatchMutex);
+            mLivePatchCv.wait_for(ulk, std::chrono::milliseconds(150), [&]() {
+                return !mRunning.load(std::memory_order_acquire) || !mLiveSnapshotQueue.empty();
+            });
+            if (!mRunning.load(std::memory_order_acquire)) break;
+            while (!mLiveSnapshotQueue.empty() && batch.size() < 16u) {
+                batch.push_back(mLiveSnapshotQueue.front());
+                mLiveSnapshotQueue.pop_front();
+            }
+        }
+        if (batch.empty()) continue;
+
+        std::string worldKey;
+        int32_t     dimId    = 0;
+        uint32_t    curEpoch = 0u;
+        {
+            std::lock_guard<std::mutex> slk(mStateMutex);
+            worldKey = mActiveWorld.worldKey;
+            dimId    = mActiveDimId.load(std::memory_order_relaxed);
+            curEpoch = mWorldEpoch.load(std::memory_order_acquire);
+        }
+        if (worldKey.empty() || dimId < 0) {
+            // World key not yet latched (e.g. first 250ms entering Realm): re-queue briefly and wake WorldPoller
+            mForceWorldPoll.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> llk(mLivePatchMutex);
+                for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
+                    if (mLiveSnapshotQueue.size() < 256u) mLiveSnapshotQueue.push_front(*it);
+                }
+            }
+            ::Sleep(150u);
+            continue;
+        }
+
+        if (!patchDb.IsOpen() || openWorldKey != worldKey || openDimId != dimId) {
+            patchDb.Close();
+            if (!patchDb.Open(core::GetLodCacheDir(), worldKey, dimId, mLowVramTier.load(std::memory_order_relaxed))) {
+                ::Sleep(100u);
+                continue;
+            }
+            openWorldKey = worldKey;
+            openDimId    = dimId;
+        }
+
+        // Group incoming 16x16 snapshots by target DL0 section (4x4 chunks)
+        std::map<std::pair<int32_t, int32_t>, std::vector<BedrockLodLiveChunkV1>> groups;
+        for (const auto& ch : batch) {
+            if (ch.dimId != dimId) continue;
+            groups[{ FloorDiv4(ch.chunkX), FloorDiv4(ch.chunkZ) }].push_back(ch);
+        }
+        if (groups.empty()) continue;
+
+        std::vector<LodSection> patchedBatch;
+        std::vector<SectionKey> changedDl0;
+        patchedBatch.reserve(groups.size());
+        changedDl0.reserve(groups.size());
+
+        for (const auto& [secCoord, chunkList] : groups) {
+            if (!mRunning.load(std::memory_order_acquire) ||
+                mWorldEpoch.load(std::memory_order_acquire) != curEpoch) {
+                break;
+            }
+            const SectionKey k0{ 0u, secCoord.first, secCoord.second };
+            LodSection existing{};
+            patchDb.GetSection(k0, existing);
+            LodSection merged{};
+            patchChunkIntoDl0Section(existing, chunkList, k0, merged);
+            if (!merged.Empty()) {
+                changedDl0.push_back(k0);
+                patchedBatch.push_back(std::move(merged));
+            }
+        }
+
+        if (!patchedBatch.empty() && mWorldEpoch.load(std::memory_order_acquire) == curEpoch) {
+            patchDb.PutSectionsBatch(patchedBatch);
+            for (const auto& s : patchedBatch) {
+                if (CountEmptyColumns(s) == 0u) patchDb.DeleteGenSection(s.key);
+            }
+            {
+                std::lock_guard<std::mutex> slk(mStateMutex);
+                for (const auto& s : patchedBatch) {
+                    EnqueueRealUpgradeLocked(s.key, CountEmptyColumns(s) == 0u);
+                }
+            }
+            mWorkerCv.notify_all();
+            RebuildAncestorParents(patchDb, curEpoch, changedDl0);
+            mCachedSectionCount.store(static_cast<uint32_t>(patchDb.TotalSectionCount()), std::memory_order_relaxed);
+        }
+    }
+    patchDb.Close();
 }
 
 void LodManager::BuildParentDetailLevels(LodDatabase& bgDb, uint32_t curEpoch, bool rebuildChangedParents) {

@@ -1,7 +1,13 @@
 #include "core/Settings.h"
 #include "core/LogDir.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -46,7 +52,7 @@ bool ExtractFloat(const std::string& txt, const char* key, float& out) {
     ++p;
     char* endP = nullptr;
     const float v = std::strtof(txt.c_str() + p, &endP);
-    if (endP == txt.c_str() + p) return false;
+    if (endP == txt.c_str() + p || !std::isfinite(v)) return false;
     out = v;
     return true;
 }
@@ -62,10 +68,13 @@ void Clamp(BedrockLodSettings& s) noexcept {
     } else {
         s.nativeDistOverrideChunks = std::clamp(s.nativeDistOverrideChunks, 6, 64);
     }
-    s.distantShadowStrength = std::clamp(s.distantShadowStrength, 0.0f, 1.0f);
-    s.fogDensityScale       = std::clamp(s.fogDensityScale, 0.0f, 2.5f);
-    s.fadeWidthChunks       = std::clamp(s.fadeWidthChunks, 0.5f, 4.0f);
-    s.standaloneExposure    = std::clamp(s.standaloneExposure, 0.05f, 1.50f);
+    auto finClamp = [](float v, float lo, float hi, float def) noexcept -> float {
+        return std::isfinite(v) ? std::clamp(v, lo, hi) : def;
+    };
+    s.distantShadowStrength = finClamp(s.distantShadowStrength, 0.0f, 1.0f, 0.85f);
+    s.fogDensityScale       = finClamp(s.fogDensityScale, 0.0f, 2.5f, 1.0f);
+    s.fadeWidthChunks       = finClamp(s.fadeWidthChunks, 0.5f, 4.0f, 1.5f);
+    s.standaloneExposure    = finClamp(s.standaloneExposure, 0.05f, 1.50f, 0.25f);
     if (s.hostGenCacheCapMb <= 0) {
         s.hostGenCacheCapMb = 0;
     } else {
@@ -128,24 +137,38 @@ bool SettingsManager::Save() const noexcept {
         path = mSettingsPath;
     }
     if (path.empty()) return false;
-    std::ofstream out(path, std::ios::out | std::ios::trunc | std::ios::binary);
-    if (!out.is_open()) return false;
-    auto bStr = [](bool v) { return v ? "true" : "false"; };
-    out << "{\n";
-    out << "  \"enabled\": " << bStr(s.enabled) << ",\n";
-    out << "  \"lodRenderDistanceChunks\": " << s.lodRenderDistanceChunks << ",\n";
-    out << "  \"nativeDistOverrideChunks\": " << s.nativeDistOverrideChunks << ",\n";
-    out << "  \"enableDistantShadows\": " << bStr(s.enableDistantShadows) << ",\n";
-    out << "  \"distantShadowStrength\": " << s.distantShadowStrength << ",\n";
-    out << "  \"fogDensityScale\": " << s.fogDensityScale << ",\n";
-    out << "  \"fadeWidthChunks\": " << s.fadeWidthChunks << ",\n";
-    out << "  \"standaloneExposure\": " << s.standaloneExposure << ",\n";
-    out << "  \"enableBackgroundSeeder\": " << bStr(s.enableBackgroundSeeder) << ",\n";
-    out << "  \"enableHostWorldGen\": " << bStr(s.enableHostWorldGen) << ",\n";
-    out << "  \"hostGenCacheCapMb\": " << s.hostGenCacheCapMb << ",\n";
-    out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << "\n";
-    out << "}\n";
-    return out.good();
+    std::error_code ec;
+    const std::filesystem::path tmp = path.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!out.is_open()) return false;
+        auto bStr = [](bool v) { return v ? "true" : "false"; };
+        out << "{\n";
+        out << "  \"enabled\": " << bStr(s.enabled) << ",\n";
+        out << "  \"lodRenderDistanceChunks\": " << s.lodRenderDistanceChunks << ",\n";
+        out << "  \"nativeDistOverrideChunks\": " << s.nativeDistOverrideChunks << ",\n";
+        out << "  \"enableDistantShadows\": " << bStr(s.enableDistantShadows) << ",\n";
+        out << "  \"distantShadowStrength\": " << s.distantShadowStrength << ",\n";
+        out << "  \"fogDensityScale\": " << s.fogDensityScale << ",\n";
+        out << "  \"fadeWidthChunks\": " << s.fadeWidthChunks << ",\n";
+        out << "  \"standaloneExposure\": " << s.standaloneExposure << ",\n";
+        out << "  \"enableBackgroundSeeder\": " << bStr(s.enableBackgroundSeeder) << ",\n";
+        out << "  \"enableHostWorldGen\": " << bStr(s.enableHostWorldGen) << ",\n";
+        out << "  \"hostGenCacheCapMb\": " << s.hostGenCacheCapMb << ",\n";
+        out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << "\n";
+        out << "}\n";
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
 }
 
 LodTelemetry SettingsManager::Telemetry() const noexcept {

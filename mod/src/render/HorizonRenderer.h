@@ -51,7 +51,8 @@ public:
         ID3D12GraphicsCommandList*       cmdList,
         const BedrockLodRenderContextV1& ctx,
         BedrockLodOutputsV1&             out,
-        bool                             vibrantPtInterop
+        bool                             vibrantPtInterop,
+        bool*                            outRecordedGpuWork = nullptr
     ) noexcept;
 
     // Standalone VV mode: composites offscreen LOD outputs directly into deferredHdr (R11G11B10_FLOAT UAV/RT).
@@ -71,6 +72,7 @@ public:
 private:
     HorizonRenderer() = default;
 
+    bool InitializeLocked(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t hostVramTierHint) noexcept;
     bool EnsurePipelines(ID3D12Device* device) noexcept;
     bool RecreateTerrainPso(ID3D12Device* device) noexcept;
     bool EnsureRenderTargets(ID3D12Device* device, uint32_t w, uint32_t h) noexcept;
@@ -80,7 +82,7 @@ private:
     void BuildReverseZViewProj(const BedrockLodFrameInputV1& in, float zNear, float zFar, float out16[16]) const noexcept;
     void BuildTexelSnappedSunVP(const float camPos[3], const float sunDir[3], float radiusBlocks, uint32_t mapRes, float out16[16]) const noexcept;
     void SplatSectionHeightmap(const lod::SectionKey& key, const uint16_t maxH[lod::kSectionColumns]) noexcept;
-    void UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept;
+    bool UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept;
 
     static constexpr uint32_t kFrameSlots     = 4u;
     static constexpr uint32_t kHeightClipDim  = 512u;
@@ -134,7 +136,7 @@ private:
     float                                        mLastShadowCam[3]{ 1e9f, 0.0f, 1e9f };
     float                                        mLastShadowSun[3]{ 0.0f, 1.0f, 0.0f };
     float                                        mCachedSunVP[16]{};
-    bool                                         mShadowDirty          = true;
+    std::atomic<bool>                            mShadowDirty{ true };
     uint32_t                                     mShadowPendingUploads = 0u;
     uint64_t                                     mLastShadowRefreshMs  = 0ull;
     uint64_t                                     mLastShadowLogMs      = 0ull;

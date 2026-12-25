@@ -74,7 +74,7 @@ private:
         bool&                    outFreedImmediately
     ) noexcept;
 
-    static constexpr uint32_t kRingSlots = 3u;
+    static constexpr uint32_t kRingSlots = 4u;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> mArenaBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> mStagingBuffer;

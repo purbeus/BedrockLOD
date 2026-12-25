@@ -17,7 +17,7 @@ inline uint32_t AlignUpMultiple32(uint32_t v, uint32_t a) noexcept {
 }
 
 struct EvictRank {
-    uint8_t tier = 0u; // 0=undesired (evict first), 1=behind DL1..DL3, 2=front DL1..DL3, 3=near DL0 / coarse DL4..DL5 backdrop
+    uint8_t tier = 0u; // 0=undesired, 1=behind DL2..DL3, 2=front DL2..DL3, 3=DL1, 4=DL0 / DL4..DL5 skyline
     float   dist = 0.0f;
 };
 
@@ -33,7 +33,10 @@ EvictRank ComputeEvictRank(const lod::SectionKey& key, const ArenaEvictContext& 
     if (!isDesired) {
         return EvictRank{ 0u, dist };
     }
-    if (key.detailLevel >= 4u || (key.detailLevel == 0u && dist <= ctx.nativeBlocks + 192.0f)) {
+    if (key.detailLevel == 0u || key.detailLevel >= 4u) {
+        return EvictRank{ 4u, dist };
+    }
+    if (key.detailLevel == 1u) {
         return EvictRank{ 3u, dist };
     }
     const float ndot = (dist > 1e-3f) ? ((dx * ctx.fwdX + dz * ctx.fwdZ) / dist) : 1.0f;
@@ -47,13 +50,13 @@ bool LodGpuArena::Initialize(ID3D12Device* device, bool lowVramTier) noexcept {
     if (device == nullptr) return false;
 
     // Exact Resource Budget targets (floored to exact multiple of sizeof(LodQuad)=12 and <= 24-bit quadOffset cap):
-    //   LowVram4GB: 64 MB quad arena + 12 MB staging ring (4 MB/frame)
-    //   Desktop:   192 MB quad arena + 24 MB staging ring (8 MB/frame)
+    //   LowVram4GB: 64 MB quad arena + 12 MB staging ring (3 MB x 4 slots -> <= 96 MB total LOD VRAM)
+    //   Desktop:   192 MB quad arena + 24 MB staging ring (6 MB x 4 slots)
     constexpr uint64_t kQuadStride    = sizeof(lod::LodQuad);
     constexpr uint64_t kMax24BitBytes = 0x00FFFFF0ull * kQuadStride;
     const uint64_t rawArenaBytes = lowVramTier ? (64ull * 1024ull * 1024ull) : (192ull * 1024ull * 1024ull);
     mArenaBytes        = (std::min(rawArenaBytes, kMax24BitBytes) / kQuadStride) * kQuadStride;
-    mStagingSlotBytes  = lowVramTier ? (4ull * 1024ull * 1024ull)   : (8ull * 1024ull * 1024ull);
+    mStagingSlotBytes  = lowVramTier ? (3ull * 1024ull * 1024ull)   : (6ull * 1024ull * 1024ull);
     mStagingTotalBytes = mStagingSlotBytes * kRingSlots;
 
     D3D12_HEAP_PROPERTIES defHp{};
@@ -228,7 +231,7 @@ bool LodGpuArena::EvictLowestPrioritySection(
         // Never evict a strictly higher-priority slice (e.g. near DL0 or DL4..DL5 backdrop) for a lower-priority tile!
         if (r.tier > incRank.tier) continue;
         // Protect coarse DL4..DL5 parent fallback tiles from thrashing; allow a closer near-DL0 to evict a farther DL0.
-        if (r.tier == incRank.tier && r.tier >= 3u) {
+        if (r.tier == incRank.tier && r.tier >= 4u) {
             if (it->first.detailLevel >= 4u || incomingKey.detailLevel != 0u || r.dist <= incRank.dist + 64.0f) {
                 continue;
             }
@@ -283,6 +286,7 @@ bool LodGpuArena::UploadSection(
     if (mStagingCursor + stagedBytes > mStagingSlotBytes) return false;
 
     // Retire old slice if replacing (free immediately if GPU-idle)
+    bool erasedPriorSlice = false;
     if (auto it = mSlices.find(key); it != mSlices.end()) {
         const SectionGpuSlice oldSl = it->second;
         mActiveQuads = (mActiveQuads >= oldSl.quadCount) ? (mActiveQuads - oldSl.quadCount) : 0u;
@@ -292,7 +296,15 @@ bool LodGpuArena::UploadSection(
             mRetired.push_back(RetiredBlock{ oldSl.byteOffset, oldSl.byteSize, frameIndex });
         }
         mSlices.erase(it);
+        erasedPriorSlice = true;
     }
+
+    auto failAlloc = [&]() noexcept -> bool {
+        if (erasedPriorSlice) {
+            mEvictedKeys.push_back(key);
+        }
+        return false;
+    };
 
     uint32_t dstOff = 0u;
     uint32_t deferredEvictions = 0u;
@@ -300,20 +312,20 @@ bool LodGpuArena::UploadSection(
     while (!AllocBytes(allocSz, dstOff)) {
         bool freedNow = false;
         if (!EvictLowestPrioritySection(frameIndex, key, ctx, freedNow)) {
-            return false;
+            return failAlloc();
         }
         if (freedNow) {
-            if (++immediateEvictions >= 64u) return false;
+            if (++immediateEvictions >= 64u) return failAlloc();
         } else {
             // Cap deferred (in-flight) evictions per failed upload so we NEVER cascade-evict the whole arena
             // while waiting kRingSlots frames for mRetired memory to recycle!
-            if (++deferredEvictions >= 2u) return false;
+            if (++deferredEvictions >= 2u) return failAlloc();
         }
     }
     if ((dstOff % static_cast<uint32_t>(sizeof(lod::LodQuad))) != 0u) {
         core::LogFormat("ERROR", "[LodGpuArena] Misaligned dstOff=%u (not multiple of 12)!", dstOff);
         FreeBytes(dstOff, allocSz);
-        return false;
+        return failAlloc();
     }
 
     if (!mInCopyDest) {

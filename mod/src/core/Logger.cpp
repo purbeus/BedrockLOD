@@ -13,9 +13,10 @@ extern "C" std::atomic<int> g_BedrockLodSehProbeDepth{ 0 };
 namespace bedrocklod::core {
 namespace {
 
-std::mutex  g_LogMutex;
-std::string g_LogPath;
-char        g_CrashPath[MAX_PATH]{ "bedrocklod_crash.log" };
+std::mutex   g_LogMutex;
+std::wstring g_LogPathW;
+char         g_CrashPathA[MAX_PATH]{ "bedrocklod_crash.log" };
+wchar_t      g_CrashPathW[MAX_PATH]{ L"bedrocklod_crash.log" };
 
 const BedrockHostApiV1* QueryHostApi() noexcept {
     static std::atomic<const BedrockHostApiV1*> sCached{ nullptr };
@@ -34,18 +35,19 @@ const BedrockHostApiV1* QueryHostApi() noexcept {
 }
 
 void EnsurePathsLocked() noexcept {
-    if (!g_LogPath.empty()) return;
+    if (!g_LogPathW.empty()) return;
     const auto dir = GetLogDir();
-    const std::string dirUtf8 = dir.string();
-    if (!dirUtf8.empty()) {
-        const bool sep = (dirUtf8.back() == '\\' || dirUtf8.back() == '/');
-        g_LogPath = dirUtf8 + (sep ? "" : "\\") + "bedrocklod.log";
-        const std::string cpath = dirUtf8 + (sep ? "" : "\\") + "bedrocklod_crash.log";
-        std::snprintf(g_CrashPath, sizeof(g_CrashPath), "%s", cpath.c_str());
-    } else {
-        g_LogPath = "bedrocklod.log";
-        std::snprintf(g_CrashPath, sizeof(g_CrashPath), "bedrocklod_crash.log");
-    }
+    const std::filesystem::path logFile   = dir / L"bedrocklod.log";
+    const std::filesystem::path crashFile = dir / L"bedrocklod_crash.log";
+    g_LogPathW = logFile.wstring();
+    const std::wstring cw = crashFile.wstring();
+    const size_t copyW = (cw.size() < MAX_PATH - 1u) ? cw.size() : (MAX_PATH - 1u);
+    std::memcpy(g_CrashPathW, cw.data(), copyW * sizeof(wchar_t));
+    g_CrashPathW[copyW] = L'\0';
+    const auto u8 = crashFile.u8string();
+    const size_t copyA = (u8.size() < MAX_PATH - 1u) ? u8.size() : (MAX_PATH - 1u);
+    std::memcpy(g_CrashPathA, u8.data(), copyA);
+    g_CrashPathA[copyA] = '\0';
 }
 
 void WriteLine(const char* level, const char* msg) noexcept {
@@ -55,8 +57,8 @@ void WriteLine(const char* level, const char* msg) noexcept {
     }
     std::lock_guard<std::mutex> lock(g_LogMutex);
     EnsurePathsLocked();
-    HANDLE hFile = ::CreateFileA(
-        g_LogPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE hFile = ::CreateFileW(
+        g_LogPathW.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
     );
     if (hFile == INVALID_HANDLE_VALUE) return;
@@ -80,14 +82,17 @@ void WriteLine(const char* level, const char* msg) noexcept {
 } // namespace
 
 void InitLogger(bool truncate) noexcept {
+    {
+        std::lock_guard<std::mutex> lock(g_LogMutex);
+        EnsurePathsLocked();
+    }
     if (const BedrockHostApiV1* host = QueryHostApi(); host != nullptr && host->LogMessage != nullptr) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_LogMutex);
-    EnsurePathsLocked();
     if (truncate) {
-        HANDLE h = ::CreateFileA(
-            g_LogPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        HANDLE h = ::CreateFileW(
+            g_LogPathW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr
         );
         if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
@@ -108,9 +113,11 @@ void LogFormat(const char* level, const char* fmt, ...) noexcept {
 }
 
 const char* CrashLogPathA() noexcept {
-    std::lock_guard<std::mutex> lock(g_LogMutex);
-    EnsurePathsLocked();
-    return g_CrashPath;
+    return g_CrashPathA;
+}
+
+const wchar_t* CrashLogPathW() noexcept {
+    return g_CrashPathW;
 }
 
 void BeginSehProbe() noexcept {

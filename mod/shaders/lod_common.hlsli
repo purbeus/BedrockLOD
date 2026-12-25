@@ -4,10 +4,11 @@
 static const uint LOD_FLAG_DISTANT_SHADOWS = 1u << 0;
 static const uint LOD_FLAG_VIBRANTPT_SCALE = 1u << 1;
 
-static const uint SPAN_FLAG_SOLID    = 1u << 0;
-static const uint SPAN_FLAG_WATER    = 1u << 1;
-static const uint SPAN_FLAG_FOLIAGE  = 1u << 2;
-static const uint SPAN_FLAG_EMISSIVE = 1u << 3;
+static const uint SPAN_FLAG_SOLID      = 1u << 0;
+static const uint SPAN_FLAG_WATER      = 1u << 1;
+static const uint SPAN_FLAG_FOLIAGE    = 1u << 2;
+static const uint SPAN_FLAG_EMISSIVE   = 1u << 3;
+static const uint SPAN_FLAG_COOL_LIGHT = 1u << 4;
 
 struct LodQuad {
     uint word0;
@@ -56,10 +57,13 @@ void UnpackLodQuadVertex(
     float wCells = float(((q.word0 >> 22u) & 63u) + 1u);
     uint  face   = (q.word0 >> 28u) & 7u;
 
-    float hUnits = float((q.word1 & 1023u) + 1u);
+    float hUnits  = float((q.word1 & 1023u) + 1u);
     outSkyLight   = float((q.word1 >> 10u) & 15u) * (1.0 / 15.0);
     outBlockLight = float((q.word1 >> 14u) & 15u) * (1.0 / 15.0);
-    outFlags      = (q.word1 >> 18u) & 15u;
+    uint  baseFlg = (q.word1 >> 18u) & 15u;
+    uint  dirEmit = (q.word1 >> 29u) & 1u;
+    uint  coolBit = (q.word1 >> 30u) & 1u;
+    outFlags      = baseFlg | (dirEmit << 3u) | (coolBit << 4u);
 
     float r = float(q.word2 & 255u) * (1.0 / 255.0);
     float g = float((q.word2 >> 8u) & 255u) * (1.0 / 255.0);

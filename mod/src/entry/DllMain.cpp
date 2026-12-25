@@ -21,6 +21,27 @@ const VibrantPtInteropHostV1*  g_VibrantHost  = nullptr;
 BedrockLodProviderV1           g_Provider{};
 bool                           g_InteropMode  = false;
 
+struct CachedModuleRange {
+    uintptr_t base = 0u;
+    uintptr_t end  = 0u;
+    char      name[32]{};
+};
+CachedModuleRange g_VehModRanges[4]{};
+uint32_t          g_VehModRangeCount = 0u;
+
+void CacheModuleRangeForVeh(HMODULE hMod, const char* tag) noexcept {
+    if (hMod == nullptr || tag == nullptr || g_VehModRangeCount >= 4u) return;
+    const auto* base = reinterpret_cast<const uint8_t*>(hMod);
+    const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    auto& dst = g_VehModRanges[g_VehModRangeCount++];
+    dst.base = reinterpret_cast<uintptr_t>(hMod);
+    dst.end  = dst.base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+    std::snprintf(dst.name, sizeof(dst.name), "%s", tag);
+}
+
 LONG CALLBACK BedrockLodVehHandler(PEXCEPTION_POINTERS info) noexcept {
     if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (g_BedrockLodSehProbeDepth.load(std::memory_order_relaxed) > 0) return EXCEPTION_CONTINUE_SEARCH;
@@ -30,21 +51,23 @@ LONG CALLBACK BedrockLodVehHandler(PEXCEPTION_POINTERS info) noexcept {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    const void* addr = info->ExceptionRecord->ExceptionAddress;
-    HMODULE hMod = nullptr;
-    char modA[MAX_PATH] = "<unknown>";
-    uintptr_t rva = 0u;
-    if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             static_cast<LPCSTR>(addr), &hMod) && hMod) {
-        rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hMod);
-        ::GetModuleFileNameA(hMod, modA, MAX_PATH);
+    // S-05: Never call GetModuleHandleExA/GetModuleFileNameA (loader lock!) inside VEH; match cached ranges lock-free
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
+    const char* modName = "<unknown>";
+    uintptr_t rva = addr;
+    for (uint32_t i = 0u; i < g_VehModRangeCount; ++i) {
+        if (addr >= g_VehModRanges[i].base && addr < g_VehModRanges[i].end) {
+            modName = g_VehModRanges[i].name;
+            rva     = addr - g_VehModRanges[i].base;
+            break;
+        }
     }
-    HANDLE hFile = ::CreateFileA(bedrocklod::core::CrashLogPathA(), FILE_APPEND_DATA,
+    HANDLE hFile = ::CreateFileW(bedrocklod::core::CrashLogPathW(), FILE_APPEND_DATA,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile != INVALID_HANDLE_VALUE) {
         char buf[512]{};
         const int len = std::snprintf(buf, sizeof(buf), "CRASH code=0x%08lX mod=\"%s\"+0x%llX\r\n",
-                                      static_cast<unsigned long>(code), modA, static_cast<unsigned long long>(rva));
+                                      static_cast<unsigned long>(code), modName, static_cast<unsigned long long>(rva));
         DWORD wr = 0u;
         if (len > 0) ::WriteFile(hFile, buf, static_cast<DWORD>(len), &wr, nullptr);
         ::CloseHandle(hFile);
@@ -92,7 +115,23 @@ void ProvOnShutdown(void*, uint32_t processTerminating) {
     bedrocklod::render::HorizonRenderer::Instance().Shutdown(processTerminating != 0u);
 }
 
-DWORD WINAPI BedrockLodInitThread(LPVOID) {
+void ProvOnLiveChunkSnapshot(const BedrockLodLiveChunkV1* snapshot) {
+    if (snapshot) {
+        bedrocklod::lod::LodManager::Instance().OnLiveChunkSnapshot(*snapshot);
+    }
+}
+
+DWORD WINAPI BedrockLodInitThread(LPVOID lpParam) {
+    // S-06: Pin BedrockLOD.dll for process lifetime to prevent DLL_PROCESS_DETACH loader-lock UAF
+    if (auto hSelf = static_cast<HMODULE>(lpParam)) {
+        HMODULE hPinned = nullptr;
+        ::GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(hSelf),
+            &hPinned
+        );
+    }
+
     bedrocklod::core::InitLogger(true);
     bedrocklod::core::LogInfo("BedrockLOD worker init started");
     bedrocklod::core::SettingsManager::Instance().Initialize();
@@ -109,18 +148,19 @@ DWORD WINAPI BedrockLodInitThread(LPVOID) {
                     ::Sleep(50u);
                 }
                 g_VibrantHost = host;
-                g_Provider.structSize         = sizeof(BedrockLodProviderV1);
-                g_Provider.abiVersion         = BEDROCK_MOD_INTEROP_ABI_V1;
-                g_Provider.userData           = nullptr;
-                g_Provider.OnDeviceReady      = &ProvOnDeviceReady;
-                g_Provider.OnCameraAndEnv     = &ProvOnCameraAndEnv;
-                g_Provider.OnChunkBuilt       = &ProvOnChunkBuilt;
-                g_Provider.OnBlockChanged     = &ProvOnBlockChanged;
-                g_Provider.OnWorldReset       = &ProvOnWorldReset;
-                g_Provider.RecordLodPasses    = &ProvRecordLodPasses;
-                g_Provider.OnDrawImGuiSection = &ProvOnDrawImGuiSection;
-                g_Provider.OnBeforeResize     = &ProvOnBeforeResize;
-                g_Provider.OnShutdown         = &ProvOnShutdown;
+                g_Provider.structSize          = sizeof(BedrockLodProviderV1);
+                g_Provider.abiVersion          = BEDROCK_MOD_INTEROP_ABI_V1;
+                g_Provider.userData            = nullptr;
+                g_Provider.OnDeviceReady       = &ProvOnDeviceReady;
+                g_Provider.OnCameraAndEnv      = &ProvOnCameraAndEnv;
+                g_Provider.OnChunkBuilt        = &ProvOnChunkBuilt;
+                g_Provider.OnBlockChanged      = &ProvOnBlockChanged;
+                g_Provider.OnWorldReset        = &ProvOnWorldReset;
+                g_Provider.RecordLodPasses     = &ProvRecordLodPasses;
+                g_Provider.OnDrawImGuiSection  = &ProvOnDrawImGuiSection;
+                g_Provider.OnBeforeResize      = &ProvOnBeforeResize;
+                g_Provider.OnShutdown          = &ProvOnShutdown;
+                g_Provider.OnLiveChunkSnapshot = &ProvOnLiveChunkSnapshot;
 
                 if (host->RegisterLodProvider(&g_Provider) != 0) {
                     g_InteropMode = true;
@@ -146,6 +186,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReason, LPVOID lpReserved) {
     switch (ulReason) {
     case DLL_PROCESS_ATTACH: {
         ::DisableThreadLibraryCalls(hModule);
+        CacheModuleRangeForVeh(::GetModuleHandleW(nullptr), "Minecraft.Windows.exe");
+        CacheModuleRangeForVeh(hModule, "BedrockLOD.dll");
         // Skip duplicate VEH when priority-5 BedrockInjector.dll owns the unified VEH crash logger
         if (::GetModuleHandleW(L"BedrockInjector.dll") == nullptr) {
             g_VehHandle = ::AddVectoredExceptionHandler(1u, &BedrockLodVehHandler);

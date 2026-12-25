@@ -98,6 +98,33 @@ typedef struct BedrockLodOutputsV1 {
     uint32_t        hasValidOutput;
 } BedrockLodOutputsV1;
 
+// Flags for BedrockLodLiveColV1::solidFlags
+#define BEDROCK_LOD_LIVE_COL_FLAG_SOLID           (1u << 0)
+#define BEDROCK_LOD_LIVE_COL_FLAG_WATER           (1u << 1)
+#define BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE         (1u << 2)
+#define BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE (1u << 3)
+#define BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT      (1u << 4)
+#define BEDROCK_LOD_LIVE_COL_FLAG_GRASS_SIDE      (1u << 5)
+
+typedef struct BedrockLodLiveColV1 {
+    int16_t  solidTopY;
+    int16_t  solidBottomY;
+    int16_t  waterTopY;
+    int16_t  waterBottomY;
+    uint32_t solidRgb24;    // 0x00RRGGBB live biome-tinted surface albedo
+    uint8_t  solidFlags;    // BEDROCK_LOD_LIVE_COL_FLAG_*
+    uint8_t  blockLight4;   // 0..15 (direct emitter or 3x3 halo)
+    uint16_t reserved;
+} BedrockLodLiveColV1;
+
+typedef struct BedrockLodLiveChunkV1 {
+    int32_t             chunkX;
+    int32_t             chunkZ;
+    int32_t             dimId;
+    uint32_t            colCount;
+    BedrockLodLiveColV1 cols[256];
+} BedrockLodLiveChunkV1;
+
 typedef struct BedrockLodProviderV1 {
     uint32_t structSize;
     uint32_t abiVersion;
@@ -118,6 +145,7 @@ typedef struct BedrockLodProviderV1 {
     void (*OnDrawImGuiSection)(void* userData, const BedrockLodUiApiV1* ui);
     void (*OnBeforeResize)(void* userData);
     void (*OnShutdown)(void* userData, uint32_t processTerminating);
+    void (*OnLiveChunkSnapshot)(const BedrockLodLiveChunkV1* snapshot); // Nullable; guarded by structSize
 } BedrockLodProviderV1;
 
 typedef struct VibrantPtInteropHostV1 {

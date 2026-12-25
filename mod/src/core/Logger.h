@@ -13,6 +13,7 @@ void LogWarn(const char* msg) noexcept;
 void LogError(const char* msg) noexcept;
 void LogFormat(const char* level, const char* fmt, ...) noexcept;
 const char* CrashLogPathA() noexcept;
+const wchar_t* CrashLogPathW() noexcept;
 void BeginSehProbe() noexcept;
 void EndSehProbe() noexcept;
 bool HasHostLogger() noexcept;

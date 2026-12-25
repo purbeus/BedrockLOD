@@ -64,6 +64,9 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
 
     std::vector<ColumnSpan> colSpans;
     colSpans.reserve(16u);
+    uint8_t colTorchLight[256]{};
+    uint8_t colTorchCool[256]{};
+    uint8_t colPinkPetals[256]{};
 
     for (int z = 0; z < 16; ++z) {
         for (int x = 0; x < 16; ++x) {
@@ -85,7 +88,7 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 uint8_t meta = curMeta;
                 if ((curFlags & kSpanFlagWater) != 0u) {
                     ApplyWaterDepthTint(r, g, b, spanH);
-                    meta = static_cast<uint8_t>(std::min<uint32_t>(spanH, 255u));
+                    meta = static_cast<uint8_t>((std::min<uint32_t>(spanH, 127u) & kSpanMetaPayloadMask) | (curMeta & kSpanMetaCoolLight));
                 }
                 colSpans.push_back(ColumnSpan::Make(spanTopY, spanH, curSky, curBlk, curFlags, r, g, b, meta));
                 inSpan = false;
@@ -105,9 +108,26 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 const uint16_t pIdx = sc->blocks[bIdx];
                 core::BlockVisual bv = (pIdx < sc->palette.size()) ? sc->palette[pIdx] : core::BlockVisual{};
 
+                // Capture thin emitters (torches/lanterns/campfires/end_rods) & pink_petals on top of ground without raising Y
+                if (bv.specialKind == 1u || bv.specialKind == 2u) {
+                    if (colSpans.empty() && !inSpan && bv.blockLight > colTorchLight[colIdx]) {
+                        colTorchLight[colIdx] = bv.blockLight;
+                        colTorchCool[colIdx]  = (bv.specialKind == 2u) ? 1u : 0u;
+                    }
+                    flushSpan();
+                    continue;
+                }
+                if (bv.specialKind == 3u) {
+                    if (colSpans.empty() && !inSpan) {
+                        colPinkPetals[colIdx] = 1u;
+                    }
+                    flushSpan();
+                    continue;
+                }
+
                 // Layer-1 waterlogged liquid check
                 if (bv.flags == 0u && !sc->waterMask.empty() && sc->waterMask[bIdx] != 0u) {
-                    bv = core::BlockVisual{ 60, 118, 224, static_cast<uint8_t>(kSpanFlagWater), 3u, 0u, 0u };
+                    bv = core::BlockVisual{ 60, 118, 224, static_cast<uint8_t>(kSpanFlagWater), 3u, 0u, 0u, 0u };
                 }
 
                 if (bv.flags == 0u) {
@@ -130,11 +150,15 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
 
                 const bool sameKind = inSpan &&
                     (curFlags == bv.flags) &&
+                    ((curMeta & kSpanMetaCoolLight) == (bv.meta & kSpanMetaCoolLight)) &&
                     ((curFlags & kSpanFlagWater) != 0u || ColorsSimilar(curR, curG, curB, r, g, b, 24));
 
                 if (sameKind && spanH < 1020u) {
                     ++spanH;
-                    if (bv.blockLight > curBlk) curBlk = bv.blockLight;
+                    if (bv.blockLight > curBlk) {
+                        curBlk  = bv.blockLight;
+                        curMeta = static_cast<uint8_t>((curMeta & kSpanMetaPayloadMask) | (bv.meta & kSpanMetaCoolLight));
+                    }
                 } else {
                     flushSpan();
                     inSpan   = true;
@@ -169,6 +193,64 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
         }
     }
     out.colOffsets[256] = static_cast<uint32_t>(out.spans.size());
+
+    // Second pass: stamp thin emitters (14..15) + soft 3x3 neighbor halo (10..12) + pink_petals onto topmost solid spans
+    uint8_t haloLight[256]{};
+    uint8_t haloCool[256]{};
+    for (int z = 0; z < 16; ++z) {
+        for (int x = 0; x < 16; ++x) {
+            const uint32_t c = static_cast<uint32_t>(z * 16 + x);
+            const uint8_t srcL = colTorchLight[c];
+            if (srcL == 0u) continue;
+            const uint8_t srcC = colTorchCool[c];
+            for (int dz = -1; dz <= 1; ++dz) {
+                const int nz = z + dz;
+                if (nz < 0 || nz >= 16) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int nx = x + dx;
+                    if (nx < 0 || nx >= 16) continue;
+                    const uint32_t nc = static_cast<uint32_t>(nz * 16 + nx);
+                    const uint8_t lvl = (dx == 0 && dz == 0)
+                        ? srcL
+                        : ((dx == 0 || dz == 0) ? 12u : 10u);
+                    if (lvl > haloLight[nc]) {
+                        haloLight[nc] = lvl;
+                        haloCool[nc]  = srcC;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        const uint8_t addL = haloLight[c];
+        const bool    hasPetals = (colPinkPetals[c] != 0u);
+        if (addL == 0u && !hasPetals) continue;
+        const uint32_t beg = out.colOffsets[c];
+        const uint32_t end = out.colOffsets[c + 1u];
+        for (uint32_t si = beg; si < end; ++si) {
+            const ColumnSpan sp = out.spans[si];
+            if ((sp.Flags() & kSpanFlagWater) != 0u) continue;
+            uint8_t r = sp.R(), g = sp.G(), b = sp.B();
+            if (hasPetals) {
+                // Blend cherry grass toward vivid 0xF4A7C1 pink_petals
+                r = static_cast<uint8_t>((int(r) * 35 + 244 * 65) / 100);
+                g = static_cast<uint8_t>((int(g) * 35 + 167 * 65) / 100);
+                b = static_cast<uint8_t>((int(b) * 35 + 193 * 65) / 100);
+            }
+            uint8_t blk  = sp.BlockLight();
+            uint8_t meta = sp.Meta();
+            if (addL > blk) {
+                blk  = addL;
+                meta = static_cast<uint8_t>((meta & kSpanMetaPayloadMask) | (haloCool[c] ? kSpanMetaCoolLight : 0u));
+            }
+            out.spans[si] = ColumnSpan::Make(
+                sp.YTopWorld(), static_cast<uint32_t>(std::max(1, sp.Height())),
+                sp.SkyLight(), blk, sp.Flags(), r, g, b, meta
+            );
+            break; // Topmost solid surface span only
+        }
+    }
 }
 
 void ColumnBuilder::AssembleSectionDL0(
@@ -219,10 +301,12 @@ void ColumnBuilder::Downsample2x2(
     std::memset(outParent.maxHeightMap, 0, sizeof(outParent.maxHeightMap));
 
     struct Interval {
-        int32_t yTop;
-        int32_t yBot;
+        int32_t  yTop;
+        int32_t  yBot;
         uint32_t rSum, gSum, bSum, weight;
-        uint8_t skyMax, blkMax, flags, meta;
+        uint32_t blkSum;
+        uint8_t  skyMax, blkMax, flags, metaPayload;
+        bool     coolLight;
     };
     std::vector<Interval> intervals;
     intervals.reserve(16u);
@@ -258,6 +342,9 @@ void ColumnBuilder::Downsample2x2(
                         const int32_t top = sp.YTopWorld();
                         const int32_t bot = sp.YBottomWorld();
                         const uint8_t fl  = sp.Flags();
+                        const uint8_t bl  = sp.BlockLight();
+                        const uint8_t mp  = static_cast<uint8_t>(sp.Meta() & kSpanMetaPayloadMask);
+                        const bool    cl  = (bl > 0u) && ((sp.Meta() & kSpanMetaCoolLight) != 0u);
 
                         // Merge into overlapping/adjacent interval of matching water vs solid class
                         bool merged = false;
@@ -271,9 +358,15 @@ void ColumnBuilder::Downsample2x2(
                                 iv.bSum  += sp.B();
                                 iv.weight += 1u;
                                 iv.skyMax = std::max(iv.skyMax, sp.SkyLight());
-                                iv.blkMax = std::max(iv.blkMax, sp.BlockLight());
+                                iv.blkSum += bl;
+                                if (bl > iv.blkMax) {
+                                    iv.blkMax    = bl;
+                                    iv.coolLight = cl;
+                                } else if (bl == iv.blkMax && bl > 0u && cl) {
+                                    iv.coolLight = true;
+                                }
                                 iv.flags |= fl;
-                                iv.meta   = std::max(iv.meta, sp.Meta());
+                                iv.metaPayload = std::max(iv.metaPayload, mp);
                                 merged = true;
                                 break;
                             }
@@ -281,7 +374,7 @@ void ColumnBuilder::Downsample2x2(
                         if (!merged) {
                             intervals.push_back(Interval{
                                 top, bot, sp.R(), sp.G(), sp.B(), 1u,
-                                sp.SkyLight(), sp.BlockLight(), fl, sp.Meta()
+                                bl, sp.SkyLight(), bl, fl, mp, cl
                             });
                         }
                     }
@@ -289,6 +382,34 @@ void ColumnBuilder::Downsample2x2(
             }
 
             if (intervals.empty()) continue;
+
+            // Preserve underlying ground & water beneath floating sky structures (airships / mob-farms / skybridges):
+            // Find the primary terrain/water floor (highest water OR lowest/thickest solid span).
+            bool    hasGroundOrWater = false;
+            int32_t terrainTopY      = kWorldMinY;
+            for (const auto& iv : intervals) {
+                const bool isW = (iv.flags & kSpanFlagWater) != 0u;
+                const bool isThickSolid = (!isW && ((iv.yTop - iv.yBot + 1) >= 8 || iv.yBot <= 48));
+                if (isW || isThickSolid) {
+                    if (!hasGroundOrWater || iv.yTop > terrainTopY) {
+                        terrainTopY      = iv.yTop;
+                        hasGroundOrWater = true;
+                    }
+                }
+            }
+
+            // Suppress thin floating sky-structure slabs above ground/water on coarse rings (DL2+) so mob farms
+            // and airships never occlude/erase oceans & terrain beneath them or inflate into giant floating slabs!
+            if (hasGroundOrWater && parentDetailLevel >= 2u) {
+                intervals.erase(
+                    std::remove_if(intervals.begin(), intervals.end(), [&](const Interval& iv) {
+                        if ((iv.flags & kSpanFlagWater) != 0u) return false;
+                        const int32_t thickness = iv.yTop - iv.yBot + 1;
+                        return (iv.yBot > terrainTopY + 12) && (thickness < 16);
+                    }),
+                    intervals.end()
+                );
+            }
 
             // Majority/median height suppression: prevent 1 narrow tower/mob-farm outlier from inflating into
             // giant 32x32 skyscrapers across DL1..DL5 when maxY - medianY > 12!
@@ -299,7 +420,7 @@ void ColumnBuilder::Downsample2x2(
                     const int32_t capY = medianY;
                     intervals.erase(
                         std::remove_if(intervals.begin(), intervals.end(), [&](const Interval& iv) {
-                            return iv.weight <= 1u && iv.yBot > capY;
+                            return ((iv.flags & kSpanFlagWater) == 0u) && iv.weight <= 1u && iv.yBot > capY;
                         }),
                         intervals.end()
                     );
@@ -314,21 +435,55 @@ void ColumnBuilder::Downsample2x2(
                 }
             }
             if (intervals.empty()) continue;
+
             std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
                 return a.yTop > b.yTop;
             });
-            if (intervals.size() > 6u) intervals.resize(6u);
+            // When capping to 6 intervals, ALWAYS preserve topmost water and primary ground span beneath sky structures
+            if (intervals.size() > 6u) {
+                size_t keepWater = intervals.size();
+                size_t keepGround = intervals.size();
+                for (size_t i = 0u; i < intervals.size(); ++i) {
+                    if (keepWater == intervals.size() && (intervals[i].flags & kSpanFlagWater) != 0u) keepWater = i;
+                    if ((intervals[i].flags & kSpanFlagWater) == 0u) keepGround = i; // deepest solid
+                }
+                if (keepWater >= 6u && keepWater < intervals.size()) {
+                    intervals[4u] = intervals[keepWater];
+                }
+                if (keepGround >= 6u && keepGround < intervals.size()) {
+                    intervals[5u] = intervals[keepGround];
+                }
+                intervals.resize(6u);
+                std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
+                    return a.yTop > b.yTop;
+                });
+            }
 
+            // Recompute maxH from surviving intervals so heightmap stays consistent if a sky outlier was removed
+            int32_t topSurviving = intervals.front().yTop;
+            maxH = static_cast<uint16_t>(std::clamp(topSurviving - kWorldMinY, 0, 1023));
             outParent.maxHeightMap[pCol] = maxH;
+
             for (const auto& iv : intervals) {
                 const uint32_t w = std::max(iv.weight, 1u);
                 const uint32_t h = static_cast<uint32_t>(std::max(1, iv.yTop - iv.yBot + 1));
+                // Preserve glowing distant torches/lamps across DL1..DL4: blend max & avg so cities stay softly lit!
+                const uint32_t avgBlk = iv.blkSum / w;
+                const uint8_t  outBlk = (iv.blkMax == 0u)
+                    ? 0u
+                    : static_cast<uint8_t>(std::clamp<uint32_t>(
+                        (parentDetailLevel <= 1u) ? iv.blkMax : ((static_cast<uint32_t>(iv.blkMax) * 3u + avgBlk) / 4u),
+                        0u, 15u
+                    ));
+                const uint8_t outMeta = static_cast<uint8_t>(
+                    (iv.metaPayload & kSpanMetaPayloadMask) | ((outBlk > 0u && iv.coolLight) ? kSpanMetaCoolLight : 0u)
+                );
                 outParent.spans.push_back(ColumnSpan::Make(
-                    iv.yTop, h, iv.skyMax, iv.blkMax, iv.flags,
+                    iv.yTop, h, iv.skyMax, outBlk, iv.flags,
                     static_cast<uint8_t>(iv.rSum / w),
                     static_cast<uint8_t>(iv.gSum / w),
                     static_cast<uint8_t>(iv.bSum / w),
-                    iv.meta
+                    outMeta
                 ));
             }
         }

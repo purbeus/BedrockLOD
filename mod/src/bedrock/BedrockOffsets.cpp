@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 
@@ -85,6 +86,18 @@ bool BedrockOffsets::Load(const std::filesystem::path& modDir) noexcept {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(host) + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
 
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    uint64_t textRvaStart = 0ull, textRvaEnd = 0ull;
+    for (WORD i = 0u; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (std::memcmp(sec[i].Name, ".text", 5u) == 0) {
+            textRvaStart = sec[i].VirtualAddress;
+            const uint64_t sz = (sec[i].Misc.VirtualSize > 0u) ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+            textRvaEnd = textRvaStart + sz;
+            break;
+        }
+    }
+    if (textRvaEnd <= textRvaStart) return false;
+
     char peBuf[32]{};
     std::snprintf(peBuf, sizeof(peBuf), "%08X_%08X",
         static_cast<unsigned>(nt->FileHeader.TimeDateStamp),
@@ -102,7 +115,14 @@ bool BedrockOffsets::Load(const std::filesystem::path& modDir) noexcept {
         const size_t rp = blk.find("\"rvas\"");
         const size_t rb = (rp != std::string::npos) ? blk.find('{', rp) : std::string::npos;
         if (rb == std::string::npos) return false;
-        ParseRvaMap(ExtractBraceBlock(blk, rb), mRvas);
+        std::unordered_map<std::string, uint64_t> parsed;
+        ParseRvaMap(ExtractBraceBlock(blk, rb), parsed);
+        mRvas.clear();
+        for (const auto& [k, rva] : parsed) {
+            if (rva >= textRvaStart && rva < textRvaEnd) {
+                mRvas[k] = rva;
+            }
+        }
         return !mRvas.empty();
     };
 

@@ -126,11 +126,13 @@ PSOut PSLodTerrain(VSOut i) {
 
     float3 N = normalize(i.normal);
     float3 V = -relPos * rcp(max(dist, 1e-4));
-    float3 L = normalize(g_SunDir.xyz);
-    uint   dimId = g_FlagsAndDim.y;
-    uint   flags = uint(round(i.lightData.w));
+    float  sunLen = length(g_SunDir.xyz);
+    float3 L = (sunLen > 1e-4) ? (g_SunDir.xyz * rcp(sunLen)) : float3(0.35, 0.85, 0.38);
+    uint   dimId      = g_FlagsAndDim.y;
+    uint   flags      = uint(round(i.lightData.w));
     bool   isWater    = (flags & SPAN_FLAG_WATER) != 0u;
     bool   isEmissive = (flags & SPAN_FLAG_EMISSIVE) != 0u;
+    bool   isCoolEmit = (flags & SPAN_FLAG_COOL_LIGHT) != 0u;
 
     // Classic Minecraft directional face shading + macro-AO + skylight valley darkening
     float faceShade = (N.y > 0.5) ? 1.00 : ((N.y < -0.5) ? 0.52 : ((abs(N.x) > 0.5) ? 0.86 : 0.78));
@@ -158,37 +160,55 @@ PSOut PSLodTerrain(VSOut i) {
     }
 
     // Match VibrantPT linear HDR radiance (~0.37x in interop) or standalone Vibrant Visuals pre-exposure (~0.25x tunable)
-    const bool  isInterop = (g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u;
-    const float scale     = (g_CamPos.w > 0.001) ? g_CamPos.w : (isInterop ? 0.37 : 0.25);
-    const float rain      = saturate(g_SkyZenith.w);
-    const float dayElev   = saturate(g_SunDir.w * 2.5 + 0.35);
+    const bool  isInterop   = (g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u;
+    const float scale       = (g_CamPos.w > 0.001) ? g_CamPos.w : (isInterop ? 0.37 : 0.25);
+    const float rain        = saturate(g_SkyZenith.w);
+    const float dayFactor   = saturate(g_SunDir.y * 5.0 + 0.15);
+    const float nightFactor = 1.0 - dayFactor;
 
     float3 outRgb = float3(0.0, 0.0, 0.0);
     if (dimId == 0u) {
-        // Overworld: sunlit warmth/luminance + warm GI bounce matched to VibrantPT across the 8ch seam
-        float3 sunRad   = max(g_SunRadiance.rgb, float3(0.02, 0.02, 0.03)) * (1.0 - 0.72 * rain);
-        float3 skyBase  = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, 0.42);
-        float  skyLuma  = dot(skyBase, float3(0.2126, 0.7152, 0.0722));
-        float3 overcast = lerp(skyBase, float3(skyLuma * 0.90, skyLuma * 0.95, skyLuma * 1.04), 0.55 * rain) * (1.0 - 0.32 * rain);
-        float3 warmBounce = float3(1.06, 1.02, 0.92) * (0.14 * dayElev * (1.0 - 0.75 * rain));
-        float3 skyAmb   = overcast * (0.34 + 0.66 * skyL) + sunRad * warmBounce;
-        float3 direct   = i.albedo * sunRad * (ndotl * shadowVis * 1.12);
-        float3 ambient  = i.albedo * skyAmb * (faceShade * ao * 0.64);
-        outRgb = (direct + ambient) * scale;
+        // Overworld: smoothly scale daylight sun/ambient down to dark nocturnal moonlight so night sand/stone slabs never glow
+        float3 sunRad    = max(g_SunRadiance.rgb, float3(0.0, 0.0, 0.0)) * (1.0 - 0.72 * rain);
+        float3 skyBase   = max(lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, 0.42), float3(0.0, 0.0, 0.0));
+        float  skyLuma   = dot(skyBase, float3(0.2126, 0.7152, 0.0722));
+        float3 overcast  = lerp(skyBase, float3(skyLuma * 0.90, skyLuma * 0.95, skyLuma * 1.04), 0.55 * rain) * (1.0 - 0.32 * rain);
+        float3 warmBounce = float3(1.06, 1.02, 0.92) * (0.14 * dayFactor * (1.0 - 0.75 * rain));
+        float3 skyAmb    = overcast * (0.28 + 0.72 * skyL) + sunRad * warmBounce;
+
+        float3 moonDir   = normalize(float3(-L.x, max(-L.y, 0.18), -L.z));
+        float  moonNdotL = max(dot(N, moonDir), 0.0);
+        float3 directSun = i.albedo * sunRad * (ndotl * shadowVis * 1.12 * dayFactor);
+        float3 directMoon = i.albedo * float3(0.010, 0.015, 0.026) * (moonNdotL * (0.40 + 0.60 * skyL) * nightFactor * (1.0 - 0.65 * rain));
+        float  ambGain   = lerp(0.30, 0.64, dayFactor);
+        float3 ambient   = i.albedo * skyAmb * (faceShade * ao * ambGain);
+        outRgb = (directSun + directMoon + ambient) * scale;
 
         if (isWater) {
-            // Match VibrantPT rich translucent turquoise-teal water body + Schlick Fresnel sky reflection
-            float3 R       = reflect(-V, N);
-            float3 H       = normalize(L + V);
-            float  fresnel = 0.05 + 0.95 * pow(1.0 - saturate(dot(N, V)), 4.0);
-            float  spec    = pow(max(dot(N, H), 0.0), 64.0) * shadowVis * (1.0 - 0.78 * rain);
-            float3 turquoiseBody = float3(0.06, 0.24, 0.30) * lerp(0.35, 1.15, dayElev) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * shadowVis);
-            float3 waterBase = lerp(outRgb, turquoiseBody, isInterop ? 0.72 : 0.45);
-            float3 skyRefl = lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, saturate(R.y * 0.65 + 0.15));
+            // Day turquoise (0.06,0.24,0.30) -> midnight deep navy (0.004,0.009,0.018), Fresnel scaled by live sky
+            float3 R        = reflect(-V, N);
+            float3 hvRaw    = L + V;
+            float  hvLen    = length(hvRaw);
+            float3 H        = (hvLen > 1e-4) ? (hvRaw * rcp(hvLen)) : N;
+            float3 hmRaw    = moonDir + V;
+            float  hmLen    = length(hmRaw);
+            float3 Hmoon    = (hmLen > 1e-4) ? (hmRaw * rcp(hmLen)) : N;
+            float  fresnel  = 0.05 + 0.95 * pow(1.0 - saturate(dot(N, V)), 4.0);
+            float  sunSpec  = pow(max(dot(N, H), 0.0), 64.0) * shadowVis * (1.0 - 0.78 * rain) * dayFactor;
+            float  moonSpec = pow(max(dot(N, Hmoon), 0.0), 48.0) * (1.0 - 0.78 * rain) * nightFactor;
+
+            float3 dayBody   = float3(0.06, 0.24, 0.30) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * shadowVis);
+            float3 nightBody = float3(0.004, 0.009, 0.018) * (1.0 - 0.30 * rain);
+            float3 waterBody = lerp(nightBody, dayBody, dayFactor);
+            float3 waterBase = lerp(outRgb, waterBody, isInterop ? 0.72 : 0.45);
+
+            float3 skyRefl = max(lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, saturate(R.y * 0.65 + 0.15)), float3(0.0, 0.0, 0.0));
             float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
             skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
-            float  reflExp = isInterop ? 0.88 : scale;
-            outRgb = lerp(waterBase, skyRefl * reflExp, fresnel * 0.85) + sunRad * (spec * 0.42 * scale);
+            float  reflExp = isInterop ? lerp(0.52, 0.88, dayFactor) : scale;
+            outRgb = lerp(waterBase, skyRefl * reflExp, fresnel * 0.85)
+                   + sunRad * (sunSpec * 0.42 * scale)
+                   + float3(0.04, 0.06, 0.11) * (moonSpec * 0.35 * scale);
         }
     } else if (dimId == 1u) {
         // Nether warm cavern bounce + directional rock relief
@@ -200,8 +220,20 @@ PSOut PSLodTerrain(VSOut i) {
         outRgb = (i.albedo * endAmb) * scale;
     }
 
-    if (isEmissive || blkL > 0.05) {
-        outRgb += (i.albedo * (isEmissive ? 1.85 : (blkL * 0.55))) * scale;
+    // Distant emissive blocks & stamped torch/lantern pools (warm golden vs cool soul/sea-lantern cyan)
+    if (isEmissive || blkL > 0.04) {
+        const float3 emitTint   = isCoolEmit ? float3(0.45, 0.88, 1.00) : float3(1.00, 0.68, 0.28);
+        const float  todWeight  = (dimId == 0u) ? lerp(1.0, 0.28, dayFactor) : 1.0;
+        if (isEmissive) {
+            // Direct full-block emitters (lava, glowstone, sea_lantern, lamps, magma, beacons): full brightness day & night
+            float3 directCol = lerp(i.albedo, emitTint, 0.45);
+            float  directMul = (dimId == 0u) ? lerp(2.55, 1.65, dayFactor) : 2.25;
+            outRgb += directCol * (directMul * scale);
+        } else {
+            // Stamped thin emitters & 3x3 neighbor halos: softly visible at midday, warm/cool bright glow at night
+            float blkPow = blkL * blkL;
+            outRgb += (emitTint * (blkPow * 2.10) + i.albedo * emitTint * (blkL * 0.65)) * (todWeight * scale);
+        }
     }
 
     o.color = float4(max(outRgb, 0.0), 1.0);
