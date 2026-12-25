@@ -1,6 +1,6 @@
 #pragma once
 
-// Pure-C ABI v1 shared between BedrockInjector.dll (priority 5 host runtime),
+// Pure-C ABI v1 + v2 shared between BedrockInjector.dll (priority 5 host runtime),
 // VibrantPT.dll (priority 10), and BedrockLOD.dll (priority 20).
 // MUST remain byte-for-byte identical across:
 //   - BedrockInjector/src/host/BedrockHostApiV1.h
@@ -8,18 +8,21 @@
 //   - BedrockLOD/mod/src/interop/BedrockHostApiV1.h
 
 #include <stdint.h>
+#include <wchar.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define BEDROCK_HOST_API_ABI_V1 1u
+#define BEDROCK_HOST_API_ABI_V2 2u
 
-// Bitmask values for BedrockHostWorldMetaV1::hasGeneratorSampler
+// Bitmask values for BedrockHostWorldMetaV1::hasGeneratorSampler & BedrockHostDimensionInfoV2::samplerCaps
 #define BEDROCK_HOST_SAMPLER_OVERWORLD (1u << 0)
 #define BEDROCK_HOST_SAMPLER_FLAT      (1u << 1)
 #define BEDROCK_HOST_SAMPLER_NETHER    (1u << 2)
 #define BEDROCK_HOST_SAMPLER_END       (1u << 3)
+#define BEDROCK_HOST_SAMPLER_3D_EXACT  (1u << 4)
 
 // Surface class values for BedrockHostTerrainSampleV1::surfaceClass
 #define BEDROCK_SURFACE_GRASS      0u
@@ -103,6 +106,122 @@ typedef struct BedrockHostApiV1 {
 } BedrockHostApiV1;
 
 typedef const BedrockHostApiV1* (*PFN_BedrockInjector_QueryHostApiV1)(uint32_t abiVersion);
+
+// ============================================================================
+// BedrockHostApiV2 — Java-Style Multi-Dimension 3D Density + Resource Pack Registry
+// ============================================================================
+
+#define BEDROCK_HOST_MAX_SPANS 4u
+
+// Dimension flags for BedrockHostDimensionInfoV2::flags
+#define BEDROCK_DIM_FLAG_HAS_CEILING   (1u << 0)
+#define BEDROCK_DIM_FLAG_HAS_SKYLIGHT  (1u << 1)
+#define BEDROCK_DIM_FLAG_NETHER        (1u << 2)
+#define BEDROCK_DIM_FLAG_END           (1u << 3)
+#define BEDROCK_DIM_FLAG_FLAT          (1u << 4)
+
+// Span flags for BedrockHostSpanV2::flags & BedrockHostBlockVisualV2::flags
+#define BEDROCK_SPAN_FLAG_SOLID        (1u << 0)
+#define BEDROCK_SPAN_FLAG_WATER        (1u << 1)
+#define BEDROCK_SPAN_FLAG_FOLIAGE      (1u << 2)
+#define BEDROCK_SPAN_FLAG_EMISSIVE     (1u << 3)
+#define BEDROCK_SPAN_FLAG_LAVA         (1u << 4)
+#define BEDROCK_SPAN_FLAG_COOL_LIGHT   (1u << 5)
+#define BEDROCK_SPAN_FLAG_GRASS_SIDE   (1u << 6)
+#define BEDROCK_SPAN_FLAG_CEILING      (1u << 7) // Nether ceiling span (supports instant F9 hide toggle)
+
+// Quality flags for BedrockHostApiV2::SampleColumnGridV2
+#define BEDROCK_SAMPLE_QUALITY_COARSE_2D 0u
+#define BEDROCK_SAMPLE_QUALITY_EXACT_3D  1u // Invokes real Mojang 3D prepareHeights / density grid
+
+// Biome flags for BedrockHostBiomeVisualV2::flags
+#define BEDROCK_BIOME_FLAG_WATER       (1u << 0)
+#define BEDROCK_BIOME_FLAG_SNOWY       (1u << 1)
+#define BEDROCK_BIOME_FLAG_ARID        (1u << 2)
+#define BEDROCK_BIOME_FLAG_NETHER      (1u << 3)
+#define BEDROCK_BIOME_FLAG_END         (1u << 4)
+
+typedef struct BedrockHostDimensionInfoV2 {
+    uint32_t structSize;
+    uint32_t abiVersion;
+    int32_t  dimensionId;
+    int32_t  minY;
+    int32_t  maxY;
+    int32_t  seaLevel;
+    uint32_t flags;       // BEDROCK_DIM_FLAG_*
+    uint32_t samplerCaps; // BEDROCK_HOST_SAMPLER_*
+} BedrockHostDimensionInfoV2;
+
+typedef struct BedrockHostSpanV2 {
+    int16_t  yBottom;     // Inclusive bottom world Y (-64..319)
+    int16_t  yTop;        // Inclusive top world Y (yTop >= yBottom)
+    uint32_t topRgb24;    // Active-pack & biome-tinted top face 0x00RRGGBB
+    uint32_t sideRgb24;   // Active-pack & biome-tinted side face 0x00RRGGBB
+    uint16_t biomeId;     // Mojang Biome::mId
+    uint8_t  flags;       // BEDROCK_SPAN_FLAG_*
+    uint8_t  blockLight4; // 0..15 (15 for lava/glowstone/shroomlight)
+} BedrockHostSpanV2;
+
+typedef struct BedrockHostColumnV2 {
+    uint8_t           spanCount;  // 0..BEDROCK_HOST_MAX_SPANS
+    uint8_t           treeKind;   // Biome canopy hint (0..10)
+    uint16_t          biomeId;    // Surface/primary biome ID
+    BedrockHostSpanV2 spans[BEDROCK_HOST_MAX_SPANS];
+} BedrockHostColumnV2;
+
+typedef struct BedrockHostBlockVisualV2 {
+    uint32_t topRgb24;     // 0x00RRGGBB average top texture color from active pack stack
+    uint32_t sideRgb24;    // 0x00RRGGBB average side texture color from active pack stack
+    uint32_t cutoutMaskId; // 1-based mask ID in shared 16x16 cutout table (0 = opaque)
+    uint8_t  tintMode;     // 0=none, 1=grass, 2=foliage, 3=water, 4=spruce, 5=birch
+    uint8_t  flags;        // BEDROCK_SPAN_FLAG_*
+    uint8_t  blockLight4;  // 0..15
+    uint8_t  valid;        // 1 if resolved from active resource packs
+} BedrockHostBlockVisualV2;
+
+typedef struct BedrockHostBiomeVisualV2 {
+    uint16_t biomeId;
+    uint16_t flags;        // BEDROCK_BIOME_FLAG_*
+    uint32_t grassRgb24;   // Pack-resolved grass colormap RGB
+    uint32_t foliageRgb24; // Pack-resolved foliage colormap RGB
+    uint32_t waterRgb24;   // Biome water tint RGB
+    char     name[48];
+} BedrockHostBiomeVisualV2;
+
+typedef struct BedrockHostApiV2 {
+    uint32_t structSize;
+    uint32_t abiVersion;
+
+    const BedrockHostApiV1* v1;
+
+    int32_t (*GetDimensionInfo)(int32_t dimId, BedrockHostDimensionInfoV2* outInfo);
+
+    // Multi-dimension, multi-span 3D terrain + biome sampler (Overworld, Nether, The End, Superflat).
+    // outCols must hold gridDim * gridDim elements. Returns 1 if >= 1 column populated.
+    int32_t (*SampleColumnGridV2)(
+        int32_t              dimId,
+        int32_t              originBlockX,
+        int32_t              originBlockZ,
+        uint32_t             stepBlocks,
+        uint32_t             gridDim,
+        uint32_t             qualityFlags,
+        BedrockHostColumnV2* outCols
+    );
+
+    // Active resource-pack visual registry (vanilla .brarchive + global + world packs)
+    uint32_t (*GetBlockVisualEpoch)(void);
+    int32_t  (*QueryBlockVisualByName)(const char* fullName, BedrockHostBlockVisualV2* outVis);
+    int32_t  (*QueryBiomeVisualById)(uint16_t biomeId, BedrockHostBiomeVisualV2* outVis);
+
+    // Shared 16x16 cutout bitmask buffer (8 x uint32_t per mask; index 0 = all-ones dummy)
+    int32_t  (*GetCutoutMaskBuffer)(const uint32_t** outWords, uint32_t* outWordCount, uint32_t* outMaskCount);
+    uint32_t (*LookupCutoutMaskId)(const char* shortName);
+
+    // Report active world directory path so world-specific resource_packs/ are layered on top of global packs
+    void (*NotifyActiveWorldPath)(const wchar_t* worldDirPath);
+} BedrockHostApiV2;
+
+typedef const BedrockHostApiV2* (*PFN_BedrockInjector_QueryHostApiV2)(uint32_t abiVersion);
 
 #ifdef __cplusplus
 }

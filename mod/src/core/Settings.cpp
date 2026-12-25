@@ -108,6 +108,7 @@ void SettingsManager::Initialize() noexcept {
         ExtractBool(txt, "enableBackgroundSeeder", mSettings.enableBackgroundSeeder);
         ExtractBool(txt, "enableHostWorldGen", mSettings.enableHostWorldGen);
         ExtractInt(txt, "hostGenCacheCapMb", mSettings.hostGenCacheCapMb);
+        ExtractBool(txt, "hideNetherCeiling", mSettings.hideNetherCeiling);
         ExtractBool(txt, "simulate4GbLaptopMode", mSettings.simulate4GbLaptopMode);
         Clamp(mSettings);
     }
@@ -155,6 +156,7 @@ bool SettingsManager::Save() const noexcept {
         out << "  \"enableBackgroundSeeder\": " << bStr(s.enableBackgroundSeeder) << ",\n";
         out << "  \"enableHostWorldGen\": " << bStr(s.enableHostWorldGen) << ",\n";
         out << "  \"hostGenCacheCapMb\": " << s.hostGenCacheCapMb << ",\n";
+        out << "  \"hideNetherCeiling\": " << bStr(s.hideNetherCeiling) << ",\n";
         out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << "\n";
         out << "}\n";
         out.flush();

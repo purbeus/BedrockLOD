@@ -86,9 +86,12 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 if (!inSpan || spanH == 0u) return;
                 uint8_t r = curR, g = curG, b = curB;
                 uint8_t meta = curMeta;
+                const int32_t spanBotY = spanTopY - static_cast<int32_t>(spanH) + 1;
                 if ((curFlags & kSpanFlagWater) != 0u) {
                     ApplyWaterDepthTint(r, g, b, spanH);
-                    meta = static_cast<uint8_t>((std::min<uint32_t>(spanH, 127u) & kSpanMetaPayloadMask) | (curMeta & kSpanMetaCoolLight));
+                    meta = static_cast<uint8_t>((std::min<uint32_t>(spanH, 63u) & kSpanMetaPayloadMask) | (curMeta & kSpanMetaCoolLight));
+                } else if (isNether && spanTopY >= 118 && spanBotY > 35 && (curFlags & kSpanFlagEmissive) == 0u) {
+                    meta = static_cast<uint8_t>(meta | kSpanMetaNetherCeiling);
                 }
                 colSpans.push_back(ColumnSpan::Make(spanTopY, spanH, curSky, curBlk, curFlags, r, g, b, meta));
                 inSpan = false;
@@ -135,10 +138,10 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                     continue;
                 }
 
-                // In the Nether, skip the solid bedrock ceiling band (>= Y=122) so cavern interiors remain visible
+                // In the Nether, preserve the roof span tagged with kSpanMetaNetherCeiling (handled in flushSpan)
+                // so full caverns render by default and F9 "Hide Nether Ceiling" hides it in 0.00ms!
                 if (isNether && wy >= 122 && (bv.flags & kSpanFlagEmissive) == 0u) {
                     skyLight = 2u;
-                    continue;
                 }
 
                 uint8_t r = 0u, g = 0u, b = 0u;

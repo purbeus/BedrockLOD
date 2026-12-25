@@ -23,6 +23,17 @@ VSOut VSLodTerrain(uint vertexId : SV_VertexID) {
 
     LodQuad q = g_QuadArena[quadIdx];
 
+    // Instant 0.00ms F9 "Hide Nether Ceiling" toggle: degenerate ceiling quads (word1 bit 31) with zero remeshing!
+    if (((g_FlagsAndDim.x & LOD_FLAG_HIDE_NETHER_CEILING) != 0u) && (((q.word1 >> 31u) & 1u) != 0u)) {
+        VSOut deg;
+        deg.clipPos   = float4(0.0, 0.0, 0.0, 0.0);
+        deg.worldPos  = float3(0.0, 0.0, 0.0);
+        deg.normal    = float3(0.0, 1.0, 0.0);
+        deg.albedo    = float3(0.0, 0.0, 0.0);
+        deg.lightData = float4(0.0, 0.0, 0.0, 0.0);
+        return deg;
+    }
+
     // 4-bit quadrant-culled parent fallback (bits 0..3 of g_SecOriginBlocks.y):
     // Degenerate any quad whose quadrant is already covered by a resident finer child (zero slab overlap/z-fighting!)
     uint secFlags    = uint(g_SecOriginBlocks.y);

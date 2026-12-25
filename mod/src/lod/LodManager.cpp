@@ -284,6 +284,207 @@ const BedrockHostApiV1* QueryHostApi() noexcept {
     return nullptr;
 }
 
+const BedrockHostApiV2* QueryHostApiV2() noexcept {
+    static std::atomic<const BedrockHostApiV2*> sCached{ nullptr };
+    static std::atomic<bool>                    sResolved{ false };
+    if (const auto* p = sCached.load(std::memory_order_acquire)) return p;
+    if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+        if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV2>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV2"))) {
+            if (const BedrockHostApiV2* api = fn(BEDROCK_HOST_API_ABI_V2)) {
+                sCached.store(api, std::memory_order_release);
+                core::SetHostVisualProvider(api);
+                if (!sResolved.exchange(true, std::memory_order_acq_rel)) {
+                    core::LogInfo("[LodManager] Connected to priority-5 BedrockInjector.dll (BedrockHostApiV2: All-Dim 3D + Pack Registry)");
+                }
+                return api;
+            }
+        }
+    }
+    return nullptr;
+}
+
+inline bool HasSamplerForDimension(uint32_t mask, int32_t dimId) noexcept {
+    if (dimId == 0) return (mask & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) != 0u;
+    if (dimId == 1) return (mask & BEDROCK_HOST_SAMPLER_NETHER) != 0u;
+    if (dimId == 2) return (mask & BEDROCK_HOST_SAMPLER_END) != 0u;
+    return false;
+}
+
+// Upsamples a coarse multi-span BedrockHostColumnV2 grid (8x8 or 16x16) to 64x64 section columns.
+void ExpandCoarseColumnsV2To64x64(
+    const BedrockHostColumnV2* coarse,
+    uint32_t                   coarseDim,
+    int32_t                    dimId,
+    BedrockHostColumnV2        out64[kSectionColumns]
+) noexcept {
+    if (coarseDim == kSectionGridDim) {
+        std::memcpy(out64, coarse, sizeof(BedrockHostColumnV2) * kSectionColumns);
+        return;
+    }
+    const float scale = static_cast<float>(coarseDim) / static_cast<float>(kSectionGridDim);
+    for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+        const float fz  = (static_cast<float>(z) + 0.5f) * scale - 0.5f;
+        const float cz  = std::clamp(fz, 0.0f, static_cast<float>(coarseDim - 1u));
+        const uint32_t z0 = static_cast<uint32_t>(std::floor(cz));
+        const uint32_t z1 = std::min(z0 + 1u, coarseDim - 1u);
+        const float tz  = cz - static_cast<float>(z0);
+        const uint32_t zn = std::min<uint32_t>(static_cast<uint32_t>(std::lround(cz)), coarseDim - 1u);
+
+        for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+            const float fx  = (static_cast<float>(x) + 0.5f) * scale - 0.5f;
+            const float cx  = std::clamp(fx, 0.0f, static_cast<float>(coarseDim - 1u));
+            const uint32_t x0 = static_cast<uint32_t>(std::floor(cx));
+            const uint32_t x1 = std::min(x0 + 1u, coarseDim - 1u);
+            const float tx  = cx - static_cast<float>(x0);
+            const uint32_t xn = std::min<uint32_t>(static_cast<uint32_t>(std::lround(cx)), coarseDim - 1u);
+
+            BedrockHostColumnV2 dst = coarse[zn * coarseDim + xn];
+            // Smooth Overworld single-surface terrain height bilinearly while keeping multi-span Nether/End crisp
+            if (dimId == 0 && dst.spanCount == 1u &&
+                (dst.spans[0].flags & (BEDROCK_SPAN_FLAG_WATER | BEDROCK_SPAN_FLAG_LAVA)) == 0u) {
+                const auto& c00 = coarse[z0 * coarseDim + x0];
+                const auto& c10 = coarse[z0 * coarseDim + x1];
+                const auto& c01 = coarse[z1 * coarseDim + x0];
+                const auto& c11 = coarse[z1 * coarseDim + x1];
+                auto topYOf = [&](const BedrockHostColumnV2& c) noexcept -> float {
+                    return (c.spanCount > 0u) ? static_cast<float>(c.spans[c.spanCount - 1u].yTop) : static_cast<float>(dst.spans[0].yTop);
+                };
+                const float y0 = topYOf(c00) + (topYOf(c10) - topYOf(c00)) * tx;
+                const float y1 = topYOf(c01) + (topYOf(c11) - topYOf(c01)) * tx;
+                const int16_t iy = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(y0 + (y1 - y0) * tz)), kWorldMinY, 319));
+                dst.spans[0].yTop = std::max(dst.spans[0].yBottom, iy);
+            }
+            out64[z * kSectionGridDim + x] = dst;
+        }
+    }
+}
+
+void BuildSectionFromHostColumnsV2(
+    const BedrockHostApiV2*    hostApiV2,
+    int32_t                    dimId,
+    const SectionKey&          key,
+    const BedrockHostColumnV2* cols,
+    uint64_t                   worldSeed,
+    LodSection&                outSec
+) noexcept {
+    outSec = {};
+    outSec.key = key;
+    outSec.spans.reserve(kSectionColumns * 3u);
+
+    const int32_t step    = 1 << key.detailLevel;
+    const int32_t originX = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+    const int32_t originZ = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+
+    // Push spans TOP-DOWN (matching ColumnBuilder.cpp) so spans[0] is always the topmost surface.
+    for (uint32_t z = 0u; z < kSectionGridDim; ++z) {
+        for (uint32_t x = 0u; x < kSectionGridDim; ++x) {
+            const uint32_t idx = z * kSectionGridDim + x;
+            outSec.colOffsets[idx] = static_cast<uint32_t>(outSec.spans.size());
+            const BedrockHostColumnV2& c = cols[idx];
+            if (c.spanCount == 0u) {
+                outSec.maxHeightMap[idx] = 0u;
+                continue;
+            }
+
+            int32_t highestY = kWorldMinY;
+            const uint32_t nSpans = std::min<uint32_t>(c.spanCount, BEDROCK_HOST_MAX_SPANS);
+            const BedrockHostSpanV2& topSp = c.spans[nSpans - 1u];
+
+            // Deterministic Overworld biome tree canopy (tinted with active pack foliage colormap when available!)
+            bool foldedCoarseCanopy = false;
+            if (dimId == 0 && c.treeKind != 0u && key.detailLevel <= 3u &&
+                (topSp.flags & (BEDROCK_SPAN_FLAG_WATER | BEDROCK_SPAN_FLAG_LAVA)) == 0u) {
+                const int32_t surfY = std::clamp<int32_t>(topSp.yTop, kWorldMinY, 319);
+                const int32_t wx = originX + static_cast<int32_t>(x) * step;
+                const int32_t wz = originZ + static_cast<int32_t>(z) * step;
+                SynthCanopyHit tree = EvaluateDeterministicCanopy(worldSeed, key.detailLevel, wx, wz, surfY, c.treeKind);
+                if (tree.active && tree.topY > surfY + 1) {
+                    // Blend pack biome foliage tint into tree canopy so custom packs (e.g. Autumn Forest) match 1:1!
+                    if (hostApiV2 != nullptr && hostApiV2->QueryBiomeVisualById != nullptr && c.treeKind != 8u && c.treeKind != 10u) {
+                        BedrockHostBiomeVisualV2 bv{};
+                        if (hostApiV2->QueryBiomeVisualById(c.biomeId, &bv) != 0 && bv.foliageRgb24 != 0u) {
+                            const uint8_t fr = static_cast<uint8_t>((bv.foliageRgb24 >> 16u) & 0xFFu);
+                            const uint8_t fg = static_cast<uint8_t>((bv.foliageRgb24 >> 8u)  & 0xFFu);
+                            const uint8_t fb = static_cast<uint8_t>( bv.foliageRgb24         & 0xFFu);
+                            tree.r = static_cast<uint8_t>(((static_cast<uint32_t>(tree.r) * 45u + static_cast<uint32_t>(fr) * 55u) / 100u) & ~7u);
+                            tree.g = static_cast<uint8_t>(((static_cast<uint32_t>(tree.g) * 45u + static_cast<uint32_t>(fg) * 55u) / 100u) & ~7u);
+                            tree.b = static_cast<uint8_t>(((static_cast<uint32_t>(tree.b) * 45u + static_cast<uint32_t>(fb) * 55u) / 100u) & ~7u);
+                        }
+                    }
+                    const int32_t clampedTop = std::min(tree.topY, 319);
+                    if (key.detailLevel >= 2u && nSpans == 1u) {
+                        const int32_t skirtBot = std::max(kWorldMinY, std::min(surfY - 14, 50));
+                        const int32_t mergedH  = std::max(1, clampedTop - skirtBot + 1);
+                        outSec.spans.push_back(ColumnSpan::Make(
+                            clampedTop, static_cast<uint32_t>(mergedH), 15u, 0u,
+                            static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
+                            tree.r, tree.g, tree.b, 0u
+                        ));
+                        foldedCoarseCanopy = true;
+                    } else {
+                        const uint32_t canopyH = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(tree.thick), 1, clampedTop - surfY));
+                        outSec.spans.push_back(ColumnSpan::Make(
+                            clampedTop, canopyH, 15u, 0u,
+                            static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
+                            tree.r, tree.g, tree.b, 0u
+                        ));
+                    }
+                    highestY = std::max(highestY, clampedTop);
+                }
+            }
+
+            if (!foldedCoarseCanopy) {
+                // Emit host spans TOP-DOWN (c.spans is bottom-to-top)
+                for (uint32_t si = nSpans; si > 0u; --si) {
+                    const BedrockHostSpanV2& sp = c.spans[si - 1u];
+                    const int32_t yTop = std::clamp<int32_t>(sp.yTop, kWorldMinY, 384);
+                    const int32_t yBot = std::clamp<int32_t>(sp.yBottom, kWorldMinY, yTop);
+                    const uint32_t h   = static_cast<uint32_t>(std::max(1, yTop - yBot + 1));
+
+                    uint8_t spanFlags = 0u;
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_SOLID) != 0u)    spanFlags |= kSpanFlagSolid;
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_WATER) != 0u)    spanFlags |= kSpanFlagWater;
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_FOLIAGE) != 0u)  spanFlags |= kSpanFlagFoliage;
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_EMISSIVE) != 0u) spanFlags |= kSpanFlagEmissive;
+
+                    uint8_t meta = 0u;
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_COOL_LIGHT) != 0u) meta |= kSpanMetaCoolLight;
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_CEILING) != 0u)    meta |= kSpanMetaNetherCeiling;
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_WATER) != 0u) {
+                        meta |= static_cast<uint8_t>(std::min<uint32_t>(h * 4u, 63u) & kSpanMetaPayloadMask);
+                    } else if ((sp.flags & BEDROCK_SPAN_FLAG_GRASS_SIDE) != 0u) {
+                        meta |= 2u;
+                    }
+
+                    const uint8_t skyL = (dimId == 1) ? 2u : ((si == nSpans) ? 15u : 6u);
+                    const uint8_t r    = static_cast<uint8_t>((sp.topRgb24 >> 16u) & 0xFFu);
+                    const uint8_t g    = static_cast<uint8_t>((sp.topRgb24 >> 8u)  & 0xFFu);
+                    const uint8_t b    = static_cast<uint8_t>( sp.topRgb24         & 0xFFu);
+
+                    // For Overworld DL0..DL1 dry grass surfaces with a distinct dirt/stone side color, split top 2-block cap
+                    // + subsurface cliff skirt so cliff walls show true active-pack dirt/stone sideRgb24!
+                    if (dimId == 0 && key.detailLevel <= 1u && si == nSpans &&
+                        (sp.flags & BEDROCK_SPAN_FLAG_GRASS_SIDE) != 0u && h > 2u && sp.sideRgb24 != sp.topRgb24) {
+                        outSec.spans.push_back(ColumnSpan::Make(yTop, 2u, (highestY > yTop) ? 10u : skyL, sp.blockLight4, spanFlags, r, g, b, meta));
+                        const uint8_t sr = static_cast<uint8_t>((sp.sideRgb24 >> 16u) & 0xFFu);
+                        const uint8_t sg = static_cast<uint8_t>((sp.sideRgb24 >> 8u)  & 0xFFu);
+                        const uint8_t sb = static_cast<uint8_t>( sp.sideRgb24         & 0xFFu);
+                        const uint32_t subH = std::min<uint32_t>(h - 2u, 48u);
+                        outSec.spans.push_back(ColumnSpan::Make(yTop - 2, subH, 10u, 0u, static_cast<uint8_t>(kSpanFlagSolid), sr, sg, sb, 1u));
+                    } else {
+                        outSec.spans.push_back(ColumnSpan::Make(yTop, h, skyL, sp.blockLight4, spanFlags, r, g, b, meta));
+                    }
+                    if ((sp.flags & BEDROCK_SPAN_FLAG_CEILING) == 0u) {
+                        highestY = std::max(highestY, yTop);
+                    }
+                }
+            }
+            outSec.maxHeightMap[idx] = static_cast<uint16_t>(std::clamp(highestY - kWorldMinY, 0, 1023));
+        }
+    }
+    outSec.colOffsets[kSectionColumns] = static_cast<uint32_t>(outSec.spans.size());
+}
+
 // Pure bilinear-height + nearest-biome upsampler from coarse grid (16x16 or 32x32) to 64x64 section columns.
 void ExpandCoarseSamplesTo64x64(
     const BedrockHostTerrainSampleV1* coarse,
@@ -456,20 +657,48 @@ void BuildSectionFromHostSamples(
 }
 
 // Pure shared HostWorldGen section generator used by both HostGenLoop and WorkerLoop partial-section hybrid merge.
+// Prefers BedrockHostApiV2 (exact multi-dimension 3D density + active resource-pack colors), with V1 fallback.
 bool GenerateHostSectionForKey(
     const BedrockHostApiV1*                  hostApi,
     int32_t                                  dimId,
     const SectionKey&                        key,
     uint64_t                                 worldSeed,
+    bool                                     lowVramTier,
     std::vector<BedrockHostTerrainSampleV1>& coarseBuf,
     std::vector<BedrockHostTerrainSampleV1>& full64,
     LodSection&                              outSec
 ) noexcept {
-    if (hostApi == nullptr || hostApi->SampleTerrainGrid == nullptr) return false;
+    const int32_t originX = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+    const int32_t originZ = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
+
+    if (const BedrockHostApiV2* apiV2 = QueryHostApiV2(); apiV2 != nullptr && apiV2->SampleColumnGridV2 != nullptr) {
+        // Exact 3D prepareHeights / getHeights for DL0 (4x4=16 chunks -> 100% 1:1 seam parity!),
+        // ALL Nether & End rings (stack-only, fast!), and Desktop DL1..DL3 (8x8=64 sparse chunks!).
+        // Fast coarse 2D for DL4..DL5 Overworld skyline (<0.5s 360-degree horizon!) & LowVram4GB DL1..DL5.
+        const bool wantExact3d =
+            (dimId == 1 || dimId == 2) ||
+            (key.detailLevel == 0u) ||
+            (!lowVramTier && key.detailLevel <= 2u);
+        const uint32_t coarseDim =
+            (key.detailLevel == 0u) ? kSectionGridDim
+            : (wantExact3d ? 8u : ((key.detailLevel <= 3u) ? 16u : 8u));
+        const uint32_t stepBlocks = (kSectionGridDim << key.detailLevel) / coarseDim;
+        const uint32_t quality    = wantExact3d ? BEDROCK_SAMPLE_QUALITY_EXACT_3D : BEDROCK_SAMPLE_QUALITY_COARSE_2D;
+
+        thread_local std::vector<BedrockHostColumnV2> tlsCoarseCols;
+        thread_local std::vector<BedrockHostColumnV2> tlsFullCols;
+        tlsCoarseCols.resize(static_cast<size_t>(coarseDim) * static_cast<size_t>(coarseDim));
+        if (apiV2->SampleColumnGridV2(dimId, originX, originZ, stepBlocks, coarseDim, quality, tlsCoarseCols.data()) != 0) {
+            if (tlsFullCols.size() != kSectionColumns) tlsFullCols.resize(kSectionColumns);
+            ExpandCoarseColumnsV2To64x64(tlsCoarseCols.data(), coarseDim, dimId, tlsFullCols.data());
+            BuildSectionFromHostColumnsV2(apiV2, dimId, key, tlsFullCols.data(), worldSeed, outSec);
+            return !outSec.Empty();
+        }
+    }
+
+    if (dimId != 0 || hostApi == nullptr || hostApi->SampleTerrainGrid == nullptr) return false;
     const uint32_t coarseDim  = (key.detailLevel == 0u) ? kSectionGridDim : ((key.detailLevel <= 3u) ? 16u : 8u);
     const uint32_t stepBlocks = (kSectionGridDim << key.detailLevel) / coarseDim;
-    const int32_t  originX    = key.secX * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
-    const int32_t  originZ    = key.secZ * static_cast<int32_t>(kSectionGridDim << key.detailLevel);
 
     coarseBuf.resize(static_cast<size_t>(coarseDim) * static_cast<size_t>(coarseDim));
     if (hostApi->SampleTerrainGrid(dimId, originX, originZ, stepBlocks, coarseDim, coarseBuf.data()) == 0) {
@@ -688,6 +917,9 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
             std::lock_guard<std::mutex> llk(mLivePatchMutex);
             mLiveSnapshotQueue.clear();
         }
+        if (const BedrockHostApiV2* apiV2 = QueryHostApiV2(); apiV2 != nullptr && apiV2->NotifyActiveWorldPath != nullptr && !detected.worldDir.empty()) {
+            apiV2->NotifyActiveWorldPath(detected.worldDir.c_str());
+        }
         core::LogFormat("INFO", "[LodManager] World switched: \"%s\" (%s) -> \"%s\" (%s) [locked=%d method=%s]",
                         oldName.c_str(), oldKey.c_str(),
                         detected.worldName.c_str(), detected.worldKey.c_str(),
@@ -720,6 +952,7 @@ void LodManager::WorldPollerLoop() {
             mLastWorldCheckMs.store(nowMs, std::memory_order_relaxed);
 
             // Poll priority-5 BedrockInjector.dll host runtime metadata (seed, generatorType, levelName, samplerMask)
+            (void)QueryHostApiV2();
             BedrockHostWorldMetaV1 hostMeta{};
             hostMeta.structSize = sizeof(hostMeta);
             bool haveHostMeta = false;
@@ -1227,14 +1460,14 @@ void LodManager::RunHostGenParityCheckIfNeeded(const LodSection& realDl0Sec, int
     }
     if (validCols < 256u || cols.size() < 4u) return;
 
+    const BedrockHostApiV2* apiV2   = QueryHostApiV2();
     const BedrockHostApiV1* hostApi = QueryHostApi();
-    if (hostApi == nullptr || hostApi->SampleTerrainGrid == nullptr) return;
+    if ((apiV2 == nullptr || apiV2->SampleColumnGridV2 == nullptr) &&
+        (hostApi == nullptr || hostApi->SampleTerrainGrid == nullptr)) return;
     if (mParityLoggedEpoch.exchange(curEpoch, std::memory_order_acq_rel) == curEpoch) return;
 
     const int32_t originX = realDl0Sec.key.secX * static_cast<int32_t>(kSectionGridDim);
     const int32_t originZ = realDl0Sec.key.secZ * static_cast<int32_t>(kSectionGridDim);
-    std::vector<BedrockHostTerrainSampleV1> genSamples(kSectionColumns);
-    if (hostApi->SampleTerrainGrid(0, originX, originZ, 1u, kSectionGridDim, genSamples.data()) == 0) return;
 
     double sumAbsErr = 0.0;
     int32_t maxAbsErr = 0;
@@ -1242,29 +1475,59 @@ void LodManager::RunHostGenParityCheckIfNeeded(const LodSection& realDl0Sec, int
     uint32_t compared = 0u;
     int32_t s0x = 0, s0z = 0, s0RealY = 0, s0GenY = 0;
     int s0RealW = 0, s0GenW = 0;
+    bool used3dV2 = false;
 
-    for (const auto& rc : cols) {
-        const auto& gs = genSamples[rc.lz * kSectionGridDim + rc.lx];
-        if ((gs.flags & BEDROCK_SAMPLE_FLAG_VALID) == 0u) continue;
-        const bool genWater = ((gs.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u) && (gs.surfaceY < gs.seaLevel);
-        const int32_t genTopY = genWater ? static_cast<int32_t>(gs.seaLevel) : static_cast<int32_t>(gs.surfaceY);
-        const int32_t err = std::abs(rc.realY - genTopY);
-        sumAbsErr += static_cast<double>(err);
-        if (err > maxAbsErr) maxAbsErr = err;
-        if (rc.realWater == genWater) ++waterMatch;
-        if (compared == 0u) {
-            s0x = originX + static_cast<int32_t>(rc.lx);
-            s0z = originZ + static_cast<int32_t>(rc.lz);
-            s0RealY = rc.realY; s0GenY = genTopY;
-            s0RealW = rc.realWater ? 1 : 0; s0GenW = genWater ? 1 : 0;
+    if (apiV2 != nullptr && apiV2->SampleColumnGridV2 != nullptr) {
+        std::vector<BedrockHostColumnV2> genCols(kSectionColumns);
+        if (apiV2->SampleColumnGridV2(0, originX, originZ, 1u, kSectionGridDim, BEDROCK_SAMPLE_QUALITY_EXACT_3D, genCols.data()) != 0) {
+            used3dV2 = true;
+            for (const auto& rc : cols) {
+                const auto& gc = genCols[rc.lz * kSectionGridDim + rc.lx];
+                if (gc.spanCount == 0u) continue;
+                const auto& topSp = gc.spans[gc.spanCount - 1u];
+                const bool genWater = (topSp.flags & BEDROCK_SPAN_FLAG_WATER) != 0u;
+                const int32_t genTopY = static_cast<int32_t>(topSp.yTop);
+                const int32_t err = std::abs(rc.realY - genTopY);
+                sumAbsErr += static_cast<double>(err);
+                if (err > maxAbsErr) maxAbsErr = err;
+                if (rc.realWater == genWater) ++waterMatch;
+                if (compared == 0u) {
+                    s0x = originX + static_cast<int32_t>(rc.lx);
+                    s0z = originZ + static_cast<int32_t>(rc.lz);
+                    s0RealY = rc.realY; s0GenY = genTopY;
+                    s0RealW = rc.realWater ? 1 : 0; s0GenW = genWater ? 1 : 0;
+                }
+                ++compared;
+            }
         }
-        ++compared;
+    }
+    if (!used3dV2 && hostApi != nullptr && hostApi->SampleTerrainGrid != nullptr) {
+        std::vector<BedrockHostTerrainSampleV1> genSamples(kSectionColumns);
+        if (hostApi->SampleTerrainGrid(0, originX, originZ, 1u, kSectionGridDim, genSamples.data()) == 0) return;
+        for (const auto& rc : cols) {
+            const auto& gs = genSamples[rc.lz * kSectionGridDim + rc.lx];
+            if ((gs.flags & BEDROCK_SAMPLE_FLAG_VALID) == 0u) continue;
+            const bool genWater = ((gs.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) != 0u) && (gs.surfaceY < gs.seaLevel);
+            const int32_t genTopY = genWater ? static_cast<int32_t>(gs.seaLevel) : static_cast<int32_t>(gs.surfaceY);
+            const int32_t err = std::abs(rc.realY - genTopY);
+            sumAbsErr += static_cast<double>(err);
+            if (err > maxAbsErr) maxAbsErr = err;
+            if (rc.realWater == genWater) ++waterMatch;
+            if (compared == 0u) {
+                s0x = originX + static_cast<int32_t>(rc.lx);
+                s0z = originZ + static_cast<int32_t>(rc.lz);
+                s0RealY = rc.realY; s0GenY = genTopY;
+                s0RealW = rc.realWater ? 1 : 0; s0GenW = genWater ? 1 : 0;
+            }
+            ++compared;
+        }
     }
     if (compared > 0u) {
         const auto meta = HostWorldMeta();
         core::LogFormat(
             "INFO",
-            "[HostGenParity] world=\"%s\" sec=(%d,%d) samples=%u avgAbsErrY=%.1f maxAbsErrY=%d waterMatch=%u/%u sample0=(%d,%d realY=%d genY=%d realW=%d genW=%d)",
+            "[HostGenParity] mode=%s world=\"%s\" sec=(%d,%d) samples=%u avgAbsErrY=%.1f maxAbsErrY=%d waterMatch=%u/%u sample0=(%d,%d realY=%d genY=%d realW=%d genW=%d)",
+            used3dV2 ? "3D_EXACT_V2" : "2D_V1",
             meta.levelName[0] ? meta.levelName : "unknown",
             realDl0Sec.key.secX, realDl0Sec.key.secZ,
             compared, sumAbsErr / static_cast<double>(compared), maxAbsErr,
@@ -1324,8 +1587,9 @@ void LodManager::WorkerLoop() {
         }
 
         const auto cfg = core::SettingsManager::Instance().Snapshot();
-        const bool allowHostGen = cfg.enableHostWorldGen && (dimId == 0) &&
-            ((mHostSamplerMask.load(std::memory_order_acquire) & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) != 0u);
+        const bool lowVramNow = mLowVramTier.load(std::memory_order_relaxed);
+        const bool allowHostGen = cfg.enableHostWorldGen &&
+            HasSamplerForDimension(mHostSamplerMask.load(std::memory_order_acquire), dimId);
 
         LodSection sec{};
         const bool fromRealDb = mDatabase.GetSection(key, sec) && !sec.Empty();
@@ -1344,7 +1608,7 @@ void LodManager::WorkerLoop() {
                 bool haveGen = mDatabase.GetGenSection(key, genSec) && !genSec.Empty();
                 if (!haveGen) {
                     if (const BedrockHostApiV1* hostApi = QueryHostApi()) {
-                        if (GenerateHostSectionForKey(hostApi, dimId, key, worldSeed, hybridCoarseBuf, hybridFull64, genSec)) {
+                        if (GenerateHostSectionForKey(hostApi, dimId, key, worldSeed, lowVramNow, hybridCoarseBuf, hybridFull64, genSec)) {
                             haveGen = true;
                             std::lock_guard<std::mutex> wlk(mGenWriteMutex);
                             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
@@ -1391,9 +1655,9 @@ void LodManager::WorkerLoop() {
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
                 mInFlightKeys.erase(key);
-                // NEVER permanently blacklist Overworld sections while HostWorldGen is enabled — even if the host
-                // sampler hasn't finished hooking on frame 0, they must remain eligible to generate once it locks!
-                if (dimId != 0 || !cfg.enableHostWorldGen) {
+                // NEVER permanently blacklist Overworld/Nether/End sections while HostWorldGen is enabled — even if
+                // the host sampler hasn't finished hooking on frame 0, they must stay eligible once it locks!
+                if (!cfg.enableHostWorldGen || dimId < 0 || dimId > 2) {
                     mMissingDbKeys.insert(key);
                 }
             }
@@ -1521,13 +1785,13 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
         }
 
         const auto cfg = core::SettingsManager::Instance().Snapshot();
-        if (!cfg.enableHostWorldGen || dimId != 0 ||
-            (mHostSamplerMask.load(std::memory_order_acquire) & (BEDROCK_HOST_SAMPLER_OVERWORLD | BEDROCK_HOST_SAMPLER_FLAT)) == 0u) {
+        if (!cfg.enableHostWorldGen ||
+            !HasSamplerForDimension(mHostSamplerMask.load(std::memory_order_acquire), dimId)) {
             continue;
         }
         const BedrockHostApiV1* hostApi = QueryHostApi();
         LodSection sec{};
-        if (!GenerateHostSectionForKey(hostApi, dimId, key, worldSeed, coarseBuf, full64, sec)) {
+        if (!GenerateHostSectionForKey(hostApi, dimId, key, worldSeed, lowVramNow, coarseBuf, full64, sec)) {
             continue;
         }
         if (mWorldEpoch.load(std::memory_order_acquire) != startEpoch) continue;

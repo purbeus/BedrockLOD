@@ -15,8 +15,9 @@ inline constexpr uint32_t kSpanFlagWater       = 1u << 1;
 inline constexpr uint32_t kSpanFlagFoliage     = 1u << 2;
 inline constexpr uint32_t kSpanFlagEmissive    = 1u << 3; // Direct full-block emitter (lava/lamp/glowstone/sea_lantern)
 
-inline constexpr uint8_t  kSpanMetaCoolLight   = 0x80u;   // Bit 7 of meta8: 1=cool cyan light (soul/sea_lantern/beacon/end_rod), 0=warm torch/lava
-inline constexpr uint8_t  kSpanMetaPayloadMask = 0x7Fu;   // Bits [0..6] of meta8: grass-side hint (1..2) or water depth (0..127)
+inline constexpr uint8_t  kSpanMetaCoolLight     = 0x80u;   // Bit 7 of meta8: 1=cool cyan light (soul/sea_lantern/beacon/end_rod), 0=warm torch/lava
+inline constexpr uint8_t  kSpanMetaNetherCeiling = 0x40u;   // Bit 6 of meta8: 1=Nether roof/ceiling span (instant F9 hide toggle)
+inline constexpr uint8_t  kSpanMetaPayloadMask   = 0x3Fu;   // Bits [0..5] of meta8: grass-side hint (1..2) or water depth (0..63)
 
 // 64-bit Vertical Span (8 bytes/span):
 //   [0..9]   yTopBiased (10b, worldY + 64, range -64..959)

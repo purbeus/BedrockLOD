@@ -1,12 +1,24 @@
 #pragma once
 
+#include "interop/BedrockHostApiV1.h"
 #include "lod/LodTypes.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace bedrocklod::core {
+
+inline std::atomic<const BedrockHostApiV2*>& HostVisualApiSlot() noexcept {
+    static std::atomic<const BedrockHostApiV2*> sApi{ nullptr };
+    return sApi;
+}
+
+inline void SetHostVisualProvider(const BedrockHostApiV2* apiV2) noexcept {
+    HostVisualApiSlot().store(apiV2, std::memory_order_release);
+}
 
 struct BlockVisual {
     uint8_t r           = 128u;
@@ -26,6 +38,24 @@ struct BiomeTint {
 };
 
 inline BiomeTint LookupBiomeTint(uint32_t biomeId) noexcept {
+    if (const BedrockHostApiV2* api = HostVisualApiSlot().load(std::memory_order_acquire)) {
+        if (api->QueryBiomeVisualById != nullptr && biomeId <= 0xFFFFu) {
+            BedrockHostBiomeVisualV2 bv{};
+            if (api->QueryBiomeVisualById(static_cast<uint16_t>(biomeId), &bv) != 0 && bv.grassRgb24 != 0u) {
+                return {
+                    static_cast<uint8_t>((bv.grassRgb24 >> 16u) & 0xFFu),
+                    static_cast<uint8_t>((bv.grassRgb24 >> 8u)  & 0xFFu),
+                    static_cast<uint8_t>( bv.grassRgb24         & 0xFFu),
+                    static_cast<uint8_t>((bv.foliageRgb24 >> 16u) & 0xFFu),
+                    static_cast<uint8_t>((bv.foliageRgb24 >> 8u)  & 0xFFu),
+                    static_cast<uint8_t>( bv.foliageRgb24         & 0xFFu),
+                    static_cast<uint8_t>((bv.waterRgb24 >> 16u) & 0xFFu),
+                    static_cast<uint8_t>((bv.waterRgb24 >> 8u)  & 0xFFu),
+                    static_cast<uint8_t>( bv.waterRgb24         & 0xFFu),
+                };
+            }
+        }
+    }
     switch (biomeId) {
     case 2u: case 17u: case 130u: // desert
         return { 191, 183, 85, 174, 164, 42, 50, 165, 152 };
@@ -64,7 +94,7 @@ inline BiomeTint LookupBiomeTint(uint32_t biomeId) noexcept {
     }
 }
 
-inline BlockVisual ClassifyBlockName(std::string_view fullName) noexcept {
+inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
     // Strip "minecraft:" prefix if present
     if (fullName.size() > 10u && fullName.substr(0u, 10u) == "minecraft:") {
         fullName.remove_prefix(10u);
@@ -256,6 +286,28 @@ inline BlockVisual ClassifyBlockName(std::string_view fullName) noexcept {
 
     // Default solid block fallback (neutral stone-tan)
     return { 136, 134, 128, S, 0u, 0u, 0u };
+}
+
+inline BlockVisual ClassifyBlockName(std::string_view fullName) noexcept {
+    BlockVisual base = ClassifyBlockNameStatic(fullName);
+    if (base.flags == 0u || base.specialKind != 0u) return base; // Air / thin emitters / pink_petals keep static behavior
+    if (const BedrockHostApiV2* api = HostVisualApiSlot().load(std::memory_order_acquire)) {
+        if (api->QueryBlockVisualByName != nullptr && !fullName.empty() && fullName.size() < 96u) {
+            char nameBuf[96]{};
+            std::memcpy(nameBuf, fullName.data(), fullName.size());
+            nameBuf[fullName.size()] = '\0';
+            BedrockHostBlockVisualV2 hv{};
+            if (api->QueryBlockVisualByName(nameBuf, &hv) != 0 && hv.valid != 0u && hv.topRgb24 != 0u) {
+                // Use exact active resource-pack RGB for untinted solid/foliage blocks (e.g. Autumn Forest packs, custom bricks/leaves!)
+                if (base.tintMode == 0u) {
+                    base.r = static_cast<uint8_t>((hv.topRgb24 >> 16u) & 0xFFu);
+                    base.g = static_cast<uint8_t>((hv.topRgb24 >> 8u)  & 0xFFu);
+                    base.b = static_cast<uint8_t>( hv.topRgb24         & 0xFFu);
+                }
+            }
+        }
+    }
+    return base;
 }
 
 inline void ApplyBiomeTint(const BlockVisual& bv, uint32_t biomeId, uint8_t& outR, uint8_t& outG, uint8_t& outB) noexcept {

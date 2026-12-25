@@ -28,6 +28,7 @@ inline LodQuad PackQuad(
     const uint32_t isWat      = ((flags & kSpanFlagWater) != 0u) ? 1u : 0u;
     const uint32_t directEmit = ((flags & kSpanFlagEmissive) != 0u) ? 1u : 0u;
     const uint32_t coolLight  = ((blockLight > 0u) && ((meta & kSpanMetaCoolLight) != 0u)) ? 1u : 0u;
+    const uint32_t netherCeil = ((meta & kSpanMetaNetherCeiling) != 0u) ? 1u : 0u;
 
     LodQuad q{};
     q.word0 = (x & 63u) |
@@ -42,7 +43,8 @@ inline LodQuad PackQuad(
               ((static_cast<uint32_t>(flags) & 15u) << 18u) |
               ((static_cast<uint32_t>(meta & kSpanMetaPayloadMask)) << 22u) |
               (directEmit << 29u) |
-              (coolLight << 30u);
+              (coolLight << 30u) |
+              (netherCeil << 31u);
     q.word2 = static_cast<uint32_t>(r) |
               (static_cast<uint32_t>(g) << 8u) |
               (static_cast<uint32_t>(b) << 16u) |
@@ -94,7 +96,7 @@ struct TopCell {
     bool SameMergeKey(const TopCell& o) const noexcept {
         return valid && o.valid &&
                y == o.y && flags == o.flags && sky == o.sky && blk == o.blk &&
-               ((meta & kSpanMetaCoolLight) == (o.meta & kSpanMetaCoolLight)) &&
+               ((meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling)) == (o.meta & (kSpanMetaCoolLight | kSpanMetaNetherCeiling))) &&
                r == o.r && g == o.g && b == o.b && ao == o.ao;
     }
 };

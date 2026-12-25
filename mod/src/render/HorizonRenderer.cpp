@@ -1037,7 +1037,9 @@ bool HorizonRenderer::RecordLodPasses(
     cb.clipmapParams[1] = fadeStart;
     cb.clipmapParams[2] = fadeEnd;
     cb.clipmapParams[3] = targetLodBlocks;
-    cb.flagsAndDim[0]   = (cfg.enableDistantShadows ? 1u : 0u) | (vibrantPtInterop ? 2u : 0u);
+    cb.flagsAndDim[0]   = (cfg.enableDistantShadows ? 1u : 0u) |
+                          (vibrantPtInterop ? 2u : 0u) |
+                          ((cfg.hideNetherCeiling && mFrameIn.dimensionId == 1) ? 4u : 0u);
     cb.flagsAndDim[1]   = static_cast<uint32_t>(std::max(0, mFrameIn.dimensionId));
     cb.flagsAndDim[2]   = ctx.outputWidth;
     cb.flagsAndDim[3]   = ctx.outputHeight;
@@ -1375,10 +1377,16 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
         hostModeStr = "Not Loaded (BedrockInjector.dll)";
     } else if (!s.enableHostWorldGen) {
         hostModeStr = "Disabled";
+    } else if (tel.activeDimensionId == 1 && (tel.hostGenSamplerMask & BEDROCK_HOST_SAMPLER_NETHER) != 0u) {
+        hostModeStr = "ACTIVE (Bedrock 1:1 Nether 3D)";
+    } else if (tel.activeDimensionId == 2 && (tel.hostGenSamplerMask & BEDROCK_HOST_SAMPLER_END) != 0u) {
+        hostModeStr = "ACTIVE (Bedrock 1:1 The End 3D)";
     } else if ((tel.hostGenSamplerMask & BEDROCK_HOST_SAMPLER_FLAT) != 0u) {
         hostModeStr = "ACTIVE (Bedrock 1:1 Flat)";
     } else if ((tel.hostGenSamplerMask & BEDROCK_HOST_SAMPLER_OVERWORLD) != 0u) {
-        hostModeStr = "ACTIVE (Bedrock 1:1 Overworld)";
+        hostModeStr = ((tel.hostGenSamplerMask & BEDROCK_HOST_SAMPLER_3D_EXACT) != 0u)
+            ? "ACTIVE (Bedrock 1:1 Overworld 3D)"
+            : "ACTIVE (Bedrock 1:1 Overworld)";
     } else {
         hostModeStr = "Standby (Metadata Only)";
     }
@@ -1430,8 +1438,14 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     if (ui->Checkbox("Live-Safe Background LevelDB Seeder", &bgSeed)) { s.enableBackgroundSeeder = (bgSeed != 0); changed = true; }
 
     int hostWg = s.enableHostWorldGen ? 1 : 0;
-    if (ui->Checkbox("Bedrock 1:1 Host WorldGen (Unexplored Terrain)", &hostWg)) {
+    if (ui->Checkbox("Bedrock 1:1 Host WorldGen (All Dimensions)", &hostWg)) {
         s.enableHostWorldGen = (hostWg != 0);
+        changed = true;
+    }
+
+    int hideCeil = s.hideNetherCeiling ? 1 : 0;
+    if (ui->Checkbox("Hide Nether Ceiling (Open Cavern View)", &hideCeil)) {
+        s.hideNetherCeiling = (hideCeil != 0);
         changed = true;
     }
 

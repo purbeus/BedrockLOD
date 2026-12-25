@@ -1,8 +1,9 @@
 #ifndef BEDROCKLOD_COMMON_HLSLI
 #define BEDROCKLOD_COMMON_HLSLI
 
-static const uint LOD_FLAG_DISTANT_SHADOWS = 1u << 0;
-static const uint LOD_FLAG_VIBRANTPT_SCALE = 1u << 1;
+static const uint LOD_FLAG_DISTANT_SHADOWS     = 1u << 0;
+static const uint LOD_FLAG_VIBRANTPT_SCALE     = 1u << 1;
+static const uint LOD_FLAG_HIDE_NETHER_CEILING = 1u << 2;
 
 static const uint SPAN_FLAG_SOLID      = 1u << 0;
 static const uint SPAN_FLAG_WATER      = 1u << 1;
