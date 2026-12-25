@@ -118,6 +118,7 @@ private:
     std::atomic<bool>     mMenuBaselineNeeded{ false };
     std::atomic<bool>     mIncrementalSeedNeeded{ false };
     std::atomic<uint64_t> mLastWorldCheckMs{ 0ull };
+    std::atomic<uint64_t> mLastPolledHostEpoch{ 0ull };
     std::atomic<uint64_t> mLastIncrementalSeedMs{ 0ull };
     std::atomic<uint64_t> mMenuExitCooldownUntilMs{ 0ull };
 

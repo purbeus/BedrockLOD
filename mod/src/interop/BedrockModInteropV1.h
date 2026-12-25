@@ -136,15 +136,21 @@ typedef struct BedrockLodOutputsV1 {
 #define BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT      (1u << 4)
 #define BEDROCK_LOD_LIVE_COL_FLAG_GRASS_SIDE      (1u << 5)
 
+#define BEDROCK_LOD_LIVE_MAX_SOLID_SPANS 3u
+
 typedef struct BedrockLodLiveColV1 {
-    int16_t  solidTopY;
-    int16_t  solidBottomY;
-    int16_t  waterTopY;
-    int16_t  waterBottomY;
-    uint32_t solidRgb24;    // 0x00RRGGBB live biome-tinted surface albedo
-    uint8_t  solidFlags;    // BEDROCK_LOD_LIVE_COL_FLAG_*
-    uint8_t  blockLight4;   // 0..15 (direct emitter or 3x3 halo)
-    uint16_t reserved;
+    uint8_t  solidCount;                                   // 0..3, ordered top-down
+    uint8_t  waterDepth;                                   // 0..255 (clamped depth; 0 if no water)
+    uint8_t  waterTintIdx;                                 // 0..11 biome water tint index
+    uint8_t  reserved;
+    int16_t  solidTopY[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS];
+    int16_t  solidBottomY[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS];
+    int16_t  waterTopY;                                    // INT16_MIN (-32768) if none
+    int16_t  waterBottomY;                                 // INT16_MIN (-32768) if none
+    uint32_t solidRgb24[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS]; // 0x00RRGGBB live biome-tinted surface albedo
+    uint8_t  solidFlags[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS]; // BEDROCK_LOD_LIVE_COL_FLAG_*
+    uint8_t  blockLight4[BEDROCK_LOD_LIVE_MAX_SOLID_SPANS];// 0..15 (direct emitter or 3x3 halo)
+    uint16_t _pad0;
 } BedrockLodLiveColV1;
 
 typedef struct BedrockLodLiveChunkV1 {

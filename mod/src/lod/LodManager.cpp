@@ -84,7 +84,7 @@ inline bool PriorityLess(const SectionPriority& a, const SectionPriority& b) noe
     return (a.wave != b.wave) ? (a.wave < b.wave) : (a.score < b.score);
 }
 
-static_assert(sizeof(BedrockLodLiveColV1) == 16u, "BedrockLodLiveColV1 must be exactly 16 bytes");
+static_assert(sizeof(BedrockLodLiveColV1) == 40u, "BedrockLodLiveColV1 must be exactly 40 bytes");
 
 std::string SanitizeRemoteLevelName(const char* rawName) {
     if (rawName == nullptr || rawName[0] == '\0') return {};
@@ -178,11 +178,31 @@ struct SynthCanopyHit {
     bool    active      = false;
     bool    isEmissive  = false;
     bool    isFoliage   = true;
+    bool    hasTrunk    = false;
     int32_t topY        = 0;
     uint8_t thick       = 2u;
     uint8_t blockLight4 = 0u;
     uint8_t r = 0u, g = 0u, b = 0u;
+    uint8_t trunkR = 109u, trunkG = 85u, trunkB = 51u;
 };
+
+constexpr void GetTreeBarkRgb(uint8_t treeKind, uint8_t& r, uint8_t& g, uint8_t& b) noexcept {
+    switch (treeKind) {
+    case BEDROCK_TREE_BIRCH:             r = 216u; g = 213u; b = 206u; break;
+    case BEDROCK_TREE_TAIGA_SPRUCE:
+    case BEDROCK_TREE_SNOWY_TAIGA:
+    case BEDROCK_TREE_OLD_GROWTH_SPRUCE: r =  58u; g =  37u; b =  16u; break;
+    case BEDROCK_TREE_DARK_FOREST:       r =  60u; g =  46u; b =  26u; break;
+    case BEDROCK_TREE_JUNGLE_EMERGENT:   r =  86u; g =  68u; b =  28u; break;
+    case BEDROCK_TREE_SAVANNA_ACACIA:    r = 103u; g =  96u; b =  86u; break;
+    case BEDROCK_TREE_CHERRY_GROVE:      r =  62u; g =  42u; b =  48u; break;
+    case BEDROCK_TREE_SWAMP_MANGROVE:    r =  83u; g =  66u; b =  46u; break;
+    case BEDROCK_TREE_PALE_GARDEN:       r = 104u; g =  98u; b =  92u; break;
+    case BEDROCK_TREE_CRIMSON_FUNGI:     r = 102u; g =  48u; b =  72u; break;
+    case BEDROCK_TREE_WARPED_FUNGI:      r =  44u; g = 108u; b = 104u; break;
+    default:                             r = 109u; g =  85u; b =  51u; break; // Oak
+    }
+}
 
 // Pure deterministic biome tree canopy synthesis for unexplored HostWorldGen LOD sections (DL0..DL3).
 SynthCanopyHit EvaluateDeterministicCanopy(
@@ -220,8 +240,13 @@ SynthCanopyHit EvaluateDeterministicCanopy(
                 const uint64_t h = HashCell2D(worldSeed, cx, cz);
                 if ((h & 0xFFFFu) >= thresh) continue;
 
-                const int32_t tx = cx * cellSpan + static_cast<int32_t>((h >> 16u) % static_cast<uint64_t>(cellSpan));
-                const int32_t tz = cz * cellSpan + static_cast<int32_t>((h >> 24u) % static_cast<uint64_t>(cellSpan));
+                int32_t tx = cx * cellSpan + static_cast<int32_t>((h >> 16u) % static_cast<uint64_t>(cellSpan));
+                int32_t tz = cz * cellSpan + static_cast<int32_t>((h >> 24u) % static_cast<uint64_t>(cellSpan));
+                // On DL1 (step=2), align trunk center to even world coordinates so trunks are ALWAYS sampled cleanly!
+                if (detailLevel == 1u) {
+                    tx &= ~1;
+                    tz &= ~1;
+                }
                 const int32_t ox = wx - tx;
                 const int32_t oz = wz - tz;
                 const int32_t r  = static_cast<int32_t>(prof.radiusBlocks) + ((detailLevel == 1u) ? 1 : 0);
@@ -244,6 +269,7 @@ SynthCanopyHit EvaluateDeterministicCanopy(
                 const int32_t  candTop  = (rawTop + 1) & ~1;
                 if (!out.active || candTop > out.topY) {
                     const bool isShroom = (treeKind == BEDROCK_TREE_CRIMSON_FUNGI || treeKind == BEDROCK_TREE_WARPED_FUNGI);
+                    const bool isPillar = (treeKind == BEDROCK_TREE_BASALT_PILLARS || treeKind == BEDROCK_TREE_END_CHORUS);
                     const bool isGlowCap = isShroom && (((h >> 40u) % 100u) < prof.altProbPct) && (d2 <= 2);
                     const bool useAlt = isGlowCap ||
                                         (!isShroom && (((h >> 40u) % 100u) < prof.altProbPct)) ||
@@ -252,14 +278,23 @@ SynthCanopyHit EvaluateDeterministicCanopy(
                     const uint8_t br = useAlt ? prof.altR : prof.r;
                     const uint8_t bg = useAlt ? prof.altG : prof.g;
                     const uint8_t bb = useAlt ? prof.altB : prof.b;
+                    // Ground canopy underside cleanly (never leave huge hollow floating cube gaps above ground!)
+                    const int32_t maxGapUnder = (treeKind == BEDROCK_TREE_JUNGLE_EMERGENT || treeKind == BEDROCK_TREE_OLD_GROWTH_SPRUCE) ? 5
+                                              : ((treeKind == BEDROCK_TREE_SAVANNA_ACACIA || treeKind == BEDROCK_TREE_DARK_FOREST) ? 4 : 3);
+                    const int32_t minThickForAttach = std::max(1, (candTop - groundY) - maxGapUnder);
+                    const int32_t baseThick = isPillar
+                        ? std::clamp(candTop - groundY, 2, 12)
+                        : std::max<int32_t>(static_cast<int32_t>(prof.thick), minThickForAttach);
+                    const bool thickTrunkSpecies = (treeKind == BEDROCK_TREE_DARK_FOREST || treeKind == BEDROCK_TREE_JUNGLE_EMERGENT || treeKind == BEDROCK_TREE_OLD_GROWTH_SPRUCE);
+                    const int32_t trunkRadiusSq  = (detailLevel == 0u && thickTrunkSpecies) ? 1 : 0;
                     out.active      = true;
                     out.topY        = candTop;
-                    out.thick       = (treeKind == BEDROCK_TREE_BASALT_PILLARS || treeKind == BEDROCK_TREE_END_CHORUS)
-                        ? static_cast<uint8_t>(std::clamp(candTop - groundY, 2, 12))
-                        : prof.thick;
-                    out.isFoliage   = (treeKind != BEDROCK_TREE_BASALT_PILLARS && treeKind != BEDROCK_TREE_END_CHORUS);
+                    out.thick       = static_cast<uint8_t>(std::clamp(baseThick, 1, 24));
+                    out.isFoliage   = !isPillar;
                     out.isEmissive  = isGlowCap;
                     out.blockLight4 = isGlowCap ? 14u : (isShroom ? 6u : 0u);
+                    out.hasTrunk    = !isPillar && (d2 <= trunkRadiusSq);
+                    GetTreeBarkRgb(treeKind, out.trunkR, out.trunkG, out.trunkB);
                     out.r           = applyClusterTint(br, h, 48u);
                     out.g           = applyClusterTint(bg, h, 52u);
                     out.b           = applyClusterTint(bb, h, 56u);
@@ -464,6 +499,15 @@ void BuildSectionFromHostColumnsV2(
                             clampedTop, canopyH, 15u, tree.blockLight4, cFlags,
                             tree.r, tree.g, tree.b, 0u
                         ));
+                        const int32_t canopyBot = clampedTop - static_cast<int32_t>(canopyH) + 1;
+                        if (tree.hasTrunk && canopyBot > surfY + 1) {
+                            const int32_t trunkTop = canopyBot - 1;
+                            const uint32_t trunkH  = static_cast<uint32_t>(std::max(1, trunkTop - surfY));
+                            outSec.spans.push_back(ColumnSpan::Make(
+                                trunkTop, trunkH, 10u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                                tree.trunkR, tree.trunkG, tree.trunkB, 0u
+                            ));
+                        }
                     }
                     highestY = std::max(highestY, clampedTop);
                 }
@@ -508,6 +552,15 @@ void BuildSectionFromHostColumnsV2(
                             outSec.spans.push_back(ColumnSpan::Make(
                                 nf.topY, nfH, 2u, nf.blockLight4, nfFlags, nf.r, nf.g, nf.b, 0u
                             ));
+                            const int32_t nfBot = nf.topY - static_cast<int32_t>(nfH) + 1;
+                            if (nf.hasTrunk && nfBot > netherFloorTop + 1) {
+                                const int32_t stemTop = nfBot - 1;
+                                const uint32_t stemH  = static_cast<uint32_t>(std::max(1, stemTop - netherFloorTop));
+                                outSec.spans.push_back(ColumnSpan::Make(
+                                    stemTop, stemH, 2u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                                    nf.trunkR, nf.trunkG, nf.trunkB, 0u
+                                ));
+                            }
                             highestY = std::max(highestY, nf.topY);
                         }
                     }
@@ -690,6 +743,15 @@ void BuildSectionFromHostSamples(
                                 static_cast<uint8_t>(kSpanFlagSolid | kSpanFlagFoliage),
                                 tree.r, tree.g, tree.b, 0u
                             ));
+                            const int32_t canopyBot = clampedTop - static_cast<int32_t>(canopyH) + 1;
+                            if (tree.hasTrunk && canopyBot > surfY + 1) {
+                                const int32_t trunkTop = canopyBot - 1;
+                                const uint32_t trunkH  = static_cast<uint32_t>(std::max(1, trunkTop - surfY));
+                                outSec.spans.push_back(ColumnSpan::Make(
+                                    trunkTop, trunkH, 10u, 0u, static_cast<uint8_t>(kSpanFlagSolid),
+                                    tree.trunkR, tree.trunkG, tree.trunkB, 0u
+                                ));
+                            }
                         }
                         topYForHeightmap = clampedTop;
                     }
@@ -1032,8 +1094,17 @@ void LodManager::WorldPollerLoop() {
             BedrockHostWorldMetaV1 hostMeta{};
             hostMeta.structSize = sizeof(hostMeta);
             bool haveHostMeta = false;
+            bool     hasWorldLocked = false;
+            {
+                std::lock_guard<std::mutex> lk(mStateMutex);
+                hasWorldLocked = !mActiveWorld.worldKey.empty() && mActiveWorld.isLocked;
+            }
+            uint64_t curHostEpoch = 0ull;
             if (const BedrockHostApiV1* hostApi = QueryHostApi()) {
                 mHostApiConnected.store(true, std::memory_order_relaxed);
+                if (hostApi->GetWorldEpoch != nullptr) {
+                    curHostEpoch = hostApi->GetWorldEpoch();
+                }
                 if (hostApi->GetWorldMetadata != nullptr && hostApi->GetWorldMetadata(&hostMeta) != 0) {
                     haveHostMeta = true;
                     const uint32_t prevMask = mHostSamplerMask.exchange(hostMeta.hasGeneratorSampler, std::memory_order_acq_rel);
@@ -1056,21 +1127,26 @@ void LodManager::WorldPollerLoop() {
                 }
             }
 
+            const bool hostEpochChanged = (curHostEpoch != 0ull && curHostEpoch != mLastPolledHostEpoch.load(std::memory_order_relaxed));
             if (inWorld) {
-                const char* expectedName = (haveHostMeta && hostMeta.levelName[0] != '\0') ? hostMeta.levelName : nullptr;
-                // Single call per poll tick (eliminates alternating fallback=0/1 log spam!) and passes
-                // authoritative hostMeta.levelName so world switches NEVER latch a recently closed save.
                 const bool isRemoteServer = (haveHostMeta && hostMeta.isLocalServer == 0u);
-                auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(!isRemoteServer, expectedName);
-                if (detected.worldKey.empty()) {
-                    const std::string cleanName = haveHostMeta ? SanitizeRemoteLevelName(hostMeta.levelName) : std::string{};
-                    if (isRemoteServer) {
-                        detected.worldKey     = cleanName.empty() ? std::string("remote_server") : (std::string("remote_") + cleanName);
-                        detected.worldName    = (hostMeta.levelName[0] != '\0') ? std::string(hostMeta.levelName) : std::string("Remote Server");
-                        detected.detectMethod = "remote_live";
-                        detected.isLocalSave  = false;
-                        detected.isLocked     = true;
-                    } else if (haveHostMeta && hostMeta.levelName[0] != '\0') {
+                if (isRemoteServer) {
+                    // Realm / multiplayer server: NEVER run local filesystem mtime_active fallback!
+                    // Immediately lock to persistent remote_<sanitizedLevelName> (zero flicker, zero local-save pollution).
+                    const std::string cleanName = SanitizeRemoteLevelName(hostMeta.levelName);
+                    bedrock::ActiveWorldInfo remote{};
+                    remote.worldKey     = cleanName.empty() ? std::string("remote_server") : (std::string("remote_") + cleanName);
+                    remote.worldName    = (hostMeta.levelName[0] != '\0') ? std::string(hostMeta.levelName) : std::string("Remote Server");
+                    remote.detectMethod = "remote_live";
+                    remote.isLocalSave  = false;
+                    remote.isLocked     = true;
+                    ApplyDetectedWorld(remote);
+                    mLastPolledHostEpoch.store(curHostEpoch, std::memory_order_relaxed);
+                } else if (!hasWorldLocked || forced || hostEpochChanged) {
+                    const char* expectedName = (haveHostMeta && hostMeta.levelName[0] != '\0') ? hostMeta.levelName : nullptr;
+                    auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(true, expectedName);
+                    if (detected.worldKey.empty() && haveHostMeta && hostMeta.levelName[0] != '\0') {
+                        const std::string cleanName = SanitizeRemoteLevelName(hostMeta.levelName);
                         char keyBuf[160]{};
                         std::snprintf(keyBuf, sizeof(keyBuf), "host_%s_%llX",
                                       cleanName.empty() ? "world" : cleanName.c_str(),
@@ -1081,14 +1157,17 @@ void LodManager::WorldPollerLoop() {
                         detected.isLocalSave  = false;
                         detected.isLocked     = true;
                     }
-                }
-                if (!detected.worldKey.empty()) {
-                    ApplyDetectedWorld(detected);
+                    if (!detected.worldKey.empty()) {
+                        ApplyDetectedWorld(detected);
+                        if (detected.isLocked) {
+                            mLastPolledHostEpoch.store(curHostEpoch, std::memory_order_relaxed);
+                        }
+                    }
                 }
             } else {
                 // On main menu (or within 2.5s cooldown after menu_exit): NEVER latch a closing save's WAL!
                 if (nowMs >= mMenuExitCooldownUntilMs.load(std::memory_order_acquire) &&
-                    haveHostMeta && hostMeta.isLocalServer != 0u) {
+                    haveHostMeta && hostMeta.isLocalServer != 0u && !hasWorldLocked) {
                     const char* expectedName = (hostMeta.levelName[0] != '\0') ? hostMeta.levelName : nullptr;
                     const auto detected = bedrock::WorldKeyResolver::DetectActiveLocalWorld(false, expectedName);
                     if (detected.isLocked) {
@@ -1743,7 +1822,7 @@ void LodManager::WorkerLoop() {
         if (mWorldEpoch.load(std::memory_order_acquire) != startEpoch) continue;
 
         SectionMeshResult mesh{};
-        LodMesher::BuildSectionMesh(sec, mesh);
+        LodMesher::BuildSectionMesh(sec, mesh, cfg.enableProceduralFlora);
         if (mesh.opaqueQuads.empty() && mesh.waterQuads.empty()) {
             std::lock_guard<std::mutex> slk(mStateMutex);
             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
@@ -1875,7 +1954,7 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
 
         // Greedy mesh immediately for fast GPU upload, then enqueue batched SQLite persistence
         SectionMeshResult mesh{};
-        LodMesher::BuildSectionMesh(sec, mesh);
+        LodMesher::BuildSectionMesh(sec, mesh, core::SettingsManager::Instance().Snapshot().enableProceduralFlora);
         if (!mesh.opaqueQuads.empty() || !mesh.waterQuads.empty()) {
             ReadySectionUpload up{};
             up.key = key;
@@ -1944,53 +2023,65 @@ void LodManager::LivePatchLoop() {
                     const uint32_t chCol = bzLocal * 16u + bxLocal;
                     if (chCol < live->colCount) {
                         const BedrockLodLiveColV1& col = live->cols[chCol];
-                        const bool hasWater  = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_WATER) != 0u;
-                        const bool hasSolid  = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_SOLID) != 0u;
-                        const bool isFoliage = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE) != 0u;
-                        const bool isDirEmit = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u;
-                        const bool isCool    = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT) != 0u;
-                        const bool grassSide = (col.solidFlags & BEDROCK_LOD_LIVE_COL_FLAG_GRASS_SIDE) != 0u;
-                        const uint8_t blkL   = static_cast<uint8_t>(col.blockLight4 & 0x0Fu);
-                        int32_t topY         = kWorldMinY;
-                        bool    wroteAny     = false;
+                        const bool    hasWater   = (col.waterDepth > 0u && col.waterTopY > INT16_MIN);
+                        const uint8_t solidCount = std::min<uint8_t>(col.solidCount, static_cast<uint8_t>(BEDROCK_LOD_LIVE_MAX_SOLID_SPANS));
+                        int32_t topY             = kWorldMinY;
+                        int32_t deepestLiveBot   = 384;
+                        bool    wroteAny         = false;
+                        bool    emittedWater     = false;
 
-                        if (hasWater) {
-                            const int32_t wTop = std::clamp<int32_t>(col.waterTopY, kWorldMinY, 384);
-                            const int32_t wBot = std::clamp<int32_t>(col.waterBottomY, kWorldMinY, wTop);
-                            const uint32_t wH  = static_cast<uint32_t>(std::max(1, wTop - wBot + 1));
+                        static constexpr uint8_t kWaterTintTable[12][3] = {
+                            {  45u, 115u, 210u }, // 0: default / river / forest / plains
+                            {  76u, 101u,  89u }, // 1: swamp / mangrove_swamp
+                            {  40u, 152u, 196u }, // 2: warm_ocean
+                            {  42u, 128u, 184u }, // 3: lukewarm_ocean
+                            {  34u,  70u, 136u }, // 4: cold_ocean / frozen_ocean
+                            {  14u,  78u, 207u }, // 5: meadow
+                            {  93u, 183u, 239u }, // 6: cherry_grove
+                            { 118u, 136u, 157u }, // 7: pale_garden
+                            {  40u, 112u, 130u }, // 8: taiga
+                            {  57u,  56u, 201u }, // 9: snowy / grove / frozen peaks
+                            {  50u, 165u, 152u }, // 10: desert / savanna
+                            {  20u, 162u, 197u }, // 11: jungle / bamboo
+                        };
+                        const int32_t wTop = hasWater ? std::clamp<int32_t>(col.waterTopY, kWorldMinY, 384) : kWorldMinY;
+                        const int32_t wBot = hasWater ? std::clamp<int32_t>(col.waterBottomY, kWorldMinY, wTop) : kWorldMinY;
+                        auto emitWaterSpan = [&]() noexcept {
+                            if (!hasWater || emittedWater) return;
+                            emittedWater = true;
+                            const uint32_t wH    = static_cast<uint32_t>(std::max<int32_t>(1, std::max<int32_t>(wTop - wBot + 1, col.waterDepth)));
                             const uint8_t  wMeta = static_cast<uint8_t>(std::min<uint32_t>(wH * 4u, 63u) & kSpanMetaPayloadMask);
-                            // Decode 4-bit biome water tint index packed in reserved (0 = default Bedrock blue; zero ABI change!)
-                            static constexpr uint8_t kWaterTintTable[12][3] = {
-                                {  45u, 115u, 210u }, // 0: default / river / forest / plains
-                                {  76u, 101u,  89u }, // 1: swamp / mangrove_swamp
-                                {  40u, 152u, 196u }, // 2: warm_ocean
-                                {  42u, 128u, 184u }, // 3: lukewarm_ocean
-                                {  34u,  70u, 136u }, // 4: cold_ocean / frozen_ocean
-                                {  14u,  78u, 207u }, // 5: meadow
-                                {  93u, 183u, 239u }, // 6: cherry_grove
-                                { 118u, 136u, 157u }, // 7: pale_garden
-                                {  40u, 112u, 130u }, // 8: taiga
-                                {  57u,  56u, 201u }, // 9: snowy / grove / frozen peaks
-                                {  50u, 165u, 152u }, // 10: desert / savanna
-                                {  20u, 162u, 197u }, // 11: jungle / bamboo
-                            };
-                            const uint32_t wtIdx = static_cast<uint32_t>(col.reserved & 0x0Fu);
+                            const uint32_t wtIdx = static_cast<uint32_t>(col.waterTintIdx & 0x0Fu);
                             const uint8_t* wRgb  = kWaterTintTable[(wtIdx < 12u) ? wtIdx : 0u];
                             outSec.spans.push_back(ColumnSpan::Make(
                                 wTop, wH, 15u, 0u, static_cast<uint8_t>(kSpanFlagWater),
                                 wRgb[0], wRgb[1], wRgb[2], wMeta
                             ));
-                            topY     = wTop;
+                            if (!wroteAny || wTop > topY) topY = wTop;
+                            deepestLiveBot = std::min(deepestLiveBot, wBot);
                             wroteAny = true;
-                        }
-                        if (hasSolid) {
-                            const int32_t sTop = std::clamp<int32_t>(col.solidTopY, kWorldMinY, 384);
-                            const int32_t sBot = std::clamp<int32_t>(col.solidBottomY, kWorldMinY, sTop);
-                            const uint32_t sH  = static_cast<uint32_t>(std::max(1, sTop - sBot + 1));
-                            const uint8_t  r   = static_cast<uint8_t>((col.solidRgb24 >> 16u) & 0xFFu);
-                            const uint8_t  g   = static_cast<uint8_t>((col.solidRgb24 >> 8u)  & 0xFFu);
-                            const uint8_t  b   = static_cast<uint8_t>( col.solidRgb24         & 0xFFu);
-                            const uint8_t  sFlags = static_cast<uint8_t>(
+                        };
+
+                        // Interleave up to 3 solid spans + water span strictly TOP-DOWN so multi-span airships,
+                        // bridges, giant trees, and oceans beneath them all preserve exact vertical ordering!
+                        for (uint8_t si = 0u; si < solidCount; ++si) {
+                            if ((col.solidFlags[si] & BEDROCK_LOD_LIVE_COL_FLAG_SOLID) == 0u) continue;
+                            const int32_t sTop = std::clamp<int32_t>(col.solidTopY[si], kWorldMinY, 384);
+                            const int32_t sBot = std::clamp<int32_t>(col.solidBottomY[si], kWorldMinY, sTop);
+                            if (hasWater && !emittedWater && wTop >= sTop) {
+                                emitWaterSpan();
+                            }
+                            const uint32_t sH       = static_cast<uint32_t>(std::max(1, sTop - sBot + 1));
+                            const uint8_t  r        = static_cast<uint8_t>((col.solidRgb24[si] >> 16u) & 0xFFu);
+                            const uint8_t  g        = static_cast<uint8_t>((col.solidRgb24[si] >> 8u)  & 0xFFu);
+                            const uint8_t  b        = static_cast<uint8_t>( col.solidRgb24[si]         & 0xFFu);
+                            const uint8_t  sf       = col.solidFlags[si];
+                            const uint8_t  blkL     = static_cast<uint8_t>(col.blockLight4[si] & 0x0Fu);
+                            const bool     isFoliage = (sf & BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE) != 0u;
+                            const bool     isDirEmit = (sf & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u;
+                            const bool     isCool    = (sf & BEDROCK_LOD_LIVE_COL_FLAG_COOL_LIGHT) != 0u;
+                            const bool     grassSide = (sf & BEDROCK_LOD_LIVE_COL_FLAG_GRASS_SIDE) != 0u;
+                            const uint8_t  sFlags    = static_cast<uint8_t>(
                                 kSpanFlagSolid |
                                 (isFoliage ? kSpanFlagFoliage : 0u) |
                                 (isDirEmit ? kSpanFlagEmissive : 0u)
@@ -1999,21 +2090,24 @@ void LodManager::LivePatchLoop() {
                                 (grassSide ? 1u : 0u) |
                                 ((blkL > 0u && isCool) ? kSpanMetaCoolLight : 0u)
                             );
-                            const uint8_t  skyL = hasWater ? 6u : 15u;
+                            const uint8_t  skyL = emittedWater ? 6u : ((si == 0u) ? 15u : 10u);
                             outSec.spans.push_back(ColumnSpan::Make(sTop, sH, skyL, blkL, sFlags, r, g, b, sMeta));
                             if (!wroteAny || sTop > topY) topY = sTop;
+                            deepestLiveBot = std::min(deepestLiveBot, sBot);
                             wroteAny = true;
+                        }
+                        if (hasWater && !emittedWater) {
+                            emitWaterSpan();
+                        }
 
-                            // Preserve deeper real ground/water spans strictly below a floating live structure
-                            // (airships, giant tree canopies, skybridges) so live patching NEVER erases the ground underneath!
-                            if (!existing.Empty()) {
-                                const uint32_t eb = existing.colOffsets[secCol];
-                                const uint32_t ee = existing.colOffsets[secCol + 1u];
-                                for (uint32_t ei = eb; ei < ee; ++ei) {
-                                    const ColumnSpan esp = existing.spans[ei];
-                                    if (esp.YTopWorld() < sBot - 2) {
-                                        outSec.spans.push_back(esp);
-                                    }
+                        // Preserve deeper existing real spans strictly below the deepest captured live span
+                        if (wroteAny && !existing.Empty()) {
+                            const uint32_t eb = existing.colOffsets[secCol];
+                            const uint32_t ee = existing.colOffsets[secCol + 1u];
+                            for (uint32_t ei = eb; ei < ee; ++ei) {
+                                const ColumnSpan esp = existing.spans[ei];
+                                if (esp.YTopWorld() < deepestLiveBot - 2) {
+                                    outSec.spans.push_back(esp);
                                 }
                             }
                         }

@@ -418,9 +418,9 @@ void ColumnBuilder::Downsample2x2(
                 }
             }
 
-            // Suppress thin floating sky-structure slabs above ground/water on coarse rings (DL2+) so mob farms
-            // and airships never occlude/erase oceans & terrain beneath them or inflate into giant floating slabs!
-            if (hasGroundOrWater && parentDetailLevel >= 2u) {
+            // On DL1..DL2, preserve elevated floating structures (airships, giant tree canopies, skybridges >= 6 blocks
+            // above ground/water) alongside the underlying ground/water span. Only prune ultra-thin sky slabs on DL3+.
+            if (hasGroundOrWater && parentDetailLevel >= 3u) {
                 intervals.erase(
                     std::remove_if(intervals.begin(), intervals.end(), [&](const Interval& iv) {
                         if ((iv.flags & kSpanFlagWater) != 0u) return false;
@@ -432,19 +432,24 @@ void ColumnBuilder::Downsample2x2(
             }
 
             // Majority/median height suppression: prevent 1 narrow tower/mob-farm outlier from inflating into
-            // giant 32x32 skyscrapers across DL1..DL5 when maxY - medianY > 12!
-            if (childTopCount >= 3u) {
+            // giant 32x32 skyscrapers across DL2..DL5 when maxY - medianY > 12, WITHOUT discarding genuine
+            // elevated overhang structures (yBot >= terrainTopY + 6) on DL1..DL2!
+            if (childTopCount >= 3u && parentDetailLevel >= 2u) {
                 std::sort(childTopYs, childTopYs + childTopCount);
                 const int32_t medianY = childTopYs[childTopCount - 2u]; // 2nd-highest of 3 or 4 children
                 if (childTopYs[childTopCount - 1u] - medianY > 12) {
                     const int32_t capY = medianY;
                     intervals.erase(
                         std::remove_if(intervals.begin(), intervals.end(), [&](const Interval& iv) {
-                            return ((iv.flags & kSpanFlagWater) == 0u) && iv.weight <= 1u && iv.yBot > capY;
+                            if ((iv.flags & kSpanFlagWater) != 0u) return false;
+                            // Preserve true floating multi-span airships/trees on DL2 when grounded terrain exists beneath
+                            if (parentDetailLevel == 2u && hasGroundOrWater && iv.yBot >= terrainTopY + 6) return false;
+                            return iv.weight <= 1u && iv.yBot > capY;
                         }),
                         intervals.end()
                     );
                     for (auto& iv : intervals) {
+                        if (parentDetailLevel == 2u && hasGroundOrWater && iv.yBot >= terrainTopY + 6) continue;
                         if (iv.yTop > capY) {
                             iv.yTop = capY;
                             if (iv.yBot > iv.yTop) iv.yBot = iv.yTop;

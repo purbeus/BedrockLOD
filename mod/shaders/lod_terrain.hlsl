@@ -32,20 +32,25 @@ float LodValueNoise2D(float2 p) {
                 lerp(LodHash2(i + float2(0.0, 1.0)), LodHash2(i + float2(1.0, 1.0)), u.x), u.y);
 }
 
-// Synchronized 2-octave procedural cloud shadow projection (matches VibrantPT CloudShapeStore wind/scale/coverage!)
-float EvaluateLodCloudShadow(float3 worldPos, float3 sunDir) {
+// Synchronized world-locked cloud shadow projection (1:1 density field parity with VibrantPT EvaluateBlockyCloudsEx!)
+float EvaluateLodCloudShadow(float3 worldPos, float3 sunDir, float distToCam) {
     if ((g_VisualFlags.x & LOD_VFLAG_CLOUD_SHADOWS) == 0u || g_VisualParamsA.y <= 0.005) return 1.0;
-    float sunY = max(sunDir.y, 0.22);
-    float alt  = max(192.0 - worldPos.y, 8.0);
+    float mistFade = 1.0 - smoothstep(260.0, 960.0, distToCam);
+    if (mistFade <= 0.005) return 1.0;
+    float sunY    = max(sunDir.y, 0.22);
+    float alt     = max(192.0 - worldPos.y, 8.0);
     float2 projXZ = worldPos.xz + sunDir.xz * (alt / sunY) + g_CloudParams.xy;
-    float2 p = projXZ * (0.0055 * max(g_CloudParams.z, 0.25));
-    float n1 = LodValueNoise2D(p);
-    float n2 = LodValueNoise2D(p * 2.15 + float2(19.3, 7.1));
-    float dens = n1 * 0.72 + n2 * 0.28;
-    float cov  = saturate(g_CloudParams.w + g_SkyZenith.w * 0.22);
-    float thr  = lerp(0.76, 0.34, cov);
-    float occ  = smoothstep(thr - 0.07, thr + 0.14, dens);
-    return 1.0 - occ * saturate(g_VisualParamsA.y) * 0.62;
+    // Match EvaluateBlockyCloudsEx lower deck: cellSize=10.0, macroScale=0.11, detailScale=0.21, frontScale=0.026
+    float2 fp     = projXZ * (0.10 * max(g_CloudParams.z, 0.25));
+    float2 cp     = fp * 0.5;
+    float  front  = LodValueNoise2D(cp * 0.026 + float2(7.3, -11.4));
+    float  coreD  = LodValueNoise2D(cp * 0.11);
+    float  rimD   = LodValueNoise2D(fp * 0.21 + float2(19.3, 7.1));
+    float  dens   = coreD * 0.78 + rimD * 0.22 + (front - 0.50) * 0.18;
+    float  thBase = lerp(0.74, 0.34, saturate(g_CloudParams.w));
+    float  thr    = lerp(thBase, min(thBase, 0.43), saturate(g_SkyZenith.w));
+    float  occ    = smoothstep(thr - 0.05, thr + 0.11, dens);
+    return 1.0 - occ * saturate(g_VisualParamsA.y) * mistFade * 0.58;
 }
 
 VSOut VSLodTerrain(uint vertexId : SV_VertexID) {
@@ -203,28 +208,33 @@ PSOut PSLodTerrain(VSOut i) {
         const float albSat    = (maxAlb > 1e-4) ? ((maxAlb - minAlb) / maxAlb) : 0.0;
 
         if ((vFlags & LOD_VFLAG_PROC_FLORA) != 0u && isGrassTop) {
+            float floraFade = 1.0 - smoothstep(100.0, 520.0, dist);
             float2 gCell = floor(sampleW.xz * 2.0);
             float  tuftN = LodHash2(gCell);
-            float  macro = LodValueNoise2D(sampleW.xz * 0.18);
-            // Subtle grass-tuft height shading + sunlit backlit velvet rim at grazing angles
-            surfAlb *= lerp(1.0, (0.91 + 0.18 * tuftN) * (0.94 + 0.12 * macro), detailFade);
-            velvetRim = pow(1.0 - saturate(dot(N, V)), 3.0) * saturate(dot(-V, L) * 0.5 + 0.5) * detailFade * 0.24;
+            float  macro = LodValueNoise2D(sampleW.xz * 0.16);
+            // Higher-contrast grass-tuft height shading + sunlit backlit grazing rim so DL0..DL2 hills read as textured meadows
+            surfAlb *= lerp(1.0, (0.85 + 0.28 * tuftN) * (0.90 + 0.20 * macro), max(detailFade, floraFade));
+            velvetRim = pow(1.0 - saturate(dot(N, V)), 2.8) * saturate(dot(-V, L) * 0.5 + 0.5) * max(detailFade, floraFade) * 0.34;
 
-            // Sparse biome-authentic wildflowers / petals / dry savanna tufts keyed to grass hue
-            float fHash = LodHash2(floor(sampleW.xz) + float2(71.3, -37.9));
-            if (fHash > 0.962) {
-                float fVar = frac(fHash * 173.7);
-                float3 flowerCol = float3(0.95, 0.86, 0.24); // Dandelion / buttercup default
+            // Coherent 2x2 block wildflower / clover / grass-tuft patches (visible across 100m -> 520m)
+            float2 patchCell = floor(sampleW.xz * 0.5);
+            float  pHash     = LodHash2(patchCell + float2(71.3, -37.9));
+            float  subHash   = LodHash2(floor(sampleW.xz) + float2(-23.1, 51.7));
+            if (floraFade > 0.01 && pHash > 0.875 && subHash > 0.42) {
+                float fVar = frac(pHash * 173.7);
+                float3 flowerCol = float3(0.96, 0.86, 0.22); // Dandelion / buttercup cluster
                 if (surfAlb.r > surfAlb.g * 0.96) {
-                    flowerCol = float3(0.55, 0.46, 0.20);    // Savanna dry grass tuft
+                    flowerCol = float3(0.68, 0.58, 0.24);    // Savanna golden dry grass tuft
                 } else if (surfAlb.g > 0.34 && surfAlb.r > 0.28) {
-                    flowerCol = (fVar > 0.45) ? float3(0.94, 0.56, 0.72) : float3(0.96, 0.92, 0.95); // Cherry / meadow petals
-                } else if (fVar > 0.68) {
-                    flowerCol = float3(0.86, 0.22, 0.18);    // Poppy / rose
-                } else if (fVar > 0.36) {
-                    flowerCol = float3(0.45, 0.68, 0.96);    // Cornflower / azure
+                    flowerCol = (fVar > 0.42) ? float3(0.96, 0.58, 0.74) : float3(0.98, 0.94, 0.96); // Cherry / meadow petals
+                } else if (fVar > 0.72) {
+                    flowerCol = float3(0.90, 0.22, 0.18);    // Poppy / rose cluster
+                } else if (fVar > 0.44) {
+                    flowerCol = float3(0.42, 0.68, 0.98);    // Cornflower / azure cluster
+                } else if (fVar > 0.26) {
+                    flowerCol = surfAlb * 1.38;              // Bright clover / tall-grass highlight tuft
                 }
-                surfAlb = lerp(surfAlb, flowerCol, detailFade * 0.55);
+                surfAlb = lerp(surfAlb, flowerCol, floraFade * 0.72);
             }
         }
 
@@ -280,7 +290,7 @@ PSOut PSLodTerrain(VSOut i) {
     const float sunEl       = g_SunDir.w;
     const float dayFactor   = smoothstep(-0.08, 0.18, sunEl);
     const float nightFactor = 1.0 - dayFactor;
-    const float cloudShadow = (dimId == 0u && dayFactor > 0.01) ? EvaluateLodCloudShadow(i.worldPos, L) : 1.0;
+    const float cloudShadow = (dimId == 0u && dayFactor > 0.01) ? EvaluateLodCloudShadow(i.worldPos, L, dist) : 1.0;
     const float effSunVis   = shadowVis * cloudShadow;
 
     float3 outRgb = float3(0.0, 0.0, 0.0);
@@ -331,15 +341,16 @@ PSOut PSLodTerrain(VSOut i) {
             float  sunSpec  = pow(max(dot(wN, H), 0.0), 72.0) * effSunVis * (1.0 - 0.78 * rain) * dayFactor;
             float  moonSpec = pow(max(dot(wN, Hmoon), 0.0), 48.0) * (1.0 - 0.78 * rain) * nightFactor;
 
-            // Physical Beer-Lambert depth absorption from unpacked water depth (quadMeta = min(63, depth*4))
+            // Match native water clarity & twilight absorption cleanly across 8ch seam (no sudden opaque-peach jump!)
+            float  twiWaterW  = smoothstep(-0.08, 0.04, sunEl) * (1.0 - smoothstep(0.08, 0.28, sunEl));
             float  waterDepth = max(float(i.quadMeta) * 0.25, 0.25);
-            float3 dayDeep    = float3(0.032, 0.165, 0.235) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis);
-            float3 dayShallow = float3(0.115, 0.345, 0.355) * (1.0 - 0.30 * rain) * (0.72 + 0.28 * effSunVis);
+            float3 dayDeep    = float3(0.024, 0.135, 0.205) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis);
+            float3 dayShallow = float3(0.075, 0.265, 0.285) * (1.0 - 0.30 * rain) * (0.72 + 0.28 * effSunVis);
             float3 nightBody  = float3(0.0012, 0.0025, 0.0050) * (1.0 - 0.30 * rain);
             float3 dayBody    = ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u)
                 ? lerp(dayShallow, dayDeep, saturate(1.0 - exp(-waterDepth * 0.34)))
-                : (float3(0.06, 0.24, 0.30) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis));
-            float3 waterBody  = lerp(nightBody, dayBody, dayFactor);
+                : (float3(0.048, 0.195, 0.255) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis));
+            float3 waterBody  = lerp(nightBody, dayBody, dayFactor) * lerp(1.0, 0.72, twiWaterW);
             float3 waterBase  = lerp(outRgb, waterBody, isInterop ? 0.78 : 0.48);
 
             // Distance-faded white shoreline sparkle on shallow coastal water (depth <= 1.25 blocks, dist < 512m)

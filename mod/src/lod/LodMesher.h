@@ -17,7 +17,7 @@ struct SectionMeshResult {
 // Greedy 2D mesher with neighbor-column face culling -> 12-byte vertex-pulled LodQuads.
 class LodMesher {
 public:
-    static void BuildSectionMesh(const LodSection& sec, SectionMeshResult& out);
+    static void BuildSectionMesh(const LodSection& sec, SectionMeshResult& out, bool enableProceduralFlora = true);
 };
 
 } // namespace bedrocklod::lod
