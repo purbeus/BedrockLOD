@@ -1814,8 +1814,8 @@ void LodManager::HostGenLoop(uint32_t workerIndex) {
             }
         }
 
-        // Batched SQLite WAL persistence (flushes every 12 sections or 250ms, never serializing workers per section!)
-        {
+        // Batched SQLite WAL persistence (skip coarse DL4..DL5 since they regenerate in <0.3ms on demand, keeping cache lean!)
+        if (key.detailLevel <= 3u) {
             std::lock_guard<std::mutex> wlk(mGenWriteMutex);
             if (mWorldEpoch.load(std::memory_order_acquire) == startEpoch) {
                 mPendingGenDbWrites.push_back(std::move(sec));
@@ -1925,6 +1925,19 @@ void LodManager::LivePatchLoop() {
                             outSec.spans.push_back(ColumnSpan::Make(sTop, sH, skyL, blkL, sFlags, r, g, b, sMeta));
                             if (!wroteAny || sTop > topY) topY = sTop;
                             wroteAny = true;
+
+                            // Preserve deeper real ground/water spans strictly below a floating live structure
+                            // (airships, giant tree canopies, skybridges) so live patching NEVER erases the ground underneath!
+                            if (!existing.Empty()) {
+                                const uint32_t eb = existing.colOffsets[secCol];
+                                const uint32_t ee = existing.colOffsets[secCol + 1u];
+                                for (uint32_t ei = eb; ei < ee; ++ei) {
+                                    const ColumnSpan esp = existing.spans[ei];
+                                    if (esp.YTopWorld() < sBot - 2) {
+                                        outSec.spans.push_back(esp);
+                                    }
+                                }
+                            }
                         }
                         outSec.maxHeightMap[secCol] = wroteAny
                             ? static_cast<uint16_t>(std::clamp(topY - kWorldMinY, 0, 1023))

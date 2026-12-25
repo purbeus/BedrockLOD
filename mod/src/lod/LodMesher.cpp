@@ -137,12 +137,30 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
             bool placedTopSolid = false;
             bool placedTopWater = false;
 
-            // Track index of the deepest solid span in this column so DL0..DL1 skirts seal down to neighbor minY/bedrock
+            // Track index of the deepest solid span in this column
             uint32_t lastSolidIdx = end;
             for (uint32_t si = beg; si < end; ++si) {
                 if ((sec.spans[si].Flags() & kSpanFlagWater) == 0u) lastSolidIdx = si;
             }
 
+            // Precompute minimum adjacent neighbor top solid Y so we can distinguish true grounded terrain
+            // from hanging/floating structures (airships, giant tree canopies, bridges, End islands)
+            int32_t minNbrTopY = 320;
+            bool    anyNbrSolid = false;
+            {
+                static constexpr int kDxN[4] = { 1, -1, 0, 0 };
+                static constexpr int kDzN[4] = { 0, 0, 1, -1 };
+                for (int d = 0; d < 4; ++d) {
+                    bool hn = false;
+                    const int32_t nt = NeighborTopSolidY(sec, static_cast<int>(x) + kDxN[d], static_cast<int>(z) + kDzN[d], hn);
+                    if (hn) {
+                        anyNbrSolid = true;
+                        minNbrTopY = std::min(minNbrTopY, nt);
+                    }
+                }
+            }
+
+            int32_t prevSolidBot = 9999;
             for (uint32_t si = beg; si < end; ++si) {
                 const ColumnSpan sp = sec.spans[si];
                 const bool isWater  = (sp.Flags() & kSpanFlagWater) != 0u;
@@ -150,15 +168,22 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                 const int32_t yBot  = sp.YBottomWorld();
                 const uint32_t h    = static_cast<uint32_t>(std::max(1, sp.Height()));
 
-                // On coarse distant rings (DL2..DL5), skip buried subsurface solid spans beneath an already-emitted
-                // topmost solid surface (keeps water + seafloor intact while slashing hidden underground quads!).
-                if (detailLevel >= 2u && !isWater && placedTopSolid) {
-                    continue;
+                // On coarse distant rings (DL3..DL5), skip buried subsurface solid spans beneath an already-emitted
+                // topmost solid surface. On DL0..DL2, ALWAYS preserve spans beneath a real air gap (>= 3 blocks)
+                // so terrain & water underneath floating airships, bridges, and giant trees remain intact!
+                if (!isWater && placedTopSolid) {
+                    const bool hasAirGapAbove = (prevSolidBot - yTop >= 3);
+                    if (detailLevel >= 3u || (detailLevel == 2u && !hasAirGapAbove)) {
+                        continue;
+                    }
                 }
 
-                // Determine if this solid span should emit a full solid vertical skirt down to neighbor floor/bedrock
-                // (prevents floating paper-thin 1-block slabs over black void on DL1..DL5 and section borders!).
-                const bool needsSolidSkirt = !isWater && (
+                // True hanging/floating span check: NEVER extrude airships, giant tree canopies, bridges,
+                // or overhangs down to ground level!
+                const bool hasSpanBelow     = (si < lastSolidIdx);
+                const bool hasAirGapToNbr   = anyNbrSolid && (yBot > minNbrTopY + 3);
+                const bool isHangingSpan    = !isWater && (hasSpanBelow || hasAirGapToNbr);
+                const bool needsSolidSkirt  = !isWater && !isHangingSpan && (
                     (detailLevel >= 2u) ||
                     (si == lastSolidIdx)
                 );
@@ -170,17 +195,23 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                     placedTopSolid = true;
                     topGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), macroAo };
                 } else {
-                    // Secondary overhang / cavern ceiling / seafloor span top face (DL0..DL1 only)
+                    // Secondary overhang / ground beneath airship / cavern ceiling / seafloor top face
                     auto& dst = isWater ? out.waterQuads : out.opaqueQuads;
                     dst.push_back(PackQuad(x, z, yTop + 1, 1u, 1u, kFacePosY,
                                            sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
                                            sp.R(), sp.G(), sp.B(), macroAo));
                 }
 
-                // Emit underside (-Y) only on DL0 overhangs / floating End islands (never needed at >=128m distant rings)
-                if (detailLevel == 0u && si + 1u < end && !isWater) {
-                    const ColumnSpan below = sec.spans[si + 1u];
-                    if (below.YTopWorld() < yBot - 1) {
+                // Emit crisp underside (-Y) face on DL0..DL2 for hanging airships, canopies, overhangs, Nether roofs & End islands
+                if (detailLevel <= 2u && !isWater) {
+                    bool emitUnderside = false;
+                    if (si + 1u < end) {
+                        const ColumnSpan below = sec.spans[si + 1u];
+                        if (below.YTopWorld() < yBot - 1) emitUnderside = true;
+                    } else if (hasAirGapToNbr) {
+                        emitUnderside = true;
+                    }
+                    if (emitUnderside) {
                         out.opaqueQuads.push_back(PackQuad(
                             x, z, yBot, 1u, 1u, kFaceNegY,
                             static_cast<uint8_t>(sp.SkyLight() / 2u), sp.BlockLight(), sp.Flags(), sp.Meta(),
@@ -188,8 +219,11 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                         ));
                     }
                 }
+                if (!isWater) {
+                    prevSolidBot = yBot;
+                }
 
-                // Side faces (+X, -X, +Z, -Z) with strict exposed-interval neighbor-column culling + solid vertical skirts
+                // Side faces (+X, -X, +Z, -Z) with strict exposed-interval neighbor-column culling
                 uint8_t sideR = sp.R(), sideG = sp.G(), sideB = sp.B();
                 if ((sp.Meta() & kSpanMetaPayloadMask) == 1u && !isWater) {
                     // Grass-block side blends gently toward earthy dirt-brown
@@ -212,16 +246,18 @@ void LodMesher::BuildSectionMesh(const LodSection& sec, SectionMeshResult& out) 
                             bool hasNbr = false;
                             const int32_t nTop = NeighborTopSolidY(sec, nx, nz, hasNbr);
                             if (hasNbr) {
-                                // Seal cliff face completely down to neighbor top solid Y (with 1-block overlap to prevent T-cracks)
-                                if (nTop < yTop) {
+                                // Only seal normal terrain cliff steps (NEVER extrude a span whose bottom sits cleanly in midair!)
+                                if (nTop < yTop && yBot <= nTop + 4) {
                                     emitBot = std::min(emitBot, nTop);
                                 }
                             } else {
-                                // Section border or empty neighbor: extend solid skirt down to bedrock (DL2+) or deep shelf (DL0..DL1)
+                                // Section border or empty neighbor: only extend grounded terrain skirts (not hanging blocks!)
                                 const int32_t skirtFloor = (detailLevel >= 2u)
                                     ? kWorldMinY
-                                    : std::max(kWorldMinY, std::min(yBot, yTop - 32));
-                                emitBot = std::min(emitBot, skirtFloor);
+                                    : std::max(kWorldMinY, std::min(yBot, yTop - 24));
+                                if (yBot <= 96 || h >= 16u) {
+                                    emitBot = std::min(emitBot, skirtFloor);
+                                }
                             }
                         }
 
