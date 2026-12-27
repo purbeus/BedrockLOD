@@ -107,6 +107,8 @@ private:
 
     BedrockLodFrameInputV1   mFrameIn{};
     bool                     mHasFrameIn = false;
+    uint32_t                 mPackGrassShiftRgb24   = 0u;
+    uint32_t                 mPackFoliageShiftRgb24 = 0u;
     std::atomic<bool>        mPendingArenaClear{ false };
 
     LodGpuArena              mArena;

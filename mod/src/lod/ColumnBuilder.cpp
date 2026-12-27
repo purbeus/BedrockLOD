@@ -218,31 +218,13 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
     }
     out.colOffsets[256] = static_cast<uint32_t>(out.spans.size());
 
-    // Second pass: stamp thin emitters (14..15) + soft 3x3 neighbor halo (10..12) + pink_petals onto topmost solid spans
+    // Second pass: stamp thin emitters (14..15) onto exact supporting column (3x3 halo bandaid pruned; BFS owns spread!)
     uint8_t haloLight[256]{};
     uint8_t haloCool[256]{};
-    for (int z = 0; z < 16; ++z) {
-        for (int x = 0; x < 16; ++x) {
-            const uint32_t c = static_cast<uint32_t>(z * 16 + x);
-            const uint8_t srcL = colTorchLight[c];
-            if (srcL == 0u) continue;
-            const uint8_t srcC = colTorchCool[c];
-            for (int dz = -1; dz <= 1; ++dz) {
-                const int nz = z + dz;
-                if (nz < 0 || nz >= 16) continue;
-                for (int dx = -1; dx <= 1; ++dx) {
-                    const int nx = x + dx;
-                    if (nx < 0 || nx >= 16) continue;
-                    const uint32_t nc = static_cast<uint32_t>(nz * 16 + nx);
-                    const uint8_t lvl = (dx == 0 && dz == 0)
-                        ? srcL
-                        : ((dx == 0 || dz == 0) ? 12u : 10u);
-                    if (lvl > haloLight[nc]) {
-                        haloLight[nc] = lvl;
-                        haloCool[nc]  = srcC;
-                    }
-                }
-            }
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        if (colTorchLight[c] > 0u) {
+            haloLight[c] = colTorchLight[c];
+            haloCool[c]  = colTorchCool[c];
         }
     }
 
@@ -382,16 +364,12 @@ void ColumnBuilder::PropagateSectionBlockLight(LodSection& sec) noexcept {
             int16_t bestY = cur.y;
             for (uint32_t si = nb; si < ne; ++si) {
                 const ColumnSpan sp = sec.spans[si];
-                if ((sp.Flags() & kSpanFlagWater) != 0u) continue;
+                if ((sp.Flags() & (kSpanFlagWater | kSpanFlagFoliage)) != 0u) continue;
                 const int32_t yTop = sp.YTopWorld();
-                const int32_t yBot = sp.YBottomWorld();
-                // Overlap check: light reaches both flat ground within +-4 Y AND tall adjacent walls spanning cur.y!
-                int32_t dy = 0;
-                if (cur.y > yTop) dy = cur.y - yTop;
-                else if (cur.y < yBot) dy = yBot - cur.y;
+                const int32_t dy   = std::abs(static_cast<int32_t>(cur.y) - yTop);
                 if (dy > 4) continue;
 
-                const uint8_t cost = static_cast<uint8_t>(2u + ((dy > 1) ? 1u : 0u));
+                const uint8_t cost = static_cast<uint8_t>(3u + ((dy > 1) ? 1u : 0u));
                 if (cur.light <= cost + 2u) continue;
                 const uint8_t nextL = static_cast<uint8_t>(cur.light - cost);
                 if (nextL > sp.BlockLight()) {

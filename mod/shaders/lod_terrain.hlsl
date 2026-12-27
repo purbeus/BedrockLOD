@@ -277,6 +277,24 @@ PSOut PSLodTerrain(VSOut i) {
     bool   isDither   = (vFlags & LOD_VFLAG_DITHER_TRACER) != 0u;
 
     float3 surfAlb    = i.albedo;
+    // Live GPU biome-relative encrypted-pack grade across DL0..DL5 (0 extra VRAM, 0 pop, preserves biome diversity!)
+    if (dimId == 0u && !isWater && !isEmissive) {
+        const bool isGrassSurf = ((i.quadMeta == 1u || i.quadMeta == 2u) && N.y > 0.5 && !isFoliage);
+        if (isGrassSurf && g_VisualFlags.y != 0u) {
+            uint pG = g_VisualFlags.y;
+            float3 shG = float3(float((pG >> 16u) & 255u), float((pG >> 8u) & 255u), float(pG & 255u)) * (1.0 / 200.0) + 0.5;
+            surfAlb = clamp(surfAlb * (shG * shG), 0.0, 1.0);
+        } else if (isFoliage && g_VisualFlags.z != 0u) {
+            float fMax = max(surfAlb.r, max(surfAlb.g, surfAlb.b));
+            float fMin = min(surfAlb.r, min(surfAlb.g, surfAlb.b));
+            float fSat = (fMax > 1e-4) ? ((fMax - fMin) / fMax) : 0.0;
+            if (surfAlb.g >= surfAlb.r * 0.72 && fSat >= 0.08) {
+                uint pF = g_VisualFlags.z;
+                float3 shF = float3(float((pF >> 16u) & 255u), float((pF >> 8u) & 255u), float(pF & 255u)) * (1.0 / 200.0) + 0.5;
+                surfAlb = clamp(surfAlb * (shF * shF), 0.0, 1.0);
+            }
+        }
+    }
     float  detailFade = 1.0 - smoothstep(180.0, 650.0, dist);
     float3 sampleW    = isDither ? (floor(i.worldPos * 16.0) * (1.0 / 16.0)) : i.worldPos;
     float  velvetRim  = 0.0;
@@ -392,10 +410,14 @@ PSOut PSLodTerrain(VSOut i) {
 
         float3 moonDir    = (sunEl < 0.0 && L.y > 0.05) ? L : normalize(float3(-L.x, max(-L.y, 0.18), -L.z));
         float  moonNdotL  = max(dot(N, moonDir), 0.0);
+        // Match VibrantPT live phase-scaled moonlight + subtle DitherTracer complementary shadow tinting across native<->LOD rim
+        float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.014, 0.020, 0.032));
         float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim) * effSunVis * 1.12 * dayFactor);
-        float3 directMoon = surfAlb * float3(0.008, 0.013, 0.022) * (moonNdotL * (0.35 + 0.65 * skyL) * nightFactor * (1.0 - 0.65 * rain));
-        float  ambGain    = lerp(0.14, 0.64, dayFactor);
-        float3 ambient    = surfAlb * skyAmb * (faceShade * ao * ambGain);
+        float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * nightFactor * 0.90);
+        float  ambGain    = lerp(0.18, 0.64, dayFactor);
+        float3 shTint     = isDither ? lerp(float3(0.84, 0.92, 1.16), float3(0.92, 0.96, 1.10), dayFactor) : float3(1.0, 1.0, 1.0);
+        float  inShadW    = 1.0 - saturate(ndotl * effSunVis * dayFactor * 2.2);
+        float3 ambient    = surfAlb * skyAmb * lerp(float3(1.0, 1.0, 1.0), shTint, inShadW * 0.45) * (faceShade * ao * ambGain);
         outRgb = (directSun + directMoon + ambient + sunRad * (snowGlint * effSunVis * dayFactor)) * scale;
 
         if (isWater) {
@@ -498,8 +520,8 @@ PSOut PSLodTerrain(VSOut i) {
             float  directMul = (dimId == 0u) ? lerp(2.25, 1.55, dayFactor) : 2.20;
             outRgb += directCol * (directMul * headroom * scale);
         } else {
-            // Albedo-lit 2.5D BFS warm/cool light pools: grass stays warm-lit green, brick stays warm-lit red (zero yellow slabs!)
-            float3 litPool = surfAlb * emitTint * (pow(blkL, 1.40) * 1.45) * (todWeight * headroom * scale);
+            // Albedo-lit 2.5D BFS warm/cool light pools: calibrated to match native night torchlight (zero fullbright night LODs!)
+            float3 litPool = surfAlb * emitTint * (pow(blkL, 2.20) * 0.34) * (todWeight * scale);
             outRgb += litPool;
         }
     }
@@ -520,7 +542,7 @@ PSOut PSLodTerrain(VSOut i) {
             }
             if (townHit > 0.01) {
                 float distW = smoothstep(190.0, 320.0, dist) * (1.0 - smoothstep(1400.0, 2400.0, dist));
-                outRgb += surfAlb * float3(1.00, 0.72, 0.36) * (townHit * nightFactor * distW * 0.55 * scale);
+                outRgb += surfAlb * float3(1.00, 0.72, 0.36) * (townHit * nightFactor * distW * 0.14 * scale);
             }
         }
     }

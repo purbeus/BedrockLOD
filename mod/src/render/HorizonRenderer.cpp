@@ -583,6 +583,14 @@ void HorizonRenderer::UpdateFrameInput(const BedrockLodFrameInputV1& input) noex
         prevDim           = mHasFrameIn ? mFrameIn.dimensionId : -1;
         mFrameIn          = clean;
         mHasFrameIn       = true;
+        if ((clean.visualFlags & (1u << 6u)) != 0u) {
+            const uint32_t payload24 = (clean.visualFlags >> 8u) & 0xFFFFFFu;
+            if ((clean.visualFlags & (1u << 7u)) != 0u) mPackFoliageShiftRgb24 = payload24;
+            else                                        mPackGrassShiftRgb24   = payload24;
+        } else {
+            mPackGrassShiftRgb24   = 0u;
+            mPackFoliageShiftRgb24 = 0u;
+        }
     }
     if (returningFromIdle) {
         if (clean.dimensionId >= 0 && clean.dimensionId != lod::LodManager::Instance().ActiveDimensionId()) {
@@ -940,7 +948,7 @@ bool HorizonRenderer::RecordLodPasses(
         if (k.detailLevel <= 4u) fullyCovered.insert(k);
     }
     {
-        const float dl0Inner = std::max(0.0f, nativeBlocks - 64.0f);
+        const float dl0Inner = std::max(0.0f, nativeBlocks - 144.0f);
         if (dl0Inner > 0.0f) {
             const int32_t cSx0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[0] / 64.0f));
             const int32_t cSz0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[2] / 64.0f));
@@ -1097,7 +1105,8 @@ bool HorizonRenderer::RecordLodPasses(
 
     // 4. Populate LodFrameCB (256 B)
     const uint32_t slot = static_cast<uint32_t>(mFrameCounter % kFrameSlots);
-    const float zNear = std::max(8.0f, fadeStart * 0.45f);
+    // Reverse-Z D32_FLOAT retains sub-mm precision out to 8km at zNear=2m (eliminates corner near-plane amputation!)
+    const float zNear = 2.0f;
     const float zFar  = std::max(4096.0f, targetLodBlocks * 1.5f);
 
     LodFrameCBData cb{};
@@ -1149,8 +1158,8 @@ bool HorizonRenderer::RecordLodPasses(
         (cfg.enablePlanetaryCurvature      ? (1u << 6) : 0u) |
         (((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_DITHER_TRACER) != 0u) ? (1u << 7) : 0u) |
         (effectiveWaterRefl                ? (1u << 8) : 0u);
-    cb.visualFlags[1]   = 0u;
-    cb.visualFlags[2]   = 0u;
+    cb.visualFlags[1]   = mPackGrassShiftRgb24;
+    cb.visualFlags[2]   = mPackFoliageShiftRgb24;
     cb.visualFlags[3]   = 0u;
     const bool validShadOrigin = (std::fabs(mLastShadowCam[0]) < 1e8f && std::fabs(mLastShadowCam[2]) < 1e8f);
     cb.shadowOrigin[0]  = validShadOrigin ? mLastShadowCam[0] : mFrameIn.cameraPos[0];

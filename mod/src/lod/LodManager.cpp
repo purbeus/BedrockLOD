@@ -1293,7 +1293,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     //   DL5 (2048m): [0 .. maxR] (when maxR > 2048m)
     const bool   lowVram     = mLowVramTier.load(std::memory_order_relaxed);
     const float  maxR        = std::clamp(targetLodBlocks, 256.0f, lowVram ? 4096.0f : 8192.0f);
-    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 64.0f);
+    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 144.0f);
     const float  dl0Outer    = std::min(maxR, nativeBlocks + (lowVram ? 192.0f : 320.0f));
     const float  dl1Outer    = std::min(maxR, std::max(768.0f,  dl0Outer + 256.0f));
     const float  dl2Outer    = std::min(maxR, std::max(1536.0f, dl1Outer + 512.0f));
@@ -2148,17 +2148,34 @@ void LodManager::LivePatchLoop() {
                             if (!wroteAny || sTop > topY) topY = sTop;
                             wroteAny = true;
                         }
-                        // If incoming snapshot only contained sky subchunks (cy = -4..3 / Y < 64 absent) and existing
-                        // section already had grounded terrain below, preserve existing grounded spans under the sky build!
-                        if ((live->subchunkMask & 0x0FFu) == 0u && !existing.Empty()) {
+                        // Bidirectional partial-subchunk merge: preserve existing ground when sky-only arrives,
+                        // AND preserve existing sky builds (e.g. airships Y>=64) when ground-only Realms updates arrive!
+                        if (!existing.Empty()) {
                             const uint32_t eb = existing.colOffsets[secCol];
                             const uint32_t ee = existing.colOffsets[secCol + 1u];
-                            for (uint32_t ei = eb; ei < ee; ++ei) {
-                                const ColumnSpan esp = existing.spans[ei];
-                                if (esp.YTopWorld() < lowestNewBot - 1) {
-                                    outSec.spans.push_back(esp);
-                                    if (!wroteAny || esp.YTopWorld() > topY) topY = esp.YTopWorld();
-                                    wroteAny = true;
+                            if ((live->subchunkMask & 0x0FFu) == 0u) {
+                                for (uint32_t ei = eb; ei < ee; ++ei) {
+                                    const ColumnSpan esp = existing.spans[ei];
+                                    if (esp.YTopWorld() < lowestNewBot - 1) {
+                                        outSec.spans.push_back(esp);
+                                        if (!wroteAny || esp.YTopWorld() > topY) topY = esp.YTopWorld();
+                                        wroteAny = true;
+                                    }
+                                }
+                            } else if ((live->subchunkMask & 0xFFFF00u) == 0u) {
+                                const uint32_t colStart = outSec.colOffsets[secCol];
+                                const int32_t  highestNewTop = wroteAny ? topY : kWorldMinY;
+                                std::vector<ColumnSpan> upperKeep;
+                                for (uint32_t ei = eb; ei < ee; ++ei) {
+                                    const ColumnSpan esp = existing.spans[ei];
+                                    if (esp.YBottomWorld() >= 64 && esp.YBottomWorld() > highestNewTop + 1) {
+                                        upperKeep.push_back(esp);
+                                        if (!wroteAny || esp.YTopWorld() > topY) topY = esp.YTopWorld();
+                                        wroteAny = true;
+                                    }
+                                }
+                                if (!upperKeep.empty()) {
+                                    outSec.spans.insert(outSec.spans.begin() + colStart, upperKeep.begin(), upperKeep.end());
                                 }
                             }
                         }

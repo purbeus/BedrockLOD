@@ -95,12 +95,23 @@ uint32_t SubtractNeighborIntervals(
     bool isWater,
     YInterval outRem[8]
 ) noexcept {
-    uint32_t count = 1u;
-    outRem[0] = YInterval{ yBot, yTop };
-
     const uint32_t col = static_cast<uint32_t>(nz) * kSectionGridDim + static_cast<uint32_t>(nx);
     const uint32_t beg = sec.colOffsets[col];
     const uint32_t end = sec.colOffsets[col + 1u];
+
+    // Inside partially captured Realms DL0 sections, an empty neighbor column is an uncaptured chunk,
+    // NOT a 130-block abyss: cap grounded foundation skirts cleanly instead of exposing -64 cutaway walls!
+    int32_t effBot = yBot;
+    if (beg >= end) {
+        if (isWater) {
+            effBot = std::max(yBot, yTop - 2);
+        } else if (yBot <= kWorldMinY + 8) {
+            effBot = std::max(yBot, yTop - 6);
+        }
+    }
+
+    uint32_t count = 1u;
+    outRem[0] = YInterval{ effBot, yTop };
 
     for (uint32_t i = beg; i < end && count > 0u; ++i) {
         const ColumnSpan ns = sec.spans[i];
