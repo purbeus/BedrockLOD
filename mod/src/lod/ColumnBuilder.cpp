@@ -187,30 +187,125 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
             }
             flushSpan();
 
-            // Cull invisible buried underground caves in Overworld (dim 0) AND enforce strict Grounded Foundation Invariant:
-            // Anchor yBottom = kWorldMinY (-64) STRICTLY when physically touching sea-level/underground terrain (yBottom <= 64)!
-            // Any sky structure, airship hull, bridge, or canopy with yBottom > 64 ALWAYS retains its exact [yBottom, yTop]!
+            // Cull invisible buried underground caves & mountain strata in Overworld (dim 0) AND enforce Grounded Foundation Invariant:
+            // 1) Absorb enclosed interior water sandwiched between touching solids strictly above sea level (Y > 64)
+            //    so internal waterlogged slabs/farms inside airship hulls don't shatter the hull into 10 spans.
+            // 2) For any contiguous solid mass reaching yBottom <= 64, keep at most 2 top surface strata and anchor
+            //    the remainder to kWorldMinY (-64) — cuts mountain quad bloat 3-4x while preserving floating sky builds!
+            // 3) If still > 8 spans, merge touching interior spans iteratively (NEVER blindly drop lower hull/gondola/ground!).
+            auto isWSp = [](const ColumnSpan& s) noexcept { return (s.Flags() & kSpanFlagWater) != 0u; };
+            auto isFSp = [](const ColumnSpan& s) noexcept { return (s.Flags() & kSpanFlagFoliage) != 0u; };
             if (chunk.dimensionId == 0 && !colSpans.empty()) {
-                std::vector<ColumnSpan> visible;
-                visible.reserve(colSpans.size());
-                for (const ColumnSpan sp : colSpans) {
-                    const bool isW = (sp.Flags() & kSpanFlagWater) != 0u;
-                    const bool isF = (sp.Flags() & kSpanFlagFoliage) != 0u;
-                    if (!isW && !isF && sp.YBottomWorld() <= 64) {
-                        const uint32_t anchoredH = static_cast<uint32_t>(std::clamp(sp.YTopWorld() - kWorldMinY + 1, 1, 1024));
-                        visible.push_back(ColumnSpan::Make(
-                            sp.YTopWorld(), anchoredH, sp.SkyLight(), sp.BlockLight(), sp.Flags(),
-                            sp.R(), sp.G(), sp.B(), sp.Meta()
-                        ));
-                        break; // Stop before buried underground caves strictly below solid terrain!
+                for (size_t si = 1u; si + 1u < colSpans.size(); ) {
+                    if (isWSp(colSpans[si]) && colSpans[si].YTopWorld() > 64 &&
+                        !isWSp(colSpans[si - 1u]) && !isWSp(colSpans[si + 1u]) &&
+                        colSpans[si - 1u].YBottomWorld() == colSpans[si].YTopWorld() + 1 &&
+                        colSpans[si].YBottomWorld() == colSpans[si + 1u].YTopWorld() + 1) {
+                        const ColumnSpan prev = colSpans[si - 1u];
+                        const uint32_t newH = static_cast<uint32_t>(std::clamp(prev.YTopWorld() - colSpans[si].YBottomWorld() + 1, 1, 1023));
+                        colSpans[si - 1u] = ColumnSpan::Make(
+                            prev.YTopWorld(), newH, prev.SkyLight(), prev.BlockLight(), prev.Flags(),
+                            prev.R(), prev.G(), prev.B(), prev.Meta()
+                        );
+                        colSpans.erase(colSpans.begin() + static_cast<ptrdiff_t>(si));
+                    } else {
+                        ++si;
                     }
-                    visible.push_back(sp);
-                    if (visible.size() >= 8u) break;
                 }
-                colSpans.swap(visible);
-            } else if (colSpans.size() > 8u) {
-                // Nether / End: preserve up to 8 vertical cavern/island spans
-                colSpans.resize(8u);
+                size_t foundationIdx = colSpans.size();
+                for (size_t si = 0u; si < colSpans.size(); ++si) {
+                    if (!isWSp(colSpans[si]) && !isFSp(colSpans[si]) && colSpans[si].YBottomWorld() <= 64) {
+                        foundationIdx = si;
+                        break;
+                    }
+                }
+                if (foundationIdx < colSpans.size()) {
+                    size_t massStart = foundationIdx;
+                    while (massStart > 0u) {
+                        const ColumnSpan prev = colSpans[massStart - 1u];
+                        if (isWSp(prev) || isFSp(prev)) break;
+                        if (prev.YBottomWorld() != colSpans[massStart].YTopWorld() + 1) break;
+                        --massStart;
+                    }
+                    const size_t anchorIdx = std::min<size_t>(foundationIdx, massStart + 1u);
+                    const ColumnSpan anc = colSpans[anchorIdx];
+                    const uint32_t anchoredH = static_cast<uint32_t>(std::clamp(anc.YTopWorld() - kWorldMinY + 1, 1, 1023));
+                    colSpans[anchorIdx] = ColumnSpan::Make(
+                        anc.YTopWorld(), anchoredH, anc.SkyLight(), anc.BlockLight(), anc.Flags(),
+                        anc.R(), anc.G(), anc.B(), anc.Meta()
+                    );
+                    colSpans.resize(anchorIdx + 1u);
+                }
+            }
+            // Shell-preserving compression to <= 8 spans (merges touching interior spans first, never chops off gondola/ground!)
+            while (colSpans.size() > 8u) {
+                size_t  bestIdx   = colSpans.size();
+                int32_t bestScore = 0x7FFFFFFF;
+                for (size_t i = 0u; i + 1u < colSpans.size(); ++i) {
+                    const ColumnSpan a = colSpans[i];
+                    const ColumnSpan b = colSpans[i + 1u];
+                    if (a.YBottomWorld() != b.YTopWorld() + 1) continue;
+                    const bool wA = isWSp(a), wB = isWSp(b);
+                    if (wA != wB && (wA ? a.YTopWorld() : b.YTopWorld()) <= 64) continue;
+                    const bool topOfShell = (i == 0u) || (colSpans[i - 1u].YBottomWorld() > a.YTopWorld() + 1);
+                    const bool botOfFloat = (b.YBottomWorld() > kWorldMinY + 8) &&
+                                            ((i + 2u >= colSpans.size()) || (b.YBottomWorld() > colSpans[i + 2u].YTopWorld() + 1));
+                    int32_t score = std::abs(int(a.R()) - int(b.R())) +
+                                    std::abs(int(a.G()) - int(b.G())) +
+                                    std::abs(int(a.B()) - int(b.B()));
+                    if (wA != wB) score += 260;
+                    if (topOfShell) score += 180;
+                    if (botOfFloat) score += 160;
+                    if (((a.Flags() | b.Flags()) & kSpanFlagEmissive) != 0u) score += 320;
+                    if (score < bestScore) { bestScore = score; bestIdx = i; }
+                }
+                if (bestIdx < colSpans.size()) {
+                    const ColumnSpan a = colSpans[bestIdx];
+                    const ColumnSpan b = colSpans[bestIdx + 1u];
+                    const bool wA = isWSp(a), wB = isWSp(b);
+                    const bool topOfShell = (bestIdx == 0u) || (colSpans[bestIdx - 1u].YBottomWorld() > a.YTopWorld() + 1);
+                    const bool botOfFloat = (b.YBottomWorld() > kWorldMinY + 8) &&
+                                            ((bestIdx + 2u >= colSpans.size()) || (b.YBottomWorld() > colSpans[bestIdx + 2u].YTopWorld() + 1));
+                    const bool pickB = (wA && !wB) || (!wA && !wB && ((!topOfShell && botOfFloat) || (!topOfShell && !botOfFloat && b.Height() > a.Height())));
+                    const ColumnSpan keep = pickB ? b : a;
+                    const uint32_t mergedH = static_cast<uint32_t>(std::clamp(a.YTopWorld() - b.YBottomWorld() + 1, 1, 1023));
+                    colSpans[bestIdx] = ColumnSpan::Make(
+                        a.YTopWorld(), mergedH, std::max(a.SkyLight(), b.SkyLight()),
+                        std::max(a.BlockLight(), b.BlockLight()), keep.Flags(),
+                        keep.R(), keep.G(), keep.B(), keep.Meta()
+                    );
+                    colSpans.erase(colSpans.begin() + static_cast<ptrdiff_t>(bestIdx + 1u));
+                    continue;
+                }
+                // Bridge smallest <= 3-block interior air gap before dropping any interior sliver
+                size_t bestGapIdx = colSpans.size();
+                int32_t bestGap = 0x7FFFFFFF;
+                for (size_t i = 0u; i + 1u < colSpans.size(); ++i) {
+                    if (isWSp(colSpans[i]) || isWSp(colSpans[i + 1u])) continue;
+                    const int32_t gap = colSpans[i].YBottomWorld() - colSpans[i + 1u].YTopWorld() - 1;
+                    if (gap >= 1 && gap <= 3 && gap < bestGap) { bestGap = gap; bestGapIdx = i; }
+                }
+                if (bestGapIdx < colSpans.size()) {
+                    const ColumnSpan a = colSpans[bestGapIdx];
+                    const ColumnSpan b = colSpans[bestGapIdx + 1u];
+                    const uint32_t mergedH = static_cast<uint32_t>(std::clamp(a.YTopWorld() - b.YBottomWorld() + 1, 1, 1023));
+                    colSpans[bestGapIdx] = ColumnSpan::Make(
+                        a.YTopWorld(), mergedH, std::max(a.SkyLight(), b.SkyLight()),
+                        std::max(a.BlockLight(), b.BlockLight()), a.Flags(),
+                        a.R(), a.G(), a.B(), a.Meta()
+                    );
+                    colSpans.erase(colSpans.begin() + static_cast<ptrdiff_t>(bestGapIdx + 1u));
+                    continue;
+                }
+                // Drop thinnest interior span strictly between topmost sky span and bottommost foundation
+                size_t dropIdx = colSpans.size() - 1u;
+                int32_t dropH = 0x7FFFFFFF;
+                for (size_t i = 1u; i + 1u < colSpans.size(); ++i) {
+                    if (isWSp(colSpans[i]) && colSpans[i].YTopWorld() <= 64) continue;
+                    const int32_t h = colSpans[i].Height() + (((colSpans[i].Flags() & kSpanFlagEmissive) != 0u) ? 64 : 0);
+                    if (h < dropH) { dropH = h; dropIdx = i; }
+                }
+                colSpans.erase(colSpans.begin() + static_cast<ptrdiff_t>(dropIdx));
             }
             out.maxHeight[colIdx] = highestBiased;
             out.spans.insert(out.spans.end(), colSpans.begin(), colSpans.end());
