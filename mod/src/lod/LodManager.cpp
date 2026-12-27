@@ -1335,7 +1335,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     const float  dl0Width    = lowVram
         ? std::clamp(192.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.35f, 128.0f, 192.0f)
         : std::clamp(320.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.55f, 160.0f, 320.0f);
-    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 144.0f);
+    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 192.0f);
     const float  dl0Outer    = std::min(maxR, nativeBlocks + dl0Width);
     const float  dl1Outer    = std::min(maxR, std::max(768.0f,  dl0Outer + 256.0f));
     const float  dl2Outer    = std::min(maxR, std::max(1536.0f, dl1Outer + 512.0f));
@@ -1533,19 +1533,22 @@ void LodManager::OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noex
     compact.chunkZ       = snapshot.chunkZ;
     compact.dimId        = snapshot.dimId;
     compact.subchunkMask = snapshot.subchunkMask;
+    compact.isBlockEdit  = ((snapshot._pad0 & 1u) != 0u);
     std::memcpy(compact.colOffsets, snapshot.colOffsets, sizeof(compact.colOffsets));
     compact.spans.assign(snapshot.spans, snapshot.spans + snapshot.spanCount);
     {
         std::lock_guard<std::mutex> lk(mLivePatchMutex);
-        // Replace existing queued snapshot for the same chunk, or append up to bounded 256-chunk queue
+        // Replace existing queued snapshot for the same chunk, or append up to bounded 512-chunk queue
         for (auto& existing : mLiveSnapshotQueue) {
             if (existing.chunkX == compact.chunkX && existing.chunkZ == compact.chunkZ && existing.dimId == compact.dimId) {
+                const bool wasEdit = existing.isBlockEdit;
                 existing = std::move(compact);
+                existing.isBlockEdit = existing.isBlockEdit || wasEdit;
                 mLivePatchCv.notify_one();
                 return;
             }
         }
-        if (mLiveSnapshotQueue.size() >= 256u) {
+        if (mLiveSnapshotQueue.size() >= 512u) {
             mLiveSnapshotQueue.pop_front();
         }
         mLiveSnapshotQueue.push_back(std::move(compact));
@@ -2192,7 +2195,8 @@ void LodManager::LivePatchLoop() {
                             wroteAny = true;
                         }
                         // Bidirectional partial-subchunk merge: preserve existing ground when sky-only arrives,
-                        // AND preserve existing sky builds (e.g. airships Y>=64) when ground-only Realms updates arrive!
+                        // AND preserve existing sky builds (airships, sphere towers Y>=80) above the highest
+                        // captured subchunk in live->subchunkMask! Explicit block edits bypass upper preservation.
                         if (!existing.Empty()) {
                             const uint32_t eb = existing.colOffsets[secCol];
                             const uint32_t ee = existing.colOffsets[secCol + 1u];
@@ -2205,13 +2209,22 @@ void LodManager::LivePatchLoop() {
                                         wroteAny = true;
                                     }
                                 }
-                            } else if ((live->subchunkMask & 0xFFFF00u) == 0u) {
-                                const uint32_t colStart = outSec.colOffsets[secCol];
-                                const int32_t  highestNewTop = wroteAny ? topY : kWorldMinY;
+                            }
+                            if (!live->isBlockEdit && live->subchunkMask != 0u) {
+                                int32_t maxLiveSubY = -4;
+                                for (uint32_t b = 0u; b < 24u; ++b) {
+                                    if ((live->subchunkMask & (1u << b)) != 0u) {
+                                        maxLiveSubY = static_cast<int32_t>(b) - 4;
+                                    }
+                                }
+                                const int32_t  liveCoveredTopY = (maxLiveSubY + 1) * 16 - 1;
+                                const int32_t  keepFloorY      = std::max(liveCoveredTopY, 79);
+                                const uint32_t colStart        = outSec.colOffsets[secCol];
+                                const int32_t  highestNewTop   = wroteAny ? topY : kWorldMinY;
                                 std::vector<ColumnSpan> upperKeep;
                                 for (uint32_t ei = eb; ei < ee; ++ei) {
                                     const ColumnSpan esp = existing.spans[ei];
-                                    if (esp.YBottomWorld() >= 64 && esp.YBottomWorld() > highestNewTop + 1) {
+                                    if (esp.YBottomWorld() > keepFloorY && esp.YBottomWorld() > highestNewTop + 1) {
                                         upperKeep.push_back(esp);
                                         if (!wroteAny || esp.YTopWorld() > topY) topY = esp.YTopWorld();
                                         wroteAny = true;
@@ -2253,7 +2266,7 @@ void LodManager::LivePatchLoop() {
                 return !mRunning.load(std::memory_order_acquire) || !mLiveSnapshotQueue.empty();
             });
             if (!mRunning.load(std::memory_order_acquire)) break;
-            while (!mLiveSnapshotQueue.empty() && batch.size() < 16u) {
+            while (!mLiveSnapshotQueue.empty() && batch.size() < 48u) {
                 batch.push_back(std::move(mLiveSnapshotQueue.front()));
                 mLiveSnapshotQueue.pop_front();
             }
@@ -2275,7 +2288,7 @@ void LodManager::LivePatchLoop() {
             {
                 std::lock_guard<std::mutex> llk(mLivePatchMutex);
                 for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
-                    if (mLiveSnapshotQueue.size() < 256u) mLiveSnapshotQueue.push_front(std::move(*it));
+                    if (mLiveSnapshotQueue.size() < 512u) mLiveSnapshotQueue.push_front(std::move(*it));
                 }
             }
             ::Sleep(150u);
@@ -2509,6 +2522,18 @@ void LodManager::SeederLoop() {
             }
         }
         if (!world.isLocalSave || world.worldDir.empty() || world.worldKey.empty() || dimId < 0) continue;
+        // CRITICAL: Never seed or overwrite dim_0.sqlite from an unlocked local save folder (e.g. an older
+        // local backup matching a Realm/cloud world by name). Live RAM snapshots are authoritative!
+        if (!world.isLocked) {
+            if (epochChanged) {
+                core::LogFormat(
+                    "INFO",
+                    "[LodManager] Skipping LevelDB background seeder for unlocked save '%s' (%s) — live RAM snapshots are authoritative.",
+                    world.worldName.c_str(), world.worldKey.c_str()
+                );
+            }
+            continue;
+        }
         if (!epochChanged && dirtyOnly.empty()) continue;
 
         LodDatabase bgDb;
@@ -2516,7 +2541,7 @@ void LodManager::SeederLoop() {
             continue;
         }
 
-        // Targeted incremental pass: inspect dirty DL0 keys (including partial sections expanding as player explores!)
+        // Targeted incremental pass: inspect dirty DL0 keys (fill EMPTY columns only — NEVER overwrite live RAM columns!)
         if (!epochChanged) {
             std::vector<SectionKey> pendingDirty;
             {
@@ -2540,6 +2565,11 @@ void LodManager::SeederLoop() {
             std::vector<SectionKey> writtenDl0;
             for (const auto& dk : pendingDirty) {
                 if (!mRunning.load(std::memory_order_acquire) || mWorldEpoch.load(std::memory_order_acquire) != curEpoch) break;
+                LodSection existing{};
+                bgDb.GetSection(dk, existing);
+                if (!existing.Empty() && CountEmptyColumns(existing) == 0u) {
+                    continue; // Already complete in SQLite; live RAM patches own updates
+                }
                 ChunkColumns16x16 cols[16];
                 const ChunkColumns16x16* ptrs[16]{};
                 for (int32_t lz = 0; lz < 4; ++lz) {
@@ -2556,8 +2586,38 @@ void LodManager::SeederLoop() {
                 LodSection sec0{};
                 ColumnBuilder::AssembleSectionDL0(dk.secX, dk.secZ, ptrs, sec0);
                 if (!sec0.Empty()) {
-                    writtenDl0.push_back(dk);
-                    batchWrite.push_back(std::move(sec0));
+                    if (existing.Empty()) {
+                        writtenDl0.push_back(dk);
+                        batchWrite.push_back(std::move(sec0));
+                    } else {
+                        LodSection merged{};
+                        merged.key = dk;
+                        merged.spans.reserve(existing.spans.size() + sec0.spans.size() / 2u);
+                        bool filledAny = false;
+                        for (uint32_t c = 0u; c < kSectionColumns; ++c) {
+                            merged.colOffsets[c] = static_cast<uint32_t>(merged.spans.size());
+                            const uint32_t eb = existing.colOffsets[c];
+                            const uint32_t ee = existing.colOffsets[c + 1u];
+                            if (ee > eb) {
+                                merged.maxHeightMap[c] = existing.maxHeightMap[c];
+                                merged.spans.insert(merged.spans.end(), existing.spans.begin() + eb, existing.spans.begin() + ee);
+                            } else {
+                                const uint32_t nb = sec0.colOffsets[c];
+                                const uint32_t ne = sec0.colOffsets[c + 1u];
+                                merged.maxHeightMap[c] = sec0.maxHeightMap[c];
+                                if (ne > nb) {
+                                    merged.spans.insert(merged.spans.end(), sec0.spans.begin() + nb, sec0.spans.begin() + ne);
+                                    filledAny = true;
+                                }
+                            }
+                        }
+                        merged.colOffsets[kSectionColumns] = static_cast<uint32_t>(merged.spans.size());
+                        if (filledAny && !merged.Empty()) {
+                            ColumnBuilder::PropagateSectionBlockLight(merged);
+                            writtenDl0.push_back(dk);
+                            batchWrite.push_back(std::move(merged));
+                        }
+                    }
                 }
                 ::Sleep(1u);
             }

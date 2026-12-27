@@ -289,8 +289,31 @@ bool LodGpuArena::UploadSection(
     // Enforce per-frame upload staging cap (< 0.5 ms budget)
     if (mStagingCursor + stagedBytes > mStagingSlotBytes) return false;
 
-    // Retire old slice if replacing (free immediately if GPU-idle)
-    bool erasedPriorSlice = false;
+    // Allocate destination BEFORE retiring any existing slice for `key` so a deferred-eviction retry
+    // NEVER leaves a 1-frame hole or triggers a coarse DL1/DL2 parent flash!
+    uint32_t dstOff = 0u;
+    uint32_t deferredEvictions = 0u;
+    uint32_t immediateEvictions = 0u;
+    while (!AllocBytes(allocSz, dstOff)) {
+        bool freedNow = false;
+        if (!EvictLowestPrioritySection(frameIndex, key, ctx, freedNow)) {
+            return false;
+        }
+        if (freedNow) {
+            if (++immediateEvictions >= 64u) return false;
+        } else {
+            // Cap deferred (in-flight) evictions per failed upload so we NEVER cascade-evict the whole arena
+            // while waiting kRingSlots frames for mRetired memory to recycle!
+            if (++deferredEvictions >= 2u) return false;
+        }
+    }
+    if ((dstOff % static_cast<uint32_t>(sizeof(lod::LodQuad))) != 0u) {
+        core::LogFormat("ERROR", "[LodGpuArena] Misaligned dstOff=%u (not multiple of 12)!", dstOff);
+        FreeBytes(dstOff, allocSz);
+        return false;
+    }
+
+    // New allocation succeeded: now safely retire old slice if replacing (free immediately if GPU-idle)
     if (auto it = mSlices.find(key); it != mSlices.end()) {
         const SectionGpuSlice oldSl = it->second;
         mActiveQuads = (mActiveQuads >= oldSl.quadCount) ? (mActiveQuads - oldSl.quadCount) : 0u;
@@ -300,36 +323,6 @@ bool LodGpuArena::UploadSection(
             mRetired.push_back(RetiredBlock{ oldSl.byteOffset, oldSl.byteSize, frameIndex });
         }
         mSlices.erase(it);
-        erasedPriorSlice = true;
-    }
-
-    auto failAlloc = [&]() noexcept -> bool {
-        if (erasedPriorSlice) {
-            mEvictedKeys.push_back(key);
-        }
-        return false;
-    };
-
-    uint32_t dstOff = 0u;
-    uint32_t deferredEvictions = 0u;
-    uint32_t immediateEvictions = 0u;
-    while (!AllocBytes(allocSz, dstOff)) {
-        bool freedNow = false;
-        if (!EvictLowestPrioritySection(frameIndex, key, ctx, freedNow)) {
-            return failAlloc();
-        }
-        if (freedNow) {
-            if (++immediateEvictions >= 64u) return failAlloc();
-        } else {
-            // Cap deferred (in-flight) evictions per failed upload so we NEVER cascade-evict the whole arena
-            // while waiting kRingSlots frames for mRetired memory to recycle!
-            if (++deferredEvictions >= 2u) return failAlloc();
-        }
-    }
-    if ((dstOff % static_cast<uint32_t>(sizeof(lod::LodQuad))) != 0u) {
-        core::LogFormat("ERROR", "[LodGpuArena] Misaligned dstOff=%u (not multiple of 12)!", dstOff);
-        FreeBytes(dstOff, allocSz);
-        return failAlloc();
     }
 
     if (!mInCopyDest) {

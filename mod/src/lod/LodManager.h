@@ -156,6 +156,7 @@ private:
         int32_t                           chunkZ = 0;
         int32_t                           dimId  = 0;
         uint32_t                          subchunkMask = 0u;
+        bool                              isBlockEdit  = false;
         uint16_t                          colOffsets[257]{};
         std::vector<BedrockLodLiveSpanV1> spans;
     };

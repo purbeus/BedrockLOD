@@ -1007,7 +1007,7 @@ bool HorizonRenderer::RecordLodPasses(
         if (k.detailLevel <= 4u) fullyCovered.insert(k);
     }
     {
-        const float dl0Inner = std::max(0.0f, nativeBlocks - 144.0f);
+        const float dl0Inner = std::max(0.0f, nativeBlocks - 192.0f);
         if (dl0Inner > 0.0f) {
             const int32_t cSx0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[0] / 64.0f));
             const int32_t cSz0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[2] / 64.0f));
@@ -1115,7 +1115,7 @@ bool HorizonRenderer::RecordLodPasses(
         const float mkNearX = std::clamp(mFrameIn.cameraPos[0], static_cast<float>(mk.secX) * mkSize, static_cast<float>(mk.secX + 1) * mkSize);
         const float mkNearZ = std::clamp(mFrameIn.cameraPos[2], static_cast<float>(mk.secZ) * mkSize, static_cast<float>(mk.secZ + 1) * mkSize);
         const float mkDist  = std::hypot(mkNearX - mFrameIn.cameraPos[0], mkNearZ - mFrameIn.cameraPos[2]);
-        const uint8_t maxFallbackDl = (mkDist < nativeBlocks + 96.0f) ? 1u : 5u;
+        const uint8_t maxFallbackDl = (mkDist < nativeBlocks + 160.0f) ? 1u : 5u;
 
         int32_t psx = mk.secX;
         int32_t psz = mk.secZ;

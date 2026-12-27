@@ -393,7 +393,7 @@ PSOut PSLodTerrain(VSOut i) {
             surfAlb *= lerp(1.0, (0.85 + 0.28 * tuftN) * (0.90 + 0.20 * macro), max(detailFade, floraFade));
             float bladeHash = LodHash2(gCell + float2(37.1, -91.3));
             float bladeMask = step(0.62, bladeHash) * stippleFade;
-            surfAlb = lerp(surfAlb, surfAlb * float3(0.76, 0.86, 0.74), bladeMask * 0.48);
+            surfAlb = lerp(surfAlb, surfAlb * float3(0.84, 0.91, 0.82), bladeMask * 0.22);
             velvetRim = pow(1.0 - saturate(dot(N, V)), 2.8) * saturate(dot(-V, L) * 0.5 + 0.5) * max(detailFade, floraFade) * 0.34;
 
             // Coherent 2x2 block wildflower / clover / grass-tuft patches (visible across 100m -> 520m)
@@ -489,10 +489,10 @@ PSOut PSLodTerrain(VSOut i) {
         float3 effZenith  = lerp(nightSkyC * 1.6, max(g_SkyZenith.rgb, float3(0.06, 0.14, 0.30)) * (1.0 - 0.35 * rain), dayFactor);
 
         float  inShadW    = 1.0 - saturate(ndotl * effSunVis * dayFactor * 2.4);
-        // Gate warm sun-bounce out of deeply shadowed tree backs & cliff undersides so shadows keep cool blue sky depth!
-        float3 warmBounce = float3(1.06, 1.02, 0.92) * (0.14 * dayFactor * (1.0 - 0.75 * rain) * lerp(0.55, 1.0, cloudShadow) * (1.0 - inShadW * 0.72));
-        // Shadowed faces receive cool blue zenith-sky indirect fill (1:1 parity with native ray-traced sky GI!)
-        float3 shadowSky  = lerp(effSkyBase, effZenith, inShadW * (isFoliage ? 0.72 : 0.52) * dayFactor * (1.0 - 0.55 * rain));
+        // Gate warm sun-bounce out of deeply shadowed tree backs while preserving warm ground bounce on vertical walls/builds!
+        float3 warmBounce = float3(1.06, 1.02, 0.92) * ((isFoliage ? 0.14 : 0.19) * dayFactor * (1.0 - 0.75 * rain) * lerp(0.55, 1.0, cloudShadow) * (1.0 - inShadW * (isFoliage ? 0.72 : 0.30)));
+        // Shadowed foliage receives cool blue zenith-sky indirect fill; non-foliage walls stay truer to material hue (e.g. red wool!)
+        float3 shadowSky  = lerp(effSkyBase, effZenith, inShadW * (isFoliage ? 0.72 : 0.28) * dayFactor * (1.0 - 0.55 * rain));
         float3 skyAmb     = shadowSky * (0.26 + 0.74 * skyL) + sunRad * warmBounce;
 
         float3 moonDir    = (sunEl < 0.0 && L.y > 0.05) ? L : normalize(float3(-L.x, max(-L.y, 0.18), -L.z));
@@ -502,18 +502,18 @@ PSOut PSLodTerrain(VSOut i) {
         float  nightComp  = isInterop ? rcp(max(scale, 0.20)) : 1.0;
         float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.022, 0.032, 0.048));
         float  folSss     = isFoliage ? (max(-dot(N, L), 0.0) * 0.24 * effSunVis * dayFactor) : 0.0;
-        float  sunGain    = isFoliage ? 0.96 : 1.12;
+        float  sunGain    = isFoliage ? 1.24 : 1.66;
         float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim + folSss) * effSunVis * sunGain * dayFactor);
         float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * faceShade * ao * nightFactor * 0.72 * nightComp);
 
-        // 1.2 Complementary Shadow Tinting (daytime cool blue shadow bounce; gated at night so grass stays rich emerald, not navy!)
+        // 1.2 Complementary Shadow Tinting (strong blue shadows on daytime foliage dark sides; softer on non-foliage walls!)
         float  sPeak      = max(sunRad.r, max(sunRad.g, sunRad.b));
         float3 sNorm      = (sPeak > 1e-4) ? (sunRad * rcp(sPeak)) : float3(1.0, 0.95, 0.85);
         float3 compT      = clamp(float3(1.22, 1.16, 1.28) - sNorm * float3(0.50, 0.24, 0.12), 0.62, 1.38);
         float3 blueShad   = isDither ? (compT * float3(0.76, 0.92, 1.28)) : (compT * float3(0.86, 0.95, 1.16));
-        float  shadTintW  = inShadW * (isFoliage ? 0.82 : 0.64) * (1.0 - 0.45 * rain) * dayFactor;
-        // Deeper shadow ambient on daytime foliage dark sides + native-matched night hemisphere + neutral baseAmb floor
-        float  dayAmbGain = isFoliage ? lerp(0.56, 0.36, inShadW) : lerp(0.60, 0.46, inShadW);
+        float  shadTintW  = inShadW * (isFoliage ? 0.80 : 0.30) * (1.0 - 0.45 * rain) * dayFactor;
+        // Deeper shadow ambient on daytime foliage dark sides + balanced non-foliage terrain/building ambient
+        float  dayAmbGain = isFoliage ? lerp(0.56, 0.36, inShadW) : lerp(0.66, 0.54, inShadW);
         float3 dayAmb     = surfAlb * skyAmb * lerp(float3(1.0, 1.0, 1.0), blueShad, shadTintW) * (faceShade * ao * dayAmbGain * dayFactor);
         float3 nightHemi  = (float3(0.0052, 0.0102, 0.0175) * (0.30 + 0.70 * skyL) + float3(0.0042, 0.0056, 0.0064)) * (1.0 - 0.32 * rain);
         float3 nightAmb   = surfAlb * nightHemi * (faceShade * ao * (isFoliage ? 0.78 : 1.00) * nightFactor * nightComp);
@@ -589,12 +589,12 @@ PSOut PSLodTerrain(VSOut i) {
                 ? clamp(float3(0.82, 0.96, 1.04) * lerp(float3(1.0, 1.0, 1.0), surfAlb * rcp(max(surfAlb.b, 0.08)), 0.25), 0.65, 1.15)
                 : float3(0.86, 0.98, 1.06);
             float3 bodyLight  = max((effSkyBase * 0.74 + sunRad * (0.26 * effSunVis * dayFactor)), float3(0.018, 0.026, 0.036)) * (1.0 - 0.30 * rain);
-            float3 dayDeep    = float3(0.026, 0.088, 0.122) * biomeWTint * bodyLight * (isInterop ? 1.0 : scale * 2.2);
-            float3 dayShallow = float3(0.032, 0.118, 0.138) * biomeWTint * bodyLight * (isInterop ? 1.0 : scale * 2.2);
+            float3 dayDeep    = float3(0.018, 0.062, 0.088) * biomeWTint * bodyLight * (isInterop ? 0.72 : scale * 2.0);
+            float3 dayShallow = float3(0.024, 0.095, 0.112) * biomeWTint * bodyLight * (isInterop ? 0.78 : scale * 2.0);
             float3 nightBody  = float3(0.0005, 0.0012, 0.0026) * (1.0 - 0.30 * rain);
             float3 dayBody    = ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u)
                 ? lerp(dayShallow, dayDeep, saturate(1.0 - exp(-waterDepth * 0.36)))
-                : (float3(0.028, 0.092, 0.118) * biomeWTint * bodyLight * (isInterop ? 1.0 : scale * 2.2));
+                : (float3(0.020, 0.068, 0.092) * biomeWTint * bodyLight * (isInterop ? 0.72 : scale * 2.0));
             float3 waterBody  = lerp(nightBody, dayBody, dayFactor) * lerp(1.0, 0.76, twiWaterW);
             float3 waterBase  = waterBody;
 
@@ -621,7 +621,7 @@ PSOut PSLodTerrain(VSOut i) {
             float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
             skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
             skyRefl        = lerp(min(skyRefl, float3(0.007, 0.013, 0.024)), skyRefl, dayFactor);
-            float  reflExp = isInterop ? lerp(0.22, 0.92, dayFactor) : scale;
+            float  reflExp = isInterop ? lerp(0.20, 0.58, dayFactor) : scale;
             float3 scaledSkyRefl = skyRefl * reflExp;
             float3 envRefl = scaledSkyRefl;
             if ((vFlags & LOD_VFLAG_WATER_REFLECTIONS) != 0u) {
