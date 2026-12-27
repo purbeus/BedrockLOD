@@ -306,7 +306,12 @@ bool TraceLodWaterHeightfieldRefl(
     float3 hN     = normalize(float3(hC - hR, max(cellW * 0.85, 2.0), hC - hD));
     float  hNdotL = max(dot(hN, sunDir), 0.0);
     float  hFace  = lerp(0.76, 1.00, saturate(hN.y));
-    float3 albLin = saturate(hitAlbRgb) * saturate(hitAlbRgb);
+    // Steep cliff walls store top-of-peak grass/tree green in the 2D color clipmap — correct steep green slopes
+    // to natural stone-grey cliff rock so off-screen fallback reflections never paint neon-green blobs under grey peaks!
+    float  steepW   = smoothstep(0.84, 0.42, hN.y);
+    float  greenTop = saturate((hitAlbRgb.g - max(hitAlbRgb.r, hitAlbRgb.b) * 0.95) * 4.5);
+    float3 cliffRgb = lerp(hitAlbRgb, float3(0.42, 0.43, 0.45), steepW * greenTop * 0.82);
+    float3 albLin   = saturate(cliffRgb) * saturate(cliffRgb);
     // Match terrain reflection luminance cleanly to skyRefl exposure (eliminates overly dark reflected mountains!)
     float  terrReflScale = lerp(hdrScale, max(hdrScale * 1.40, reflExp * 0.62), dayFactor);
     float3 hLit   = albLin * (sunRad * (hNdotL * 0.94 * dayFactor) +
@@ -442,8 +447,8 @@ PSOut PSLodTerrain(VSOut i) {
     float blkL  = i.lightData.y;
     float ao    = lerp(0.58, 1.00, i.lightData.z);
     if (isFoliage) {
-        // Subtle internal canopy self-shadowing parity with ray-traced native multi-layer leaves
-        ao *= (N.y > 0.5) ? 0.90 : 0.78;
+        // Canopy self-shadowing contrast matching native ray-traced multi-layer leaves (dark shadowed backs + crisp sunlit tops)
+        ao *= (N.y > 0.5) ? 0.92 : ((N.y < -0.5) ? 0.58 : 0.70);
     }
     float ndotl = max(dot(N, L), 0.0);
 
@@ -481,20 +486,39 @@ PSOut PSLodTerrain(VSOut i) {
         float3 overcast   = lerp(skyBase, float3(skyLuma * 0.90, skyLuma * 0.95, skyLuma * 1.04), 0.55 * rain) * (1.0 - 0.32 * rain);
         float3 nightSkyC  = float3(0.006, 0.011, 0.020) * (1.0 - 0.35 * rain);
         float3 effSkyBase = lerp(min(overcast, nightSkyC * 2.2), overcast, dayFactor);
-        float3 warmBounce = float3(1.06, 1.02, 0.92) * (0.14 * dayFactor * (1.0 - 0.75 * rain) * lerp(0.55, 1.0, cloudShadow));
-        float3 skyAmb     = effSkyBase * (0.28 + 0.72 * skyL) + sunRad * warmBounce;
+        float3 effZenith  = lerp(nightSkyC * 1.6, max(g_SkyZenith.rgb, float3(0.06, 0.14, 0.30)) * (1.0 - 0.35 * rain), dayFactor);
+
+        float  inShadW    = 1.0 - saturate(ndotl * effSunVis * dayFactor * 2.4);
+        // Gate warm sun-bounce out of deeply shadowed tree backs & cliff undersides so shadows keep cool blue sky depth!
+        float3 warmBounce = float3(1.06, 1.02, 0.92) * (0.14 * dayFactor * (1.0 - 0.75 * rain) * lerp(0.55, 1.0, cloudShadow) * (1.0 - inShadW * 0.72));
+        // Shadowed faces receive cool blue zenith-sky indirect fill (1:1 parity with native ray-traced sky GI!)
+        float3 shadowSky  = lerp(effSkyBase, effZenith, inShadW * (isFoliage ? 0.72 : 0.52) * dayFactor * (1.0 - 0.55 * rain));
+        float3 skyAmb     = shadowSky * (0.26 + 0.74 * skyL) + sunRad * warmBounce;
 
         float3 moonDir    = (sunEl < 0.0 && L.y > 0.05) ? L : normalize(float3(-L.x, max(-L.y, 0.18), -L.z));
         float  moonNdotL  = max(dot(N, moonDir), 0.0);
-        // Match VibrantPT live phase-scaled moonlight + subtle DitherTracer complementary shadow tinting across native<->LOD rim
+        // Match VibrantPT live phase-scaled moonlight + Complementary Shadow Tinting (indirect_spec.hlsl) + Foliage SSS!
         float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.014, 0.020, 0.032));
-        float  sunGain    = isFoliage ? 0.94 : 1.12;
-        float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim) * effSunVis * sunGain * dayFactor);
+        float  folSss     = isFoliage ? (max(-dot(N, L), 0.0) * 0.24 * effSunVis * dayFactor) : 0.0;
+        float  sunGain    = isFoliage ? 0.96 : 1.12;
+        float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim + folSss) * effSunVis * sunGain * dayFactor);
         float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * nightFactor * 0.90);
-        float  ambGain    = lerp(0.18, 0.64, dayFactor);
-        float3 shTint     = isDither ? lerp(float3(0.84, 0.92, 1.16), float3(0.92, 0.96, 1.10), dayFactor) : float3(1.0, 1.0, 1.0);
-        float  inShadW    = 1.0 - saturate(ndotl * effSunVis * dayFactor * 2.2);
-        float3 ambient    = surfAlb * skyAmb * lerp(float3(1.0, 1.0, 1.0), shTint, inShadW * 0.45) * (faceShade * ao * ambGain);
+
+        // 1.2 Complementary Shadow Tinting (exact VibrantPT indirect_spec.hlsl formula steering dark sides of trees & cliffs cool blue!)
+        float  sPeak      = max(sunRad.r, max(sunRad.g, sunRad.b));
+        float3 sNorm      = (sPeak > 1e-4) ? (sunRad * rcp(sPeak)) : float3(1.0, 0.95, 0.85);
+        float3 compT      = clamp(float3(1.22, 1.16, 1.28) - sNorm * float3(0.50, 0.24, 0.12), 0.62, 1.38);
+        compT             = lerp(float3(0.80, 0.90, 1.22), compT, dayFactor);
+        float3 blueShad   = isDither ? (compT * float3(0.76, 0.92, 1.28)) : (compT * float3(0.86, 0.95, 1.16));
+        float  shadTintW  = inShadW * (isFoliage ? 0.82 : 0.64) * (1.0 - 0.45 * rain);
+        // Deeper shadow ambient on foliage dark sides so final_post.hlsl Hue Shift + Split-Toning engage 1:1 with native trees!
+        float  ambGain    = lerp(0.18, isFoliage ? lerp(0.56, 0.36, inShadW) : lerp(0.60, 0.46, inShadW), dayFactor);
+        float3 ambient    = surfAlb * skyAmb * lerp(float3(1.0, 1.0, 1.0), blueShad, shadTintW) * (faceShade * ao * ambGain);
+        // Chromatic shadow terminator enrichment at the light-shadow boundary (matches composite.hlsl g_ArtColorA.z!)
+        if (!isFoliage && dayFactor > 0.05) {
+            float termW = smoothstep(0.0, 0.26, ndotl) * (1.0 - smoothstep(0.14, 0.42, ndotl)) * effSunVis * dayFactor;
+            directSun  *= lerp(float3(1.0, 1.0, 1.0), float3(1.08, 0.98, 0.90), termW * 0.45);
+        }
         outRgb = (directSun + directMoon + ambient + sunRad * (snowGlint * effSunVis * dayFactor)) * scale;
 
         if (isWater) {
