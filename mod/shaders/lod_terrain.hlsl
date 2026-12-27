@@ -207,7 +207,7 @@ float3 ApplyLodCloudReflection(
     return lerp(skyRefl, cloudCol, cAlpha * 0.72);
 }
 
-// Unified 7-step distant heightfield reflection for LOD water using existing t2/t3 clipmaps (0 MB extra VRAM)
+// Unified 12-step distant heightfield reflection for LOD water using existing t2/t3 clipmaps (0 MB extra VRAM)
 bool TraceLodWaterHeightfieldRefl(
     float3 originW,
     float3 reflDir,
@@ -218,43 +218,71 @@ bool TraceLodWaterHeightfieldRefl(
     float3 sunRad,
     float3 effSkyBase,
     float3 skyReflCol,
+    float  hdrScale,
     out float3 outReflCol
 ) {
     outReflCol = skyReflCol;
+    if (reflDir.y <= 0.006) return false;
     float clipSize = max(g_ClipmapParams.x, 64.0);
+    float invClip  = rcp(clipSize);
     float3 dir     = normalize(float3(reflDir.x, max(reflDir.y, 0.015), reflDir.z));
-    static const float kSteps[7] = { 12.0, 28.0, 56.0, 108.0, 196.0, 330.0, 520.0 };
-    [unroll] for (uint si = 0u; si < 7u; ++si) {
+    static const float kSteps[12] = { 14.0, 30.0, 56.0, 96.0, 156.0, 240.0, 355.0, 510.0, 710.0, 960.0, 1240.0, 1560.0 };
+    float tPrev    = 0.0;
+    float hPrevErr = 1.0;
+    bool  hit      = false;
+    float tHit     = 0.0;
+    [unroll] for (uint si = 0u; si < 12u; ++si) {
         float  t = kSteps[si];
         float3 p = originW + dir * t;
-        float2 uv = (p.xz - g_ShadowParams.zw) / clipSize;
+        float2 uv = (p.xz - g_ShadowParams.zw) * invClip;
         if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99) break;
-        float mapH = g_HeightClipmap.SampleLevel(g_LinearClp, uv, 0) * 1023.0 - 64.0;
-        if (mapH > p.y && mapH > originW.y + 0.5) {
-            int2 texPx = clamp(int2(floor(uv * 512.0)), int2(0, 0), int2(511, 511));
-            float4 ct  = g_ColorClipmap.Load(int3(texPx, 0));
-            if (ct.a < 0.05 || ct.a > 0.85) continue; // skip empty or water-on-water self-reflection
-            // 2-tap slope normal from height clipmap for realistic mountain/cliff shading
-            float hR = g_HeightClipmap.SampleLevel(g_LinearClp, uv + float2(1.0 / 512.0, 0.0), 0) * 1023.0 - 64.0;
-            float hD = g_HeightClipmap.SampleLevel(g_LinearClp, uv + float2(0.0, 1.0 / 512.0), 0) * 1023.0 - 64.0;
-            float cellW = max(clipSize * (1.0 / 512.0), 1.0);
-            float3 hN = normalize(float3(mapH - hR, cellW, mapH - hD));
-            float  hNdotL = max(dot(hN, sunDir), 0.0);
-            float  hFace  = lerp(0.76, 1.00, saturate(hN.y));
-            float3 albLin = ct.rgb * ct.rgb;
-            float3 hLit   = albLin * (sunRad * (hNdotL * 0.92 * dayFactor) +
-                                      effSkyBase * (hFace * lerp(0.18, 0.62, dayFactor)) +
-                                      float3(0.008, 0.013, 0.022) * (nightFactor * 0.60));
-            // Preserve distant town/lava emissive glow in water reflections at night
-            if (ct.a > 0.68 && ct.a < 0.82) {
-                hLit += albLin * float3(1.00, 0.72, 0.36) * lerp(0.85, 2.10, nightFactor);
-            }
-            float fade = 1.0 - smoothstep(220.0, 520.0, t);
-            outReflCol = lerp(skyReflCol, hLit, fade * 0.92);
-            return true;
+        float rawH = g_HeightClipmap.SampleLevel(g_LinearClp, uv, 0);
+        if (rawH <= 1e-4) { tPrev = t; hPrevErr = 1.0; continue; }
+        float mapH = rawH * 1023.0 - 64.0;
+        float err  = p.y - mapH;
+        if (err <= 0.0) {
+            if (si == 0u && mapH <= originW.y + 1.2) { tPrev = t; hPrevErr = 1.0; continue; }
+            float fracT = saturate(hPrevErr * rcp(max(hPrevErr - err, 1e-3)));
+            tHit = lerp(tPrev, t, fracT);
+            hit  = true;
+            break;
         }
+        tPrev    = t;
+        hPrevErr = err;
     }
-    return false;
+    if (!hit) return false;
+
+    float3 hitW  = originW + dir * tHit;
+    float2 hitUv = (hitW.xz - g_ShadowParams.zw) * invClip;
+    if (hitUv.x <= 0.01 || hitUv.x >= 0.99 || hitUv.y <= 0.01 || hitUv.y >= 0.99) return false;
+    int2   texPx = clamp(int2(floor(hitUv * 512.0)), int2(0, 0), int2(511, 511));
+    float4 ctPt  = g_ColorClipmap.Load(int3(texPx, 0));
+    if (ctPt.a < 0.05 || ctPt.a > 0.90) return false; // skip empty or water-on-water self-reflection
+    float4 ctLin = g_ColorClipmap.SampleLevel(g_LinearClp, hitUv, 0);
+
+    // 2-tap slope normal from height clipmap for realistic mountain/cliff/island shading
+    float hC = g_HeightClipmap.SampleLevel(g_LinearClp, hitUv, 0) * 1023.0 - 64.0;
+    float hR = g_HeightClipmap.SampleLevel(g_LinearClp, clamp(hitUv + float2(1.0 / 512.0, 0.0), 0.002, 0.998), 0) * 1023.0 - 64.0;
+    float hD = g_HeightClipmap.SampleLevel(g_LinearClp, clamp(hitUv + float2(0.0, 1.0 / 512.0), 0.002, 0.998), 0) * 1023.0 - 64.0;
+    float cellW  = max(clipSize * (1.0 / 512.0), 1.0);
+    float3 hN    = normalize(float3(hC - hR, max(cellW * 0.85, 2.0), hC - hD));
+    float  hNdotL = max(dot(hN, sunDir), 0.0);
+    float  hFace  = lerp(0.74, 1.00, saturate(hN.y));
+    float3 albLin = saturate(ctLin.rgb) * saturate(ctLin.rgb);
+    float3 hLit   = albLin * (sunRad * (hNdotL * 0.88 * dayFactor) +
+                              effSkyBase * (hFace * lerp(0.16, 0.58, dayFactor)) +
+                              float3(0.008, 0.013, 0.022) * (nightFactor * 0.60)) * hdrScale;
+    // Preserve distant town/lava emissive glow in water reflections at night (point-sampled class tag only!)
+    if (ctPt.a > 0.68 && ctPt.a < 0.82) {
+        hLit += albLin * float3(1.00, 0.72, 0.36) * lerp(0.85, 1.85, nightFactor) * hdrScale;
+    }
+    // Distance-matched horizon aerial fade along reflection ray (matches translucent_composite.hlsl)
+    float aerialT   = saturate(1.0 - exp(-max(tHit - 96.0, 0.0) * 0.00085));
+    float grazeFade = smoothstep(0.010, 0.080, reflDir.y);
+    float distFade  = 1.0 - smoothstep(950.0, 1520.0, tHit);
+    float3 foggedHit = lerp(hLit, skyReflCol, aerialT * 0.72);
+    outReflCol = lerp(skyReflCol, foggedHit, distFade * grazeFade * 0.94);
+    return true;
 }
 
 PSOut PSLodTerrain(VSOut i) {
@@ -279,19 +307,21 @@ PSOut PSLodTerrain(VSOut i) {
     float3 surfAlb    = i.albedo;
     // Live GPU biome-relative encrypted-pack grade across DL0..DL5 (0 extra VRAM, 0 pop, preserves biome diversity!)
     if (dimId == 0u && !isWater && !isEmissive) {
-        const bool isGrassSurf = ((i.quadMeta == 1u || i.quadMeta == 2u) && N.y > 0.5 && !isFoliage);
+        // Strict green-vegetative chroma guard prevents submerged sand/shoreline/stone cells from ever getting grassShift
+        const bool isGreenishGrass = (surfAlb.g >= surfAlb.r * 0.72 && surfAlb.g > surfAlb.b * 1.15);
+        const bool isGrassSurf = ((i.quadMeta == 1u || i.quadMeta == 2u) && N.y > 0.5 && !isFoliage && isGreenishGrass);
         if (isGrassSurf && g_VisualFlags.y != 0u) {
             uint pG = g_VisualFlags.y;
-            float3 shG = float3(float((pG >> 16u) & 255u), float((pG >> 8u) & 255u), float(pG & 255u)) * (1.0 / 200.0) + 0.5;
+            float3 shG = clamp(float3(float((pG >> 16u) & 255u), float((pG >> 8u) & 255u), float(pG & 255u)) * (1.0 / 200.0) + 0.5, 0.65, 1.30);
             surfAlb = clamp(surfAlb * (shG * shG), 0.0, 1.0);
         } else if (isFoliage && g_VisualFlags.z != 0u) {
             float fMax = max(surfAlb.r, max(surfAlb.g, surfAlb.b));
             float fMin = min(surfAlb.r, min(surfAlb.g, surfAlb.b));
             float fSat = (fMax > 1e-4) ? ((fMax - fMin) / fMax) : 0.0;
-            if (surfAlb.g >= surfAlb.r * 0.72 && fSat >= 0.08) {
+            if (surfAlb.g >= surfAlb.r * 0.78 && fSat >= 0.10) {
                 uint pF = g_VisualFlags.z;
-                float3 shF = float3(float((pF >> 16u) & 255u), float((pF >> 8u) & 255u), float(pF & 255u)) * (1.0 / 200.0) + 0.5;
-                surfAlb = clamp(surfAlb * (shF * shF), 0.0, 1.0);
+                float3 shF = clamp(float3(float((pF >> 16u) & 255u), float((pF >> 8u) & 255u), float(pF & 255u)) * (1.0 / 200.0) + 0.5, 0.65, 1.25);
+                surfAlb = clamp(surfAlb * lerp(float3(1.0, 1.0, 1.0), shF * shF, 0.75), 0.0, 1.0);
             }
         }
     }
@@ -302,7 +332,8 @@ PSOut PSLodTerrain(VSOut i) {
 
     // Procedural Biome Grass, Wildflowers & Micro-Surface Relief (distance-faded past DL2, zero extra VRAM)
     if (!isWater && !isEmissive && detailFade > 0.01) {
-        const bool isGrassTop = (dimId == 0u && i.quadMeta == 2u && N.y > 0.5 && !isFoliage);
+        const bool isGrassTop = (dimId == 0u && i.quadMeta == 2u && N.y > 0.5 && !isFoliage &&
+                                 surfAlb.g >= surfAlb.r * 0.72 && surfAlb.g > surfAlb.b * 1.15);
         const float maxAlb    = max(surfAlb.r, max(surfAlb.g, surfAlb.b));
         const float minAlb    = min(surfAlb.r, min(surfAlb.g, surfAlb.b));
         const float albSat    = (maxAlb > 1e-4) ? ((maxAlb - minAlb) / maxAlb) : 0.0;
@@ -365,10 +396,15 @@ PSOut PSLodTerrain(VSOut i) {
     }
 
     // Classic Minecraft directional face shading + macro-AO + skylight valley darkening
-    float faceShade = (N.y > 0.5) ? 1.00 : ((N.y < -0.5) ? 0.52 : ((abs(N.x) > 0.5) ? 0.86 : 0.78));
+    // Lift -Y underside faceShade to 0.68 so floating airship hulls & bridges match VibrantPT's ground-bounce GI!
+    float faceShade = (N.y > 0.5) ? 1.00 : ((N.y < -0.5) ? 0.68 : ((abs(N.x) > 0.5) ? 0.86 : 0.78));
     float skyL  = i.lightData.x;
     float blkL  = i.lightData.y;
     float ao    = lerp(0.58, 1.00, i.lightData.z);
+    if (isFoliage) {
+        // Subtle internal canopy self-shadowing parity with ray-traced native multi-layer leaves
+        ao *= (N.y > 0.5) ? 0.90 : 0.78;
+    }
     float ndotl = max(dot(N, L), 0.0);
 
     float shadowVis = 1.0;
@@ -412,7 +448,8 @@ PSOut PSLodTerrain(VSOut i) {
         float  moonNdotL  = max(dot(N, moonDir), 0.0);
         // Match VibrantPT live phase-scaled moonlight + subtle DitherTracer complementary shadow tinting across native<->LOD rim
         float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.014, 0.020, 0.032));
-        float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim) * effSunVis * 1.12 * dayFactor);
+        float  sunGain    = isFoliage ? 0.94 : 1.12;
+        float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim) * effSunVis * sunGain * dayFactor);
         float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * nightFactor * 0.90);
         float  ambGain    = lerp(0.18, 0.64, dayFactor);
         float3 shTint     = isDither ? lerp(float3(0.84, 0.92, 1.16), float3(0.92, 0.96, 1.10), dayFactor) : float3(1.0, 1.0, 1.0);
@@ -421,65 +458,94 @@ PSOut PSLodTerrain(VSOut i) {
         outRgb = (directSun + directMoon + ambient + sunRad * (snowGlint * effSunVis * dayFactor)) * scale;
 
         if (isWater) {
-            // Dual-scroll animated wave normals synced to VibrantPT water frequency/speed (faded cleanly 128..900m)
+            // Analytically Nyquist-band-limited animated wave normals via screen-space pixel footprint (zero Moire rings!)
             float3 wN = N;
             if ((vFlags & LOD_VFLAG_WATER_RIPPLES) != 0u && N.y > 0.5) {
-                float rippleFade = 1.0 - smoothstep(128.0, 900.0, dist);
-                if (rippleFade > 0.01) {
-                    float2 wCoord = sampleW.xz;
-                    float2 wt = wCoord - floor(wCoord * (1.0 / 64.0)) * 64.0;
-                    float  tW = g_VisualParamsA.x * 2.40;
-                    float  h1 = sin(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 + cos(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45;
-                    float  h2 = sin(wt.x * 5.20 - wt.y * 3.80 - tW * 1.45) * 0.35 + cos(wt.x * 3.90 + wt.y * 5.60 + tW * 1.25) * 0.35;
-                    float  dx = (cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 - sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.22) + h2 * 0.35;
-                    float  dz = (sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45 + cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.25) - h1 * 0.28;
-                    float  amp = 0.048 * rippleFade * (1.0 - 0.35 * rain);
+                float2 ddxXZ  = ddx(i.worldPos.xz);
+                float2 ddyXZ  = ddy(i.worldPos.xz);
+                float  pxFoot = max(max(length(ddxXZ), length(ddyXZ)), 0.02);
+                float  swAtt  = exp(-pow(pxFoot * 0.14, 2.0)) * (1.0 - smoothstep(420.0, 1250.0, dist));
+                float  o1Att  = exp(-pow(pxFoot * 0.65, 2.0)) * (1.0 - smoothstep(140.0, 420.0, dist));
+                float  o2Att  = exp(-pow(pxFoot * 1.45, 2.0)) * (1.0 - smoothstep(72.0,  200.0, dist));
+                if (swAtt > 0.005 || o1Att > 0.005 || o2Att > 0.005) {
+                    // Use smooth worldPos.xz beyond 96m so 1/16 quantization never injects Moire beat frequencies
+                    float2 wCoord = (isDither && dist < 96.0) ? sampleW.xz : i.worldPos.xz;
+                    float2 wt = wCoord - floor(wCoord * (1.0 / 128.0)) * 128.0;
+                    float  tW = g_VisualParamsA.x * 2.10;
+                    float  dx = 0.0;
+                    float  dz = 0.0;
+                    // Octave 0: broad ocean swell (~11m wavelength, safe out to ~700m)
+                    if (swAtt > 0.005) {
+                        dx += (cos(wt.x * 0.55 + wt.y * 0.28 + tW * 0.65) * 0.42 - sin(wt.x * 0.30 - wt.y * 0.62 + tW * 0.52) * 0.22) * swAtt;
+                        dz += (sin(wt.x * 0.30 - wt.y * 0.62 + tW * 0.52) * 0.38 + cos(wt.x * 0.55 + wt.y * 0.28 + tW * 0.65) * 0.20) * swAtt;
+                    }
+                    // Octave 1: mid ripples (~2.3m wavelength, Nyquist-damped past ~180m)
+                    if (o1Att > 0.005) {
+                        float h1 = sin(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 + cos(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45;
+                        dx += (cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 - sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.22) * o1Att;
+                        dz += (sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45 + cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.25 - h1 * 0.22) * o1Att;
+                    }
+                    // Octave 2: fine near-seam ripples (~1.0m wavelength, Nyquist-damped past ~90m)
+                    if (o2Att > 0.005) {
+                        float h2 = sin(wt.x * 5.20 - wt.y * 3.80 - tW * 1.45) * 0.35 + cos(wt.x * 3.90 + wt.y * 5.60 + tW * 1.25) * 0.35;
+                        dx += h2 * 0.32 * o2Att;
+                        dz -= h2 * 0.26 * o2Att;
+                    }
+                    float amp = 0.038 * (1.0 - 0.35 * rain);
                     wN = normalize(float3(dx * amp, 1.0, dz * amp));
                 }
             }
 
             float3 R        = reflect(-V, wN);
+            if (R.y < 0.020) {
+                R = normalize(float3(R.x, 0.020, R.z));
+            }
             float3 hvRaw    = L + V;
             float  hvLen    = length(hvRaw);
             float3 H        = (hvLen > 1e-4) ? (hvRaw * rcp(hvLen)) : wN;
             float3 hmRaw    = moonDir + V;
             float  hmLen    = length(hmRaw);
             float3 Hmoon    = (hmLen > 1e-4) ? (hmRaw * rcp(hmLen)) : wN;
-            // Match VibrantPT Schlick Fresnel (F0=0.02, pow5) + midnight ocean brightness 1:1 across 8ch seam!
+            // Match VibrantPT Schlick Fresnel (F0=0.02, pow5 + grazing lift) 1:1 across the native<->LOD seam!
             float  omvW     = saturate(1.0 - saturate(dot(wN, V)));
             float  omvW2    = omvW * omvW;
-            float  fresnel  = saturate(0.02 + 0.98 * (omvW2 * omvW2 * omvW));
-            float  sunSpec  = pow(max(dot(wN, H), 0.0), 72.0) * effSunVis * (1.0 - 0.78 * rain) * dayFactor;
+            float  fresnel  = saturate(0.02 + 0.98 * (omvW2 * omvW2 * omvW) + (omvW2 * omvW2) * 0.22);
+            float  sunSpec  = pow(max(dot(wN, H), 0.0), 88.0) * effSunVis * (1.0 - 0.78 * rain) * dayFactor;
             float  moonSpec = pow(max(dot(wN, Hmoon), 0.0), 48.0) * (1.0 - 0.78 * rain) * nightFactor;
 
-            // Match native water clarity & twilight absorption cleanly across 8ch seam (no sudden opaque-peach or night bay jump!)
+            // Physically scaled water body matching native translucent_composite.hlsl (zero lime-green coastal rings!)
             float  twiWaterW  = smoothstep(-0.08, 0.04, sunEl) * (1.0 - smoothstep(0.08, 0.28, sunEl));
             float  waterDepth = max(float(i.quadMeta) * 0.25, 0.25);
-            float3 dayDeep    = float3(0.024, 0.135, 0.205) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis);
-            float3 dayShallow = float3(0.075, 0.265, 0.285) * (1.0 - 0.30 * rain) * (0.72 + 0.28 * effSunVis);
-            float3 nightBody  = float3(0.0004, 0.0010, 0.0022) * (1.0 - 0.30 * rain);
+            // Subtle biome water hue extracted from clean blue/teal water albedo (never green grass contamination!)
+            float3 biomeWTint = (surfAlb.b >= surfAlb.r * 1.15 && surfAlb.b >= surfAlb.g * 0.85)
+                ? clamp(float3(0.82, 0.96, 1.04) * lerp(float3(1.0, 1.0, 1.0), surfAlb * rcp(max(surfAlb.b, 0.08)), 0.25), 0.65, 1.15)
+                : float3(0.86, 0.98, 1.06);
+            float3 bodyLight  = max((effSkyBase * 0.74 + sunRad * (0.26 * effSunVis * dayFactor)), float3(0.018, 0.026, 0.036)) * (1.0 - 0.30 * rain);
+            float3 dayDeep    = float3(0.026, 0.088, 0.122) * biomeWTint * bodyLight * (isInterop ? 1.0 : scale * 2.2);
+            float3 dayShallow = float3(0.034, 0.098, 0.114) * biomeWTint * bodyLight * (isInterop ? 1.0 : scale * 2.2);
+            float3 nightBody  = float3(0.0005, 0.0012, 0.0026) * (1.0 - 0.30 * rain);
             float3 dayBody    = ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u)
-                ? lerp(dayShallow, dayDeep, saturate(1.0 - exp(-waterDepth * 0.34)))
-                : (float3(0.048, 0.195, 0.255) * (1.0 - 0.35 * rain) * (0.65 + 0.35 * effSunVis));
-            float3 waterBody  = lerp(nightBody, dayBody, dayFactor) * lerp(1.0, 0.72, twiWaterW);
-            float3 waterBase  = lerp(outRgb, waterBody, isInterop ? lerp(0.94, 0.78, dayFactor) : 0.48);
+                ? lerp(dayShallow, dayDeep, saturate(1.0 - exp(-waterDepth * 0.36)))
+                : (float3(0.028, 0.092, 0.118) * biomeWTint * bodyLight * (isInterop ? 1.0 : scale * 2.2));
+            float3 waterBody  = lerp(nightBody, dayBody, dayFactor) * lerp(1.0, 0.76, twiWaterW);
+            float3 waterBase  = waterBody;
 
-            // Shallow LOD riverbed translucency (waterDepth <= 4 blocks): blend Beer-Lambert attenuated sandy bed
-            // before Fresnel sky reflection so clear shallow lakes transition smoothly into deep blue across 8ch!
-            if ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u && waterDepth <= 4.0) {
-                float3 bedTint   = lerp(float3(0.46, 0.42, 0.30), max(surfAlb, float3(0.18, 0.22, 0.16)), 0.35);
-                float3 bedLight  = (effSkyBase * 0.62 + sunRad * (0.48 * effSunVis * dayFactor)) * lerp(0.08, 1.0, dayFactor);
-                float3 bedAbsorb = exp(-waterDepth * float3(0.45, 0.16, 0.10));
-                float  shallowW  = smoothstep(4.2, 0.25, waterDepth);
+            // Subtle shallow sandy/pebble seabed translucency (waterDepth <= 3.5 blocks) with physically balanced Beer-Lambert
+            // absorption matching native translucent_composite.hlsl (zero green-biased bedTint, zero bright lime rings!)
+            if ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u && waterDepth <= 3.5) {
+                float3 bedTint   = float3(0.24, 0.21, 0.16);
+                float3 bedLight  = (effSkyBase * 0.56 + sunRad * (0.42 * effSunVis * dayFactor)) * lerp(0.08, 1.0, dayFactor);
+                float3 bedAbsorb = exp(-waterDepth * float3(0.42, 0.20, 0.13));
+                float  shallowW  = smoothstep(3.5, 0.25, waterDepth);
                 float3 bedCol    = bedTint * bedLight * bedAbsorb * scale;
-                waterBase        = lerp(waterBase, lerp(waterBase, bedCol, 0.72), shallowW * (1.0 - 0.35 * rain));
+                waterBase        = lerp(waterBase, lerp(waterBase, bedCol, 0.52), shallowW * (1.0 - 0.35 * rain));
             }
 
-            // Distance-faded white shoreline sparkle on shallow coastal water (depth <= 1.25 blocks, dist < 512m)
-            if ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u && waterDepth <= 1.25 && dist < 512.0) {
-                float shoreFade = (1.0 - smoothstep(160.0, 512.0, dist)) * smoothstep(1.35, 0.35, waterDepth);
-                float foamN     = LodValueNoise2D(sampleW.xz * 1.45 + float2(g_VisualParamsA.x * 0.55, -g_VisualParamsA.x * 0.35));
-                float foamAmt   = smoothstep(0.52, 0.80, foamN) * shoreFade * 0.42 * lerp(0.18, 1.0, dayFactor);
+            // Distance-faded white shoreline foam on shallow coastal water (depth <= 1.25 blocks, dist < 440m)
+            if ((vFlags & LOD_VFLAG_WATER_ABSORPTION) != 0u && waterDepth <= 1.25 && dist < 440.0) {
+                float shoreFade = (1.0 - smoothstep(140.0, 440.0, dist)) * smoothstep(1.30, 0.35, waterDepth);
+                float foamN     = LodValueNoise2D(i.worldPos.xz * 1.25 + float2(g_VisualParamsA.x * 0.45, -g_VisualParamsA.x * 0.30));
+                float foamAmt   = smoothstep(0.56, 0.82, foamN) * shoreFade * 0.36 * lerp(0.18, 1.0, dayFactor);
                 waterBase       = lerp(waterBase, float3(0.75, 0.84, 0.90) * scale * (0.55 + 0.45 * effSunVis), foamAmt);
             }
 
@@ -487,16 +553,17 @@ PSOut PSLodTerrain(VSOut i) {
             float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
             skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
             skyRefl        = lerp(min(skyRefl, float3(0.007, 0.013, 0.024)), skyRefl, dayFactor);
-            float3 envRefl = skyRefl;
-            if ((vFlags & LOD_VFLAG_WATER_REFLECTIONS) != 0u && R.y > -0.10) {
-                float3 skyWithClouds = ApplyLodCloudReflection(i.worldPos, R, skyRefl, dayFactor, rain, sunRad, effSkyBase);
+            float  reflExp = isInterop ? lerp(0.22, 0.92, dayFactor) : scale;
+            float3 scaledSkyRefl = skyRefl * reflExp;
+            float3 envRefl = scaledSkyRefl;
+            if ((vFlags & LOD_VFLAG_WATER_REFLECTIONS) != 0u) {
+                float3 skyWithClouds = ApplyLodCloudReflection(i.worldPos, R, skyRefl, dayFactor, rain, sunRad, effSkyBase) * reflExp;
                 float3 terrRefl;
-                envRefl = TraceLodWaterHeightfieldRefl(i.worldPos, R, L, dayFactor, nightFactor, rain, sunRad, effSkyBase, skyWithClouds, terrRefl)
+                envRefl = TraceLodWaterHeightfieldRefl(i.worldPos, R, L, dayFactor, nightFactor, rain, sunRad, effSkyBase, skyWithClouds, scale, terrRefl)
                     ? terrRefl : skyWithClouds;
             }
-            float  reflExp = isInterop ? lerp(0.18, 0.88, dayFactor) : scale;
-            outRgb = lerp(waterBase, envRefl * reflExp, fresnel * 0.85)
-                   + sunRad * (sunSpec * 0.48 * scale)
+            outRgb = lerp(waterBase, envRefl, fresnel)
+                   + sunRad * (sunSpec * 0.45 * scale)
                    + float3(0.03, 0.05, 0.09) * (moonSpec * 0.26 * scale);
         }
     } else if (dimId == 1u) {

@@ -160,6 +160,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource>       mColorClipUpload;
     uint8_t*                                     mMappedColorClip  = nullptr;
     std::vector<uint32_t>                        mColorClipCpu;     // 512x512 packed RGBA8888 top surface color
+    std::vector<uint8_t>                         mClipDetailCpu;    // 512x512 finest detailLevel written (255=empty)
     float                                        mClipOriginX = -2048.0f;
     float                                        mClipOriginZ = -2048.0f;
     float                                        mClipSizeBlocks = 4096.0f;

@@ -131,7 +131,7 @@ inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
         fullName == "deadbush" || fullName == "seagrass" || fullName == "kelp" ||
         fullName == "snow_layer" || fullName == "vine" || fullName == "glow_lichen" ||
         fullName == "rail" || fullName == "redstone_wire" ||
-        fullName == "carpet" || fullName.find("_flower") != std::string_view::npos ||
+        fullName.find("_flower") != std::string_view::npos ||
         fullName == "dandelion" || fullName == "poppy" || fullName == "yellow_flower" ||
         fullName == "red_flower" || fullName == "double_plant" || fullName == "brown_mushroom" ||
         fullName == "red_mushroom" || fullName == "sapling" || fullName == "sugar_cane" ||
@@ -278,11 +278,23 @@ inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
         }
         return { r, g, b, S, 0u, 0u, 0u };
     }
-    if (fullName.find("concrete") != std::string_view::npos || fullName.find("wool") != std::string_view::npos) {
+    if (fullName.find("concrete") != std::string_view::npos || fullName.find("wool") != std::string_view::npos ||
+        fullName.find("carpet") != std::string_view::npos || fullName.find("banner") != std::string_view::npos) {
         uint8_t r = 180, g = 180, b = 180;
         colorPrefix(r, g, b);
         return { r, g, b, S, 0u, 0u, 0u };
     }
+    if (fullName.find("anvil") != std::string_view::npos || fullName == "cauldron" || fullName == "hopper") {
+        return { 68, 68, 72, S, 0u, 0u, 0u };
+    }
+    if (fullName == "bell") return { 238, 198, 68, S, 0u, 0u, 0u };
+    if (fullName == "grindstone") return { 142, 138, 132, S, 0u, 0u, 0u };
+    if (fullName == "lectern" || fullName == "composter" || fullName.find("chest") != std::string_view::npos ||
+        fullName.find("sign") != std::string_view::npos || fullName == "scaffolding") {
+        if (fullName == "ender_chest") return { 38, 48, 58, S, 0u, 0u, 0u };
+        return { 156, 122, 74, S, 0u, 0u, 0u };
+    }
+    if (fullName == "lightning_rod") return { 186, 108, 78, S, 0u, 0u, 0u };
 
     // Default solid block fallback (neutral stone-tan)
     return { 136, 134, 128, S, 0u, 0u, 0u };
@@ -317,16 +329,22 @@ inline void ApplyBiomeTint(const BlockVisual& bv, uint32_t biomeId, uint8_t& out
         return;
     }
     const BiomeTint bt = LookupBiomeTint(biomeId);
+    // Multiply biome colormap by vanilla grayscale texture luminance (grass_top ~0.78, oak_leaves ~0.62,
+    // spruce_leaves ~0.58, birch_leaves ~0.66) so distant LOD grass & canopies match VibrantPT native albedo 1:1!
     if (bv.tintMode == 1u) {
-        outR = bt.grassR; outG = bt.grassG; outB = bt.grassB;
+        outR = static_cast<uint8_t>((static_cast<uint32_t>(bt.grassR) * 199u) / 255u);
+        outG = static_cast<uint8_t>((static_cast<uint32_t>(bt.grassG) * 199u) / 255u);
+        outB = static_cast<uint8_t>((static_cast<uint32_t>(bt.grassB) * 199u) / 255u);
     } else if (bv.tintMode == 2u) {
-        outR = bt.folR; outG = bt.folG; outB = bt.folB;
+        outR = static_cast<uint8_t>((static_cast<uint32_t>(bt.folR) * 158u) / 255u);
+        outG = static_cast<uint8_t>((static_cast<uint32_t>(bt.folG) * 158u) / 255u);
+        outB = static_cast<uint8_t>((static_cast<uint32_t>(bt.folB) * 158u) / 255u);
     } else if (bv.tintMode == 3u) {
         outR = bt.watR; outG = bt.watG; outB = bt.watB;
     } else if (bv.tintMode == 4u) {
-        outR = 97u; outG = 153u; outB = 97u;
+        outR = 56u; outG = 89u; outB = 56u; // spruce (97,153,97) * 0.58 texture luminance
     } else if (bv.tintMode == 5u) {
-        outR = 128u; outG = 167u; outB = 85u;
+        outR = 84u; outG = 110u; outB = 56u; // birch (128,167,85) * 0.66 texture luminance
     } else {
         outR = bv.r; outG = bv.g; outB = bv.b;
     }

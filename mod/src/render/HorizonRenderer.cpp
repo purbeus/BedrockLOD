@@ -424,6 +424,7 @@ bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram)
 
     mHeightClipCpu.assign(static_cast<size_t>(kHeightClipDim) * kHeightClipDim, 0u);
     mColorClipCpu.assign(static_cast<size_t>(kHeightClipDim) * kHeightClipDim, 0u);
+    mClipDetailCpu.assign(static_cast<size_t>(kHeightClipDim) * kHeightClipDim, 255u);
     mShadowDirty.store(true, std::memory_order_release);
     mHeightClipDirty = true;
     return true;
@@ -515,6 +516,7 @@ void HorizonRenderer::OnWorldReset(int32_t newDimId) noexcept {
         // Defer mArena.ClearAllSections() to RecordLodPasses after DrainQueueIdle() so in-flight GPU draws never race!
         std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
         std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
+        std::fill(mClipDetailCpu.begin(), mClipDetailCpu.end(), 255u);
         mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
         mShadowDirty.store(true, std::memory_order_release);
         mHeightClipDirty = true;
@@ -693,32 +695,55 @@ void HorizonRenderer::SplatSectionHeightmap(
     const uint16_t         maxH[lod::kSectionColumns],
     const uint32_t         topCol[lod::kSectionColumns]
 ) noexcept {
-    if (mHeightClipCpu.size() != static_cast<size_t>(kHeightClipDim) * kHeightClipDim) return;
-    const bool hasColor = (mColorClipCpu.size() == mHeightClipCpu.size());
+    const size_t totalTexels = static_cast<size_t>(kHeightClipDim) * kHeightClipDim;
+    if (mHeightClipCpu.size() != totalTexels) return;
+    if (mClipDetailCpu.size() != totalTexels) mClipDetailCpu.assign(totalTexels, 255u);
+    const bool hasColor = (mColorClipCpu.size() == totalTexels);
     const float step = static_cast<float>(1u << key.detailLevel);
     const float ox   = static_cast<float>(key.secX * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel));
     const float oz   = static_cast<float>(key.secZ * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel));
     const float invClip = static_cast<float>(kHeightClipDim) / mClipSizeBlocks;
+    const float texelBlocks = mClipSizeBlocks / static_cast<float>(kHeightClipDim);
+    // Use stride 2 on fine rings (DL0..DL2) where multiple columns map to 1 texel, and stride 1 with full
+    // texel footprint coverage on coarse rings (DL3..DL5) so distant islands/mountains never leave 0-height holes!
+    const uint32_t colStride = (step * 2.0f > texelBlocks) ? 1u : 2u;
+    const float cellSpanW    = step * static_cast<float>(colStride);
+    const uint8_t dl         = key.detailLevel;
 
-    for (uint32_t z = 0u; z < lod::kSectionGridDim; z += 2u) {
-        const int ty = static_cast<int>((oz + static_cast<float>(z) * step - mClipOriginZ) * invClip);
-        if (ty < 0 || ty >= static_cast<int>(kHeightClipDim)) continue;
-        for (uint32_t x = 0u; x < lod::kSectionGridDim; x += 2u) {
-            const int tx = static_cast<int>((ox + static_cast<float>(x) * step - mClipOriginX) * invClip);
-            if (tx < 0 || tx >= static_cast<int>(kHeightClipDim)) continue;
+    for (uint32_t z = 0u; z < lod::kSectionGridDim; z += colStride) {
+        const float wz0 = oz + static_cast<float>(z) * step;
+        const int ty0   = std::max(0, static_cast<int>(std::floor((wz0 - mClipOriginZ) * invClip)));
+        const int ty1   = std::min(static_cast<int>(kHeightClipDim) - 1,
+                                   static_cast<int>(std::floor((wz0 + cellSpanW - 0.001f - mClipOriginZ) * invClip)));
+        if (ty0 > ty1) continue;
+        for (uint32_t x = 0u; x < lod::kSectionGridDim; x += colStride) {
             const uint32_t colIdx  = z * lod::kSectionGridDim + x;
             const uint16_t hBiased = maxH[colIdx];
+            if (hBiased == 0u && (!hasColor || topCol[colIdx] == 0u)) continue;
+            const float wx0 = ox + static_cast<float>(x) * step;
+            const int tx0   = std::max(0, static_cast<int>(std::floor((wx0 - mClipOriginX) * invClip)));
+            const int tx1   = std::min(static_cast<int>(kHeightClipDim) - 1,
+                                       static_cast<int>(std::floor((wx0 + cellSpanW - 0.001f - mClipOriginX) * invClip)));
+            if (tx0 > tx1) continue;
             const uint16_t unorm16 = static_cast<uint16_t>(std::min<uint32_t>(65535u, static_cast<uint32_t>(hBiased) * 64u));
-            const size_t idx = static_cast<size_t>(ty) * kHeightClipDim + static_cast<size_t>(tx);
-            if (unorm16 > mHeightClipCpu[idx]) {
-                mHeightClipCpu[idx] = unorm16;
-                if (hasColor && topCol[colIdx] != 0u) {
-                    mColorClipCpu[idx] = topCol[colIdx];
+            const uint32_t colVal  = hasColor ? topCol[colIdx] : 0u;
+            for (int ty = ty0; ty <= ty1; ++ty) {
+                for (int tx = tx0; tx <= tx1; ++tx) {
+                    const size_t idx = static_cast<size_t>(ty) * kHeightClipDim + static_cast<size_t>(tx);
+                    const uint8_t prevDl = mClipDetailCpu[idx];
+                    // Finer detail level always replaces coarse fallback; at equal DL, DL0 live patches or higher peaks win
+                    if (dl < prevDl || (dl == prevDl && (dl == 0u || unorm16 >= mHeightClipCpu[idx]))) {
+                        mHeightClipCpu[idx] = unorm16;
+                        mClipDetailCpu[idx] = dl;
+                        if (hasColor && colVal != 0u) {
+                            mColorClipCpu[idx] = colVal;
+                        }
+                        mHeightClipDirty = true;
+                    } else if (hasColor && mColorClipCpu[idx] == 0u && colVal != 0u) {
+                        mColorClipCpu[idx] = colVal;
+                        mHeightClipDirty   = true;
+                    }
                 }
-                mHeightClipDirty = true;
-            } else if (hasColor && mColorClipCpu[idx] == 0u && topCol[colIdx] != 0u) {
-                mColorClipCpu[idx] = topCol[colIdx];
-                mHeightClipDirty   = true;
             }
         }
     }
@@ -832,13 +857,46 @@ bool HorizonRenderer::RecordLodPasses(
     const float fadeEnd   = std::max(nativeBlocks - 4.0f, 64.0f);
     const float fadeStart = std::max(fadeEnd - fadeWidth, 32.0f);
 
-    // Re-center Tier-2 Heightfield Clipmap if player moved > 256 blocks
+    // Re-center Tier-2 Heightfield + Color Clipmap if player moved > 256 blocks by shifting existing data
+    // (preserves 90%+ of resident mountain/island reflections & distant shadows instead of wiping to zero!)
     if (std::fabs(mFrameIn.cameraPos[0] - (mClipOriginX + mClipSizeBlocks * 0.5f)) > 256.0f ||
         std::fabs(mFrameIn.cameraPos[2] - (mClipOriginZ + mClipSizeBlocks * 0.5f)) > 256.0f) {
-        mClipOriginX = std::floor((mFrameIn.cameraPos[0] - mClipSizeBlocks * 0.5f) / 64.0f) * 64.0f;
-        mClipOriginZ = std::floor((mFrameIn.cameraPos[2] - mClipSizeBlocks * 0.5f) / 64.0f) * 64.0f;
-        std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
-        std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
+        const float newOriginX = std::floor((mFrameIn.cameraPos[0] - mClipSizeBlocks * 0.5f) / 64.0f) * 64.0f;
+        const float newOriginZ = std::floor((mFrameIn.cameraPos[2] - mClipSizeBlocks * 0.5f) / 64.0f) * 64.0f;
+        const float invClip    = static_cast<float>(kHeightClipDim) / mClipSizeBlocks;
+        const int   shiftX     = static_cast<int>(std::lround((newOriginX - mClipOriginX) * invClip));
+        const int   shiftZ     = static_cast<int>(std::lround((newOriginZ - mClipOriginZ) * invClip));
+        const size_t totalTex  = static_cast<size_t>(kHeightClipDim) * kHeightClipDim;
+        if (std::abs(shiftX) < static_cast<int>(kHeightClipDim) && std::abs(shiftZ) < static_cast<int>(kHeightClipDim) &&
+            mHeightClipCpu.size() == totalTex && mColorClipCpu.size() == totalTex) {
+            if (mClipDetailCpu.size() != totalTex) mClipDetailCpu.assign(totalTex, 255u);
+            std::vector<uint16_t> nextH(totalTex, 0u);
+            std::vector<uint32_t> nextC(totalTex, 0u);
+            std::vector<uint8_t>  nextD(totalTex, 255u);
+            const int dim = static_cast<int>(kHeightClipDim);
+            for (int y = 0; y < dim; ++y) {
+                const int sy = y + shiftZ;
+                if (sy < 0 || sy >= dim) continue;
+                for (int x = 0; x < dim; ++x) {
+                    const int sx = x + shiftX;
+                    if (sx < 0 || sx >= dim) continue;
+                    const size_t dstIdx = static_cast<size_t>(y) * kHeightClipDim + static_cast<size_t>(x);
+                    const size_t srcIdx = static_cast<size_t>(sy) * kHeightClipDim + static_cast<size_t>(sx);
+                    nextH[dstIdx] = mHeightClipCpu[srcIdx];
+                    nextC[dstIdx] = mColorClipCpu[srcIdx];
+                    nextD[dstIdx] = mClipDetailCpu[srcIdx];
+                }
+            }
+            mHeightClipCpu.swap(nextH);
+            mColorClipCpu.swap(nextC);
+            mClipDetailCpu.swap(nextD);
+        } else {
+            std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
+            std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
+            std::fill(mClipDetailCpu.begin(), mClipDetailCpu.end(), 255u);
+        }
+        mClipOriginX     = newOriginX;
+        mClipOriginZ     = newOriginZ;
         mHeightClipDirty = true;
     }
 
@@ -851,6 +909,7 @@ bool HorizonRenderer::RecordLodPasses(
         lod::LodManager::Instance().ClearResidentGpuKeys();
         std::fill(mHeightClipCpu.begin(), mHeightClipCpu.end(), 0u);
         std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
+        std::fill(mClipDetailCpu.begin(), mClipDetailCpu.end(), 255u);
         mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
         mShadowDirty.store(true, std::memory_order_release);
         mHeightClipDirty  = true;
@@ -1046,10 +1105,18 @@ bool HorizonRenderer::RecordLodPasses(
     }
 
     // For every missing desired section, walk up quadtree ancestors to draw the nearest resident parent!
+    // Prevent coarse DL2..DL5 fallback cubes from intruding right behind the native Realms/offline rim
+    // while DL0/DL1 is streaming (only allow DL1 fallback near the native perimeter).
     for (const auto& mk : missingDesired) {
+        const float mkSize  = static_cast<float>(lod::kSectionGridDim << mk.detailLevel);
+        const float mkNearX = std::clamp(mFrameIn.cameraPos[0], static_cast<float>(mk.secX) * mkSize, static_cast<float>(mk.secX + 1) * mkSize);
+        const float mkNearZ = std::clamp(mFrameIn.cameraPos[2], static_cast<float>(mk.secZ) * mkSize, static_cast<float>(mk.secZ + 1) * mkSize);
+        const float mkDist  = std::hypot(mkNearX - mFrameIn.cameraPos[0], mkNearZ - mFrameIn.cameraPos[2]);
+        const uint8_t maxFallbackDl = (mkDist < nativeBlocks + 96.0f) ? 1u : 5u;
+
         int32_t psx = mk.secX;
         int32_t psz = mk.secZ;
-        for (uint8_t pdl = static_cast<uint8_t>(mk.detailLevel + 1u); pdl <= 5u; ++pdl) {
+        for (uint8_t pdl = static_cast<uint8_t>(mk.detailLevel + 1u); pdl <= maxFallbackDl; ++pdl) {
             psx = floorDiv2(psx);
             psz = floorDiv2(psz);
             const lod::SectionKey pk{ pdl, psx, psz };

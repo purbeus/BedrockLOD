@@ -205,7 +205,7 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                         break; // Stop before buried underground caves strictly below solid terrain!
                     }
                     visible.push_back(sp);
-                    if (visible.size() >= 6u) break;
+                    if (visible.size() >= 8u) break;
                 }
                 colSpans.swap(visible);
             } else if (colSpans.size() > 8u) {
@@ -433,6 +433,7 @@ void ColumnBuilder::Downsample2x2(
         uint64_t rLinSum = 0ull, gLinSum = 0ull, bLinSum = 0ull;
         uint32_t colorWeight = 0u;
         uint32_t metaSum = 0u;
+        uint32_t grassMetaVotes = 0u;
         uint8_t  skyMax = 0u;
         uint8_t  flags = 0u;
         uint8_t  metaPayload = 0u;
@@ -466,6 +467,7 @@ void ColumnBuilder::Downsample2x2(
             uint32_t  solidRawCnt = 0u;
             ChildSpan waterRaw[8]{};
             uint32_t  waterRawCnt = 0u;
+            uint32_t  populatedChildCols = 0u;
 
             for (uint32_t dz = 0u; dz < 2u; ++dz) {
                 for (uint32_t dx = 0u; dx < 2u; ++dx) {
@@ -473,6 +475,7 @@ void ColumnBuilder::Downsample2x2(
                     const uint32_t cCol = (cz0 + dz) * kSectionGridDim + (cx0 + dx);
                     const uint32_t beg  = child->colOffsets[cCol];
                     const uint32_t end  = child->colOffsets[cCol + 1u];
+                    if (beg < end) ++populatedChildCols;
                     for (uint32_t si = beg; si < end; ++si) {
                         const ColumnSpan sp = child->spans[si];
                         const uint8_t fl    = sp.Flags();
@@ -501,6 +504,8 @@ void ColumnBuilder::Downsample2x2(
                 }
             }
             if (solidRawCnt == 0u && waterRawCnt == 0u) continue;
+            // Suppress 1-column slivers at partial Realms chunk boundaries from bloating into coarse DL1+ monoliths
+            if (parentDetailLevel >= 1u && populatedChildCols < 2u) continue;
 
             // 2. Vertical Interval Clustering (stack-only): sort top-down and merge ONLY if intervals
             //    overlap or sit within <= 2 blocks (preserving real air gaps under airships & canopies!).
@@ -528,6 +533,9 @@ void ColumnBuilder::Downsample2x2(
                 cl.bLinSum += static_cast<uint64_t>(cs.b) * static_cast<uint64_t>(cs.b);
                 ++cl.colorWeight;
                 cl.metaSum    += cs.metaPayload;
+                if (!cs.isWater && (cs.metaPayload == 1u || cs.metaPayload == 2u)) {
+                    ++cl.grassMetaVotes;
+                }
                 cl.skyMax      = std::max(cl.skyMax, cs.sky);
                 cl.flags      |= cs.flags;
                 cl.metaPayload = std::max(cl.metaPayload, cs.metaPayload);
@@ -656,15 +664,15 @@ void ColumnBuilder::Downsample2x2(
                 return a.outYTop > b.outYTop;
             });
 
-            if (kOut > 6u) {
+            if (kOut > 8u) {
                 uint32_t keepWater = kOut, keepGround = kOut;
                 for (uint32_t i = 0u; i < kOut; ++i) {
                     if (keepWater == kOut && kept[i].isWater) keepWater = i;
                     if (kept[i].isGrounded) keepGround = i;
                 }
-                if (keepWater >= 6u && keepWater < kOut) kept[4u] = kept[keepWater];
-                if (keepGround >= 6u && keepGround < kOut) kept[5u] = kept[keepGround];
-                kOut = 6u;
+                if (keepWater >= 8u && keepWater < kOut) kept[6u] = kept[keepWater];
+                if (keepGround >= 8u && keepGround < kOut) kept[7u] = kept[keepGround];
+                kOut = 8u;
                 std::sort(kept, kept + kOut, [](const Cluster& a, const Cluster& b) noexcept {
                     return a.outYTop > b.outYTop;
                 });
@@ -701,9 +709,12 @@ void ColumnBuilder::Downsample2x2(
                     (cl.flags & ~kSpanFlagEmissive) |
                     (keepDirectEmit ? kSpanFlagEmissive : 0u)
                 );
+                // Only preserve grass metaPayload (1..2) when majority of non-water children are grass
+                // (prevents submerged sand/gravel/stone shoreline cells from inheriting grassShift & proc flora!)
+                const bool majorityGrass = (!cl.isWater && (cl.grassMetaVotes * 2u >= w));
                 const uint8_t payload = cl.isWater
                     ? static_cast<uint8_t>(std::min<uint32_t>(cl.metaSum / w, 63u) & kSpanMetaPayloadMask)
-                    : static_cast<uint8_t>(cl.metaPayload & kSpanMetaPayloadMask);
+                    : (majorityGrass ? static_cast<uint8_t>(cl.metaPayload & kSpanMetaPayloadMask) : 0u);
                 const uint8_t outMeta = static_cast<uint8_t>(
                     payload |
                     ((avgBlk > 0u && cl.coolLight) ? kSpanMetaCoolLight : 0u) |

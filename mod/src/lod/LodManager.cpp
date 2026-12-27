@@ -153,20 +153,21 @@ struct TreeBiomeProfile {
 };
 
 constexpr TreeBiomeProfile GetTreeBiomeProfile(uint8_t treeKind) noexcept {
+    // Calibrated to textured leaf albedo (colormap * ~0.58..0.64 grayscale leaf texture) to match native VibrantPT 1:1!
     switch (treeKind) {
-    case BEDROCK_TREE_PLAINS_SPARSE:     return { 0.018f,  5u,  7u, 2u, 2u,  96u, 152u,  48u, 114u, 168u,  58u, 15u }; // Plains / Meadow
-    case BEDROCK_TREE_FOREST_OAK:        return { 0.340f,  5u,  7u, 3u, 2u,  82u, 146u,  44u, 118u, 162u,  74u, 22u }; // Forest (oak + birch)
-    case BEDROCK_TREE_BIRCH:             return { 0.300f,  5u,  8u, 3u, 2u, 118u, 162u,  76u, 134u, 174u,  88u, 20u }; // Birch Forest
-    case BEDROCK_TREE_DARK_FOREST:       return { 0.680f,  6u,  9u, 4u, 3u,  58u, 108u,  36u,  74u, 126u,  46u, 25u }; // Dark Forest
-    case BEDROCK_TREE_TAIGA_SPRUCE:      return { 0.400f,  7u, 12u, 4u, 2u,  68u, 114u,  72u,  84u, 130u,  86u, 20u }; // Taiga (conical spire)
-    case BEDROCK_TREE_JUNGLE_EMERGENT:   return { 0.640f, 10u, 20u, 5u, 3u,  52u, 166u,  28u,  76u, 186u,  42u, 25u }; // Jungle (tall emergent)
-    case BEDROCK_TREE_SAVANNA_ACACIA:    return { 0.120f,  5u,  7u, 2u, 4u, 154u, 152u,  52u, 168u, 160u,  62u, 20u }; // Savanna (wide flat umbrella)
+    case BEDROCK_TREE_PLAINS_SPARSE:     return { 0.018f,  5u,  7u, 2u, 2u,  68u, 106u,  34u,  80u, 118u,  42u, 15u }; // Plains / Meadow
+    case BEDROCK_TREE_FOREST_OAK:        return { 0.340f,  5u,  7u, 3u, 2u,  58u, 102u,  32u,  84u, 114u,  54u, 22u }; // Forest (oak + birch)
+    case BEDROCK_TREE_BIRCH:             return { 0.300f,  5u,  8u, 3u, 2u,  84u, 112u,  56u,  96u, 122u,  64u, 20u }; // Birch Forest
+    case BEDROCK_TREE_DARK_FOREST:       return { 0.680f,  6u,  9u, 4u, 3u,  44u,  78u,  28u,  54u,  90u,  34u, 25u }; // Dark Forest
+    case BEDROCK_TREE_TAIGA_SPRUCE:      return { 0.400f,  7u, 12u, 4u, 2u,  52u,  86u,  54u,  62u,  96u,  64u, 20u }; // Taiga (muted pine spire)
+    case BEDROCK_TREE_JUNGLE_EMERGENT:   return { 0.640f, 10u, 20u, 5u, 3u,  38u, 114u,  22u,  52u, 128u,  30u, 25u }; // Jungle (tall emergent)
+    case BEDROCK_TREE_SAVANNA_ACACIA:    return { 0.120f,  5u,  7u, 2u, 4u, 104u, 102u,  36u, 114u, 108u,  42u, 20u }; // Savanna (wide flat umbrella)
     case BEDROCK_TREE_CHERRY_GROVE:      return { 0.280f,  5u,  8u, 3u, 3u, 244u, 167u, 193u, 250u, 194u, 212u, 35u }; // Cherry Grove (#F4A7C1 pink!)
-    case BEDROCK_TREE_SWAMP_MANGROVE:    return { 0.360f,  5u,  8u, 4u, 3u,  88u, 110u,  52u,  74u,  96u,  46u, 25u }; // Swamp / Mangrove (weeping crown)
-    case BEDROCK_TREE_PALE_GARDEN:       return { 0.620f,  6u,  9u, 4u, 3u, 132u, 138u, 120u, 118u, 124u, 110u, 30u }; // Pale Garden
-    case BEDROCK_TREE_SNOWY_TAIGA:       return { 0.380f,  7u, 12u, 4u, 2u,  74u, 118u,  84u, 224u, 236u, 244u, 35u }; // Snowy Taiga (frost spire)
-    case BEDROCK_TREE_OLD_GROWTH_SPRUCE: return { 0.480f, 11u, 18u, 5u, 2u,  60u, 104u,  68u,  76u, 120u,  80u, 22u }; // Old Growth Spruce (tall spire)
-    case BEDROCK_TREE_FLOWER_FOREST:     return { 0.280f,  5u,  8u, 3u, 2u,  88u, 154u,  50u, 130u, 172u,  82u, 30u }; // Flower Forest
+    case BEDROCK_TREE_SWAMP_MANGROVE:    return { 0.360f,  5u,  8u, 4u, 3u,  62u,  76u,  36u,  54u,  68u,  32u, 25u }; // Swamp / Mangrove (weeping crown)
+    case BEDROCK_TREE_PALE_GARDEN:       return { 0.620f,  6u,  9u, 4u, 3u, 108u, 114u,  98u,  96u, 102u,  90u, 30u }; // Pale Garden
+    case BEDROCK_TREE_SNOWY_TAIGA:       return { 0.380f,  7u, 12u, 4u, 2u,  54u,  88u,  60u, 216u, 228u, 238u, 35u }; // Snowy Taiga (frost spire)
+    case BEDROCK_TREE_OLD_GROWTH_SPRUCE: return { 0.480f, 11u, 18u, 5u, 2u,  46u,  78u,  50u,  58u,  90u,  60u, 22u }; // Old Growth Spruce (tall spire)
+    case BEDROCK_TREE_FLOWER_FOREST:     return { 0.280f,  5u,  8u, 3u, 2u,  62u, 108u,  36u,  90u, 118u,  58u, 30u }; // Flower Forest
     case BEDROCK_TREE_CRIMSON_FUNGI:     return { 0.260f,  6u, 10u, 3u, 3u, 142u,  28u,  34u, 244u, 162u,  66u, 18u }; // Nether Crimson Fungi + Shroomlight
     case BEDROCK_TREE_WARPED_FUNGI:      return { 0.260f,  6u, 10u, 3u, 3u,  24u, 138u, 130u, 244u, 168u,  70u, 18u }; // Nether Warped Fungi + Shroomlight
     case BEDROCK_TREE_BASALT_PILLARS:    return { 0.220f,  5u, 12u, 5u, 1u,  72u,  74u,  80u,  58u,  60u,  66u, 30u }; // Nether Basalt Spires
@@ -426,7 +427,7 @@ void ExpandCoarseColumnsV2To64x64(
 }
 
 // Resolves 100% active resource-pack & biome foliage RGB via BedrockHostApiV2 so Autumn Forest / custom pack
-// leaves & biome canopies match native chunks 1:1 (eliminates hardcoded vanilla-green fallback dilution!).
+// leaves & biome canopies match native chunks 1:1 (multiplies grayscale leaf texture luminance by species/biome tint!).
 void ResolvePackTreeCanopyRgb(
     const BedrockHostApiV2* hostApiV2,
     uint16_t                biomeId,
@@ -441,39 +442,67 @@ void ResolvePackTreeCanopyRgb(
         treeKind == BEDROCK_TREE_BASALT_PILLARS || treeKind == BEDROCK_TREE_END_CHORUS) {
         return;
     }
+    // Preserve snowy spruce white frost caps untouched
+    if (treeKind == BEDROCK_TREE_SNOWY_TAIGA && ioR > 180u && ioG > 180u && ioB > 180u) {
+        return;
+    }
+    const bool isSpruce = (treeKind == BEDROCK_TREE_TAIGA_SPRUCE || treeKind == BEDROCK_TREE_SNOWY_TAIGA || treeKind == BEDROCK_TREE_OLD_GROWTH_SPRUCE);
+    const bool isBirch  = (treeKind == BEDROCK_TREE_BIRCH);
+    const bool isDark   = (treeKind == BEDROCK_TREE_DARK_FOREST);
     const char* leafBlock = "oak_leaves";
-    if (treeKind == BEDROCK_TREE_BIRCH) leafBlock = "birch_leaves";
-    else if (treeKind == BEDROCK_TREE_TAIGA_SPRUCE || treeKind == BEDROCK_TREE_SNOWY_TAIGA || treeKind == BEDROCK_TREE_OLD_GROWTH_SPRUCE) leafBlock = "spruce_leaves";
-    else if (treeKind == BEDROCK_TREE_DARK_FOREST) leafBlock = "dark_oak_leaves";
+    if (isBirch) leafBlock = "birch_leaves";
+    else if (isSpruce) leafBlock = "spruce_leaves";
+    else if (isDark) leafBlock = "dark_oak_leaves";
     else if (treeKind == BEDROCK_TREE_JUNGLE_EMERGENT) leafBlock = "jungle_leaves";
     else if (treeKind == BEDROCK_TREE_SAVANNA_ACACIA) leafBlock = "acacia_leaves";
     else if (treeKind == BEDROCK_TREE_SWAMP_MANGROVE) leafBlock = "mangrove_leaves";
 
-    // Preserve per-tree cluster shade factor (~0.92..1.08) relative to neutral green so canopies keep subtle depth variation
-    const float varScale = std::clamp((static_cast<float>(ioR) + static_cast<float>(ioG) + static_cast<float>(ioB)) / 270.0f, 0.85f, 1.12f);
+    // Preserve per-tree cluster shade factor (~0.92..1.08) so canopies keep subtle depth variation
+    const float varScale = std::clamp((static_cast<float>(ioR) + static_cast<float>(ioG) + static_cast<float>(ioB)) / 200.0f, 0.88f, 1.12f);
 
+    float texLuma = isSpruce ? 0.56f : (isBirch ? 0.66f : (isDark ? 0.54f : 0.62f));
     if (hostApiV2->QueryBlockVisualByName != nullptr) {
         BedrockHostBlockVisualV2 hv{};
-        if (hostApiV2->QueryBlockVisualByName(leafBlock, &hv) != 0 && hv.valid != 0u && hv.topRgb24 != 0u && hv.tintMode == 0u) {
-            // Active resource pack provides pre-colored leaves (e.g. Autumn Forest crimson/amber/gold)!
+        if (hostApiV2->QueryBlockVisualByName(leafBlock, &hv) != 0 && hv.valid != 0u && hv.topRgb24 != 0u) {
             const uint8_t pr = static_cast<uint8_t>((hv.topRgb24 >> 16u) & 0xFFu);
             const uint8_t pg = static_cast<uint8_t>((hv.topRgb24 >> 8u)  & 0xFFu);
             const uint8_t pb = static_cast<uint8_t>( hv.topRgb24         & 0xFFu);
-            ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pr * varScale), 16, 248) & ~7);
-            ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pg * varScale), 16, 248) & ~7);
-            ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pb * varScale), 16, 248) & ~7);
-            return;
+            if (hv.tintMode == 0u) {
+                // Active resource pack provides pre-colored leaves (e.g. Autumn Forest crimson/amber/gold)!
+                ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pr * varScale), 16, 248) & ~7);
+                ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pg * varScale), 16, 248) & ~7);
+                ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(pb * varScale), 16, 248) & ~7);
+                return;
+            }
+            const float avgGray = (static_cast<float>(pr) + static_cast<float>(pg) + static_cast<float>(pb)) * (1.0f / (3.0f * 255.0f));
+            texLuma = std::clamp(avgGray, 0.42f, 0.78f);
         }
+    }
+    // Spruce & birch use Minecraft's fixed species colormaps (never generic bright biome foliageRgb24!)
+    if (isSpruce) {
+        const float mul = texLuma * varScale;
+        ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(97.0f * mul),  16, 248) & ~7);
+        ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(153.0f * mul), 16, 248) & ~7);
+        ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(97.0f * mul),  16, 248) & ~7);
+        return;
+    }
+    if (isBirch) {
+        const float mul = texLuma * varScale;
+        ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(128.0f * mul), 16, 248) & ~7);
+        ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(167.0f * mul), 16, 248) & ~7);
+        ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(85.0f * mul),  16, 248) & ~7);
+        return;
     }
     if (hostApiV2->QueryBiomeVisualById != nullptr) {
         BedrockHostBiomeVisualV2 bv{};
         if (hostApiV2->QueryBiomeVisualById(biomeId, &bv) != 0 && bv.foliageRgb24 != 0u) {
-            const uint8_t fr = static_cast<uint8_t>((bv.foliageRgb24 >> 16u) & 0xFFu);
-            const uint8_t fg = static_cast<uint8_t>((bv.foliageRgb24 >> 8u)  & 0xFFu);
-            const uint8_t fb = static_cast<uint8_t>( bv.foliageRgb24         & 0xFFu);
-            ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fr * varScale), 16, 248) & ~7);
-            ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fg * varScale), 16, 248) & ~7);
-            ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fb * varScale), 16, 248) & ~7);
+            const float fr = static_cast<float>((bv.foliageRgb24 >> 16u) & 0xFFu);
+            const float fg = static_cast<float>((bv.foliageRgb24 >> 8u)  & 0xFFu);
+            const float fb = static_cast<float>( bv.foliageRgb24         & 0xFFu);
+            const float mul = texLuma * varScale * (isDark ? 0.82f : 1.0f);
+            ioR = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fr * mul), 16, 248) & ~7);
+            ioG = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fg * mul), 16, 248) & ~7);
+            ioB = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(fb * mul), 16, 248) & ~7);
         }
     }
 }
@@ -701,8 +730,16 @@ void ExpandCoarseSamplesTo64x64(
                 const float y1  = y01 + (y11 - y01) * tx;
                 const int16_t interpY = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(y0 + (y1 - y0) * tz)), kWorldMinY, 384));
                 dst.surfaceY = interpY;
-                if (interpY < dst.seaLevel) dst.flags |= BEDROCK_SAMPLE_FLAG_UNDERWATER;
-                else                        dst.flags &= ~BEDROCK_SAMPLE_FLAG_UNDERWATER;
+                if (interpY < dst.seaLevel) {
+                    if ((dst.flags & BEDROCK_SAMPLE_FLAG_UNDERWATER) == 0u) {
+                        // Never carry dry green grass rgb24 onto an interpolated shallow-water column!
+                        dst.rgb24        = 0x2B5EA8u;
+                        dst.surfaceClass = BEDROCK_SURFACE_WATER;
+                    }
+                    dst.flags |= BEDROCK_SAMPLE_FLAG_UNDERWATER;
+                } else {
+                    dst.flags &= ~BEDROCK_SAMPLE_FLAG_UNDERWATER;
+                }
             }
             out64[z * kSectionGridDim + x] = dst;
         }
@@ -2142,7 +2179,8 @@ void LodManager::LivePatchLoop() {
                                     (sp.meta7 & kSpanMetaPayloadMask) |
                                     ((blkL > 0u && isCool) ? kSpanMetaCoolLight : 0u)
                                 );
-                                const uint8_t skyL = sawWater ? 6u : ((si == beg) ? 15u : 10u);
+                                // Open-air floating sky builds (sBot > 64: airship hulls/gondolas) receive 360-deg lateral sky light!
+                                const uint8_t skyL = sawWater ? 6u : ((si == beg) ? 15u : ((sBot > 64) ? 13u : 10u));
                                 outSec.spans.push_back(ColumnSpan::Make(sTop, sH, skyL, blkL, sFlags, r, g, b, sMeta));
                             }
                             if (!wroteAny || sTop > topY) topY = sTop;

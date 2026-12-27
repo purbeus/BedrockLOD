@@ -100,13 +100,13 @@ uint32_t SubtractNeighborIntervals(
     const uint32_t end = sec.colOffsets[col + 1u];
 
     // Inside partially captured Realms DL0 sections, an empty neighbor column is an uncaptured chunk,
-    // NOT a 130-block abyss: cap grounded foundation skirts cleanly instead of exposing -64 cutaway walls!
+    // NOT a 130-block abyss: NEVER emit vertical water walls into void, and cap grounded solid skirts cleanly!
     int32_t effBot = yBot;
     if (beg >= end) {
         if (isWater) {
-            effBot = std::max(yBot, yTop - 2);
+            return 0u;
         } else if (yBot <= kWorldMinY + 8) {
-            effBot = std::max(yBot, yTop - 6);
+            effBot = std::max(yBot, yTop - 4);
         }
     }
 
@@ -310,10 +310,17 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                         }
                     }
                     if (!solidDirectlyBelow) {
+                        // Open-air floating undersides (yBot > 64: airship hulls, bridges) receive strong
+                        // sky/ground bounce from below in VibrantPT — avoid dark charcoal undersides!
+                        const bool isFloatingSky = (yBot > 64);
+                        const uint8_t underSky = isFloatingSky
+                            ? std::max<uint8_t>(sp.SkyLight(), 11u)
+                            : static_cast<uint8_t>(sp.SkyLight() / 2u);
+                        const uint8_t underAo  = isFloatingSky ? 224u : 185u;
                         out.opaqueQuads.push_back(PackQuad(
                             x, z, yBot, 1u, 1u, kFaceNegY,
-                            static_cast<uint8_t>(sp.SkyLight() / 2u), sp.BlockLight(), sp.Flags(), sp.Meta(),
-                            sp.R(), sp.G(), sp.B(), 180u
+                            underSky, sp.BlockLight(), sp.Flags(), sp.Meta(),
+                            sp.R(), sp.G(), sp.B(), underAo
                         ));
                     }
                 }
@@ -341,9 +348,13 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
 
                     if (nx < 0 || nx >= static_cast<int>(kSectionGridDim) ||
                         nz < 0 || nz >= static_cast<int>(kSectionGridDim)) {
-                        // Section border: extend seam-sealing skirt to kWorldMinY IF AND ONLY IF grounded foundation!
-                        // NEVER extend floating airships, bridges, or tree canopies downward at section borders.
-                        const int32_t borderBot = isGroundedFoundation ? kWorldMinY : yBot;
+                        // Never emit vertical water walls along flat sea-level section borders (eliminates ocean strip artifacts!)
+                        if (isWater && yTop <= 63) continue;
+                        // Section border: extend bounded seam-sealing skirt for grounded foundations only (never -64 abyss walls
+                        // on partial Realms borders, and never extrude floating airships/bridges/canopies downward!).
+                        const int32_t borderBot = isWater
+                            ? std::max(yBot, yTop - 1)
+                            : (isGroundedFoundation ? std::max(kWorldMinY, yTop - 16) : yBot);
                         bucket.push_back(SideQuadEntry{
                             slice, along,
                             static_cast<int16_t>(borderBot), static_cast<int16_t>(yTop),
