@@ -269,9 +269,13 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                     const bool pickB = (wA && !wB) || (!wA && !wB && ((!topOfShell && botOfFloat) || (!topOfShell && !botOfFloat && b.Height() > a.Height())));
                     const ColumnSpan keep = pickB ? b : a;
                     const uint32_t mergedH = static_cast<uint32_t>(std::clamp(a.YTopWorld() - b.YBottomWorld() + 1, 1, 1023));
+                    const bool bothEmit = ((a.Flags() & b.Flags() & kSpanFlagEmissive) != 0u);
+                    const uint8_t mergedFlags = (mergedH > 6u && !bothEmit)
+                        ? static_cast<uint8_t>(keep.Flags() & ~kSpanFlagEmissive)
+                        : keep.Flags();
                     colSpans[bestIdx] = ColumnSpan::Make(
                         a.YTopWorld(), mergedH, std::max(a.SkyLight(), b.SkyLight()),
-                        std::max(a.BlockLight(), b.BlockLight()), keep.Flags(),
+                        std::max(a.BlockLight(), b.BlockLight()), mergedFlags,
                         keep.R(), keep.G(), keep.B(), keep.Meta()
                     );
                     colSpans.erase(colSpans.begin() + static_cast<ptrdiff_t>(bestIdx + 1u));
@@ -289,9 +293,13 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                     const ColumnSpan a = colSpans[bestGapIdx];
                     const ColumnSpan b = colSpans[bestGapIdx + 1u];
                     const uint32_t mergedH = static_cast<uint32_t>(std::clamp(a.YTopWorld() - b.YBottomWorld() + 1, 1, 1023));
+                    const bool bothEmitG = ((a.Flags() & b.Flags() & kSpanFlagEmissive) != 0u);
+                    const uint8_t gapFlags = (mergedH > 6u && !bothEmitG)
+                        ? static_cast<uint8_t>(a.Flags() & ~kSpanFlagEmissive)
+                        : a.Flags();
                     colSpans[bestGapIdx] = ColumnSpan::Make(
                         a.YTopWorld(), mergedH, std::max(a.SkyLight(), b.SkyLight()),
-                        std::max(a.BlockLight(), b.BlockLight()), a.Flags(),
+                        std::max(a.BlockLight(), b.BlockLight()), gapFlags,
                         a.R(), a.G(), a.B(), a.Meta()
                     );
                     colSpans.erase(colSpans.begin() + static_cast<ptrdiff_t>(bestGapIdx + 1u));
@@ -796,10 +804,15 @@ void ColumnBuilder::Downsample2x2(
                 const uint8_t avgBlk = static_cast<uint8_t>(std::min<uint32_t>(blkSum / 4u, 15u));
 
                 // Preserve directEmissive ONLY when >= 2 children on DL1 or >= 3 children on DL2+ are direct emitters
-                // (decays 1-block torches/lanterns smoothly 15 -> 3 -> 0 while keeping large lava seas bright out to 4km!)
-                const bool keepDirectEmit = (parentDetailLevel == 1u)
-                    ? (cl.directEmitCount >= 2u)
-                    : (cl.directEmitCount >= 3u);
+                // AND the resulting span is a genuine thin/lava emitter (never a 100-block grounded stone mountain!)
+                const uint32_t outH = static_cast<uint32_t>(std::clamp(cl.outYTop - cl.outYBot + 1, 1, 1024));
+                const bool isFieryOut = (outR >= 175u && outR > static_cast<uint32_t>(outB) * 2u);
+                const bool emitGeometryOk = isFieryOut || (!cl.isGrounded && outH <= 10u);
+                const bool keepDirectEmit = emitGeometryOk && (
+                    (parentDetailLevel == 1u)
+                        ? (cl.directEmitCount >= 2u && avgBlk >= 8u)
+                        : (cl.directEmitCount >= 3u && avgBlk >= 12u)
+                );
                 const uint8_t outFlags = static_cast<uint8_t>(
                     (cl.flags & ~kSpanFlagEmissive) |
                     (keepDirectEmit ? kSpanFlagEmissive : 0u)
@@ -815,7 +828,6 @@ void ColumnBuilder::Downsample2x2(
                     ((avgBlk > 0u && cl.coolLight) ? kSpanMetaCoolLight : 0u) |
                     (cl.netherCeiling ? kSpanMetaNetherCeiling : 0u)
                 );
-                const uint32_t outH = static_cast<uint32_t>(std::clamp(cl.outYTop - cl.outYBot + 1, 1, 1024));
                 outParent.spans.push_back(ColumnSpan::Make(
                     cl.outYTop, outH, cl.skyMax, avgBlk, outFlags, outR, outG, outB, outMeta
                 ));

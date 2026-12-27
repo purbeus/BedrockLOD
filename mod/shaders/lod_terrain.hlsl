@@ -497,29 +497,32 @@ PSOut PSLodTerrain(VSOut i) {
 
         float3 moonDir    = (sunEl < 0.0 && L.y > 0.05) ? L : normalize(float3(-L.x, max(-L.y, 0.18), -L.z));
         float  moonNdotL  = max(dot(N, moonDir), 0.0);
-        // Match VibrantPT live phase-scaled moonlight + Complementary Shadow Tinting (indirect_spec.hlsl) + Foliage SSS!
-        float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.014, 0.020, 0.032));
+        // Match VibrantPT live phase-scaled moonlight + neutral night ambient floor (indirect_spec.hlsl:175-218 parity)
+        // Native VibrantPT applies moonlight & baseAmb without the 0.37x daytime scale, keeping unlit night grass emerald-teal!
+        float  nightComp  = isInterop ? rcp(max(scale, 0.20)) : 1.0;
+        float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.022, 0.032, 0.048));
         float  folSss     = isFoliage ? (max(-dot(N, L), 0.0) * 0.24 * effSunVis * dayFactor) : 0.0;
         float  sunGain    = isFoliage ? 0.96 : 1.12;
         float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim + folSss) * effSunVis * sunGain * dayFactor);
-        float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * nightFactor * 0.90);
+        float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * faceShade * ao * nightFactor * 0.72 * nightComp);
 
-        // 1.2 Complementary Shadow Tinting (exact VibrantPT indirect_spec.hlsl formula steering dark sides of trees & cliffs cool blue!)
+        // 1.2 Complementary Shadow Tinting (daytime cool blue shadow bounce; gated at night so grass stays rich emerald, not navy!)
         float  sPeak      = max(sunRad.r, max(sunRad.g, sunRad.b));
         float3 sNorm      = (sPeak > 1e-4) ? (sunRad * rcp(sPeak)) : float3(1.0, 0.95, 0.85);
         float3 compT      = clamp(float3(1.22, 1.16, 1.28) - sNorm * float3(0.50, 0.24, 0.12), 0.62, 1.38);
-        compT             = lerp(float3(0.80, 0.90, 1.22), compT, dayFactor);
         float3 blueShad   = isDither ? (compT * float3(0.76, 0.92, 1.28)) : (compT * float3(0.86, 0.95, 1.16));
-        float  shadTintW  = inShadW * (isFoliage ? 0.82 : 0.64) * (1.0 - 0.45 * rain);
-        // Deeper shadow ambient on foliage dark sides so final_post.hlsl Hue Shift + Split-Toning engage 1:1 with native trees!
-        float  ambGain    = lerp(0.18, isFoliage ? lerp(0.56, 0.36, inShadW) : lerp(0.60, 0.46, inShadW), dayFactor);
-        float3 ambient    = surfAlb * skyAmb * lerp(float3(1.0, 1.0, 1.0), blueShad, shadTintW) * (faceShade * ao * ambGain);
+        float  shadTintW  = inShadW * (isFoliage ? 0.82 : 0.64) * (1.0 - 0.45 * rain) * dayFactor;
+        // Deeper shadow ambient on daytime foliage dark sides + native-matched night hemisphere + neutral baseAmb floor
+        float  dayAmbGain = isFoliage ? lerp(0.56, 0.36, inShadW) : lerp(0.60, 0.46, inShadW);
+        float3 dayAmb     = surfAlb * skyAmb * lerp(float3(1.0, 1.0, 1.0), blueShad, shadTintW) * (faceShade * ao * dayAmbGain * dayFactor);
+        float3 nightHemi  = (float3(0.0052, 0.0102, 0.0175) * (0.30 + 0.70 * skyL) + float3(0.0042, 0.0056, 0.0064)) * (1.0 - 0.32 * rain);
+        float3 nightAmb   = surfAlb * nightHemi * (faceShade * ao * (isFoliage ? 0.78 : 1.00) * nightFactor * nightComp);
         // Chromatic shadow terminator enrichment at the light-shadow boundary (matches composite.hlsl g_ArtColorA.z!)
         if (!isFoliage && dayFactor > 0.05) {
             float termW = smoothstep(0.0, 0.26, ndotl) * (1.0 - smoothstep(0.14, 0.42, ndotl)) * effSunVis * dayFactor;
             directSun  *= lerp(float3(1.0, 1.0, 1.0), float3(1.08, 0.98, 0.90), termW * 0.45);
         }
-        outRgb = (directSun + directMoon + ambient + sunRad * (snowGlint * effSunVis * dayFactor)) * scale;
+        outRgb = (directSun + directMoon + dayAmb + nightAmb + sunRad * (snowGlint * effSunVis * dayFactor)) * scale;
 
         if (isWater) {
             // Non-periodic quintic gradient-noise wave normals with Nyquist pixel-footprint damping
@@ -646,14 +649,15 @@ PSOut PSLodTerrain(VSOut i) {
     const float headroom  = glowBoost ? lerp(1.55, 1.05, dayFactor) : 1.0;
     const float todWeight = (dimId == 0u) ? lerp(1.0, 0.25, dayFactor) : 1.0;
     if (isEmissive || blkL > 0.01) {
-        const float3 emitTint = isCoolEmit ? float3(0.45, 0.88, 1.00) : float3(1.00, 0.68, 0.28);
+        const float3 emitTint = isCoolEmit ? float3(0.45, 0.88, 1.00) : float3(1.00, 0.74, 0.30);
         if (isEmissive) {
-            float3 directCol = lerp(surfAlb, emitTint, 0.45);
+            float3 directCol = lerp(surfAlb, emitTint, 0.62);
             float  directMul = (dimId == 0u) ? lerp(2.25, 1.55, dayFactor) : 2.20;
             outRgb += directCol * (directMul * headroom * scale);
         } else {
-            // Albedo-lit 2.5D BFS warm/cool light pools: calibrated to match native night torchlight (zero fullbright night LODs!)
-            float3 litPool = surfAlb * emitTint * (pow(blkL, 2.20) * 0.34) * (todWeight * scale);
+            // Albedo-lit 2.5D BFS warm/cool light pools: calibrated to match native night torchlight pools on grass & roads!
+            float3 poolAlbedo = max(surfAlb, float3(0.05, 0.05, 0.04));
+            float3 litPool    = poolAlbedo * emitTint * (pow(blkL, 1.85) * 1.35) * (todWeight * scale);
             outRgb += litPool;
         }
     }
@@ -674,13 +678,13 @@ PSOut PSLodTerrain(VSOut i) {
             }
             if (townHit > 0.01) {
                 float distW = smoothstep(190.0, 320.0, dist) * (1.0 - smoothstep(1400.0, 2400.0, dist));
-                outRgb += surfAlb * float3(1.00, 0.72, 0.36) * (townHit * nightFactor * distW * 0.14 * scale);
+                outRgb += surfAlb * float3(1.00, 0.74, 0.34) * (townHit * nightFactor * distW * 0.22 * scale);
             }
         }
     }
 
-    // Pack per-pixel material tag in alpha (0.5=water -> skip Bayer crush, 1.5=direct emissive -> retain bloom, 1.0=solid)
-    float alphaTag = isEmissive ? 1.5 : (isWater ? 0.5 : 1.0);
+    // Pack per-pixel material tag in alpha (0.5=water, 1.0=solid, 1.15=blocklit pool -> guard split-toning, 1.5=direct emissive -> retain bloom & exempt split-toning)
+    float alphaTag = isEmissive ? 1.5 : (isWater ? 0.5 : ((blkL > 0.14) ? 1.15 : 1.0));
     o.color = float4(max(outRgb, 0.0), alphaTag);
     return o;
 }

@@ -1330,8 +1330,13 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     //   DL5 (2048m): [0 .. maxR] (when maxR > 2048m)
     const bool   lowVram     = mLowVramTier.load(std::memory_order_relaxed);
     const float  maxR        = std::clamp(targetLodBlocks, 256.0f, lowVram ? 4096.0f : 8192.0f);
+    // Taper DL0 annulus width as nativeBlocks grows (e.g. 26+ RD) so total DL0 area stays safely inside
+    // LodGpuArena with zero DL1/DL2 eviction thrash when changing render distance mid-session!
+    const float  dl0Width    = lowVram
+        ? std::clamp(192.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.35f, 128.0f, 192.0f)
+        : std::clamp(320.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.55f, 160.0f, 320.0f);
     const float  dl0Inner    = std::max(0.0f, nativeBlocks - 144.0f);
-    const float  dl0Outer    = std::min(maxR, nativeBlocks + (lowVram ? 192.0f : 320.0f));
+    const float  dl0Outer    = std::min(maxR, nativeBlocks + dl0Width);
     const float  dl1Outer    = std::min(maxR, std::max(768.0f,  dl0Outer + 256.0f));
     const float  dl2Outer    = std::min(maxR, std::max(1536.0f, dl1Outer + 512.0f));
     const float  dl3Outer    = std::min(maxR, std::max(2560.0f, dl2Outer + 1024.0f));

@@ -1072,7 +1072,10 @@ bool HorizonRenderer::RecordLodPasses(
     // Match RebuildDesiredRingSetLocked ring outer boundaries so DL4..DL5 coarse skyline tiles inside
     // dl3Outer ONLY draw as fallbacks when a specific DL0..DL3 tile is actually missing (NEVER over resident DL0..DL3!)
     const float maxR_draw  = std::clamp(targetLodBlocks, 256.0f, isLowTier ? 4096.0f : 8192.0f);
-    const float dl0OutDraw = std::min(maxR_draw, nativeBlocks + (isLowTier ? 192.0f : 320.0f));
+    const float dl0WDraw   = isLowTier
+        ? std::clamp(192.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.35f, 128.0f, 192.0f)
+        : std::clamp(320.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.55f, 160.0f, 320.0f);
+    const float dl0OutDraw = std::min(maxR_draw, nativeBlocks + dl0WDraw);
     const float dl1OutDraw = std::min(maxR_draw, std::max(768.0f,  dl0OutDraw + 256.0f));
     const float dl2OutDraw = std::min(maxR_draw, std::max(1536.0f, dl1OutDraw + 512.0f));
     const float dl3OutDraw = std::min(maxR_draw, std::max(2560.0f, dl2OutDraw + 1024.0f));

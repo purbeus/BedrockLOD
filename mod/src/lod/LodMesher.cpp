@@ -260,6 +260,22 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                 const bool isWater  = (sp.Flags() & kSpanFlagWater) != 0u;
                 const int32_t yTop  = sp.YTopWorld();
                 const int32_t yBot  = sp.YBottomWorld();
+                const int32_t spH   = yTop - yBot + 1;
+                // Sanitize legacy/merged coarse emissive flags: never let thick grounded stone mountains
+                // or low-blocklight DL1..DL5 spans turn into giant glowing billboards when fallback tiles draw!
+                uint8_t safeFlags = sp.Flags();
+                if ((safeFlags & kSpanFlagEmissive) != 0u && detailLevel >= 1u) {
+                    const bool isFieryLava = (sp.R() >= 175u && sp.R() > static_cast<uint32_t>(sp.B()) * 2u);
+                    const bool isThickGround = (yBot <= kWorldMinY + 8) || (spH > 10);
+                    const bool isCoarseWeak  = (detailLevel >= 2u) && (sp.BlockLight() < 12u);
+                    if (!isFieryLava && (isThickGround || isCoarseWeak)) {
+                        safeFlags = static_cast<uint8_t>(safeFlags & ~kSpanFlagEmissive);
+                    }
+                }
+                const uint8_t sideFlags = ((safeFlags & kSpanFlagEmissive) != 0u && detailLevel >= 1u &&
+                                           spH > 8 && !(sp.R() >= 175u && sp.R() > static_cast<uint32_t>(sp.B()) * 2u))
+                    ? static_cast<uint8_t>(safeFlags & ~kSpanFlagEmissive)
+                    : safeFlags;
 
                 // On coarse distant rings (DL3..DL5), skip buried subsurface solid spans beneath topmost solid surface.
                 // On DL0..DL2, ALWAYS preserve all non-buried solid & water spans so ground & lakes beneath
@@ -270,7 +286,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
 
                 if (isWater && !placedTopWater) {
                     placedTopWater = true;
-                    watGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 255u };
+                    watGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), safeFlags, sp.Meta(), 255u };
                     if (out.topColorMap[col] == 0u) {
                         out.topColorMap[col] = static_cast<uint32_t>(sp.R()) |
                                                (static_cast<uint32_t>(sp.G()) << 8u) |
@@ -279,10 +295,10 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                     }
                 } else if (!isWater && !placedTopSolid) {
                     placedTopSolid = true;
-                    topGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), macroAo };
+                    topGrid[col] = TopCell{ true, yTop, sp.R(), sp.G(), sp.B(), sp.SkyLight(), sp.BlockLight(), safeFlags, sp.Meta(), macroAo };
                     if (out.topColorMap[col] == 0u && (sp.Meta() & kSpanMetaNetherCeiling) == 0u) {
-                        const uint32_t aHint = ((sp.Flags() & kSpanFlagEmissive) != 0u) ? 0xC0u
-                                             : (((sp.Flags() & kSpanFlagFoliage) != 0u) ? 0x80u : 0x40u);
+                        const uint32_t aHint = ((safeFlags & kSpanFlagEmissive) != 0u) ? 0xC0u
+                                             : (((safeFlags & kSpanFlagFoliage) != 0u) ? 0x80u : 0x40u);
                         out.topColorMap[col] = static_cast<uint32_t>(sp.R()) |
                                                (static_cast<uint32_t>(sp.G()) << 8u) |
                                                (static_cast<uint32_t>(sp.B()) << 16u) |
@@ -292,7 +308,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                     // Secondary ground/water/deck beneath an overhang, airship, bridge, or giant tree canopy
                     auto& dst = isWater ? out.waterQuads : out.opaqueQuads;
                     dst.push_back(PackQuad(x, z, yTop + 1, 1u, 1u, kFacePosY,
-                                           sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(),
+                                           sp.SkyLight(), sp.BlockLight(), safeFlags, sp.Meta(),
                                            sp.R(), sp.G(), sp.B(), macroAo));
                 }
 
@@ -319,7 +335,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                         const uint8_t underAo  = isFloatingSky ? 224u : 185u;
                         out.opaqueQuads.push_back(PackQuad(
                             x, z, yBot, 1u, 1u, kFaceNegY,
-                            underSky, sp.BlockLight(), sp.Flags(), sp.Meta(),
+                            underSky, sp.BlockLight(), safeFlags, sp.Meta(),
                             sp.R(), sp.G(), sp.B(), underAo
                         ));
                     }
@@ -359,7 +375,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                             slice, along,
                             static_cast<int16_t>(borderBot), static_cast<int16_t>(yTop),
                             sideR, sideG, sideB,
-                            sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 235u
+                            sp.SkyLight(), sp.BlockLight(), sideFlags, sp.Meta(), 235u
                         });
                     } else {
                         YInterval rem[8]{};
@@ -370,7 +386,7 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                                 slice, along,
                                 static_cast<int16_t>(rem[k].bot), static_cast<int16_t>(rem[k].top),
                                 sideR, sideG, sideB,
-                                sp.SkyLight(), sp.BlockLight(), sp.Flags(), sp.Meta(), 235u
+                                sp.SkyLight(), sp.BlockLight(), sideFlags, sp.Meta(), 235u
                             });
                         }
                     }

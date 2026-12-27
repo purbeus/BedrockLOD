@@ -185,15 +185,19 @@ uint64_t LodGpuArena::FreeByteCount() const noexcept {
 
 void LodGpuArena::PruneUndesiredSections(uint64_t frameIndex, const ArenaEvictContext& ctx) noexcept {
     if (!mInitialized || ctx.desiredSet == nullptr || mSlices.empty()) return;
-    const uint64_t lowWater = (mArenaBytes * 15ull) / 100ull; // Keep >= 15% free headroom
-    if (FreeByteCount() >= lowWater) return;
+    const uint64_t lowWater = (mArenaBytes * 25ull) / 100ull; // Keep >= 25% free headroom
+    const bool underPressure = (FreeByteCount() < lowWater);
+    const size_t maxEvict = underPressure ? 64u : 24u;
 
     std::vector<lod::SectionKey> toEvict;
-    toEvict.reserve(32u);
+    toEvict.reserve(maxEvict);
     for (const auto& [k, sl] : mSlices) {
         if (ctx.desiredSet->find(k) == ctx.desiredSet->end()) {
-            toEvict.push_back(k);
-            if (toEvict.size() >= 32u) break;
+            // Reclaim stale/undesired slices promptly (e.g. old inner DL0 ring after render distance increase!)
+            if (underPressure || (sl.lastUsedFrame + kRingSlots < frameIndex)) {
+                toEvict.push_back(k);
+                if (toEvict.size() >= maxEvict) break;
+            }
         }
     }
     for (const auto& k : toEvict) {
