@@ -49,6 +49,8 @@ struct LodTelemetry {
     uint32_t dxgiLocalBudgetMb     = 0u;
     uint32_t activeQuads           = 0u;
     uint32_t renderedSections      = 0u;
+    uint32_t totalCandidateSections = 0u;
+    uint32_t culledSections        = 0u;
     uint32_t cachedSections        = 0u;
     uint32_t cachedGenSections     = 0u;
     uint32_t dbQueueDepth          = 0u;
@@ -58,6 +60,7 @@ struct LodTelemetry {
     float    detectedNativeChunks  = 16.0f;
     float    targetLodChunks       = 256.0f;
     double   rasterMs              = 0.0;
+    double   gpuTotalMs            = 0.0;
     double   shadowMs              = 0.0;
     double   compMs                = 0.0;
     double   cpuSubmitMs           = 0.0;

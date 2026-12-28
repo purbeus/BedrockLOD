@@ -20,6 +20,8 @@ struct SectionGpuSlice {
     uint32_t   byteSize    = 0u;
     int32_t    originX     = 0;
     int32_t    originZ     = 0;
+    int16_t    minY        = -64;
+    int16_t    maxY        = 320;
     uint32_t   blockStep   = 1u;
     uint64_t   lastUsedFrame = 0ull;
 };

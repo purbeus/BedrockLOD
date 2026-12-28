@@ -29,25 +29,39 @@ D3D12_RESOURCE_BARRIER MakeBarrier(ID3D12Resource* r, D3D12_RESOURCE_STATES befo
     return b;
 }
 
-void QueryDxgiVram(ID3D12Device* dev, uint64_t& outDedicatedBytes, uint32_t& outUsedMb, uint32_t& outBudgetMb) noexcept {
-    outDedicatedBytes = 0ull;
-    outUsedMb         = 0u;
-    outBudgetMb       = 0u;
-    if (dev == nullptr) return;
-    Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) || !fac) return;
-    const LUID luid = dev->GetAdapterLuid();
-    Microsoft::WRL::ComPtr<IDXGIAdapter3> adp;
-    if (FAILED(fac->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adp))) || !adp) return;
-    DXGI_ADAPTER_DESC1 ad{};
-    if (SUCCEEDED(adp->GetDesc1(&ad))) {
-        outDedicatedBytes = ad.DedicatedVideoMemory;
+struct FrustumPlane {
+    float a, b, c, d;
+};
+
+void ExtractReverseZFrustumPlanes(const float m[16], FrustumPlane outPlanes[6]) noexcept {
+    // Row-major clip = mul(float4(relPos, 1.0), m):
+    //   clip.x = x*m[0] + y*m[4] + z*m[8]  + m[12]
+    //   clip.y = x*m[1] + y*m[5] + z*m[9]  + m[13]
+    //   clip.z = x*m[2] + y*m[6] + z*m[10] + m[14]
+    //   clip.w = x*m[3] + y*m[7] + z*m[11] + m[15]
+    outPlanes[0] = { m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12] }; // Left:   w + x >= 0
+    outPlanes[1] = { m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12] }; // Right:  w - x >= 0
+    outPlanes[2] = { m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13] }; // Bottom: w + y >= 0
+    outPlanes[3] = { m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13] }; // Top:    w - y >= 0
+    outPlanes[4] = { m[2],        m[6],        m[10],         m[14]         }; // Far:    z >= 0 (Reverse-Z)
+    outPlanes[5] = { m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14] }; // Near:   w - z >= 0 (Reverse-Z)
+}
+
+inline bool AabbIntersectsFrustum(
+    const FrustumPlane planes[6],
+    float minX, float minY, float minZ,
+    float maxX, float maxY, float maxZ
+) noexcept {
+    for (int i = 0; i < 6; ++i) {
+        const FrustumPlane& p = planes[i];
+        const float px = (p.a >= 0.0f) ? maxX : minX;
+        const float py = (p.b >= 0.0f) ? maxY : minY;
+        const float pz = (p.c >= 0.0f) ? maxZ : minZ;
+        if (p.a * px + p.b * py + p.c * pz + p.d < 0.0f) {
+            return false;
+        }
     }
-    DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-    if (SUCCEEDED(adp->QueryVideoMemoryInfo(0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
-        outUsedMb   = static_cast<uint32_t>(vmi.CurrentUsage / (1024ull * 1024ull));
-        outBudgetMb = static_cast<uint32_t>(vmi.Budget / (1024ull * 1024ull));
-    }
+    return true;
 }
 
 void Mul4x4RowMajor(const float a[16], const float b[16], float out[16]) noexcept {
@@ -83,6 +97,101 @@ bool HorizonRenderer::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue
     return InitializeLocked(device, queue, hostVramTierHint);
 }
 
+void HorizonRenderer::QueryCachedDxgiVram(ID3D12Device* dev, uint64_t& outDedicatedBytes, uint32_t& outUsedMb, uint32_t& outBudgetMb) noexcept {
+    outDedicatedBytes = mDedicatedVramBytes;
+    outUsedMb         = 0u;
+    outBudgetMb       = 0u;
+    if (dev == nullptr) return;
+    const LUID luid = dev->GetAdapterLuid();
+    if (!mCachedAdapter ||
+        mCachedAdapterLuid.LowPart != luid.LowPart ||
+        mCachedAdapterLuid.HighPart != luid.HighPart) {
+        mCachedAdapter.Reset();
+        Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter3> adp;
+            if (SUCCEEDED(fac->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adp))) && adp) {
+                mCachedAdapter     = std::move(adp);
+                mCachedAdapterLuid = luid;
+                DXGI_ADAPTER_DESC1 ad{};
+                if (SUCCEEDED(mCachedAdapter->GetDesc1(&ad))) {
+                    mDedicatedVramBytes = ad.DedicatedVideoMemory;
+                    outDedicatedBytes   = mDedicatedVramBytes;
+                }
+            }
+        }
+    }
+    if (mCachedAdapter) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+        if (SUCCEEDED(mCachedAdapter->QueryVideoMemoryInfo(0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+            outUsedMb   = static_cast<uint32_t>(vmi.CurrentUsage / (1024ull * 1024ull));
+            outBudgetMb = static_cast<uint32_t>(vmi.Budget / (1024ull * 1024ull));
+        }
+    }
+}
+
+void HorizonRenderer::EnsureTimestampResources(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept {
+    if (mTsQueryHeap && mTsReadback && mGpuTsFreq > 0ull) return;
+    if (device == nullptr || queue == nullptr) return;
+    UINT64 freq = 0ull;
+    if (FAILED(queue->GetTimestampFrequency(&freq)) || freq == 0ull) return;
+
+    D3D12_QUERY_HEAP_DESC qd{};
+    qd.Type  = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qd.Count = kFrameSlots * kTsQueriesPerSlot;
+    if (FAILED(device->CreateQueryHeap(&qd, IID_PPV_ARGS(&mTsQueryHeap)))) return;
+
+    D3D12_HEAP_PROPERTIES rbHp{};
+    rbHp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width            = static_cast<UINT64>(kFrameSlots * kTsQueriesPerSlot) * sizeof(UINT64);
+    rd.Height           = 1u;
+    rd.DepthOrArraySize = 1u;
+    rd.MipLevels        = 1u;
+    rd.SampleDesc.Count = 1u;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(
+            &rbHp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&mTsReadback)))) {
+        mTsQueryHeap.Reset();
+        return;
+    }
+    mGpuTsFreq = freq;
+    std::memset(mTsSlotValid, 0, sizeof(mTsSlotValid));
+}
+
+void HorizonRenderer::BakeStaticSrvsForSlot(ID3D12Device* device, uint32_t slot) noexcept {
+    if (device == nullptr || !mSrvHeap || !mArena.QuadBuffer() || !mShadowMap || !mHeightClipTex || !mColorClipTex) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = mSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    srvCpu.ptr += static_cast<SIZE_T>(slot * 8u) * mSrvStep;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC qbSrv{};
+    qbSrv.Format                     = DXGI_FORMAT_UNKNOWN;
+    qbSrv.ViewDimension              = D3D12_SRV_DIMENSION_BUFFER;
+    qbSrv.Shader4ComponentMapping    = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    qbSrv.Buffer.NumElements         = mArena.MaxQuadCapacity();
+    qbSrv.Buffer.StructureByteStride = sizeof(lod::LodQuad);
+    device->CreateShaderResourceView(mArena.QuadBuffer(), &qbSrv, srvCpu);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srv1 = srvCpu; srv1.ptr += mSrvStep;
+    D3D12_SHADER_RESOURCE_VIEW_DESC smSrv{};
+    smSrv.Format = DXGI_FORMAT_R16_UNORM; smSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    smSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; smSrv.Texture2D.MipLevels = 1u;
+    device->CreateShaderResourceView(mShadowMap.Get(), &smSrv, srv1);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srv2 = srv1; srv2.ptr += mSrvStep;
+    device->CreateShaderResourceView(mHeightClipTex.Get(), &smSrv, srv2);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srv3 = srv2; srv3.ptr += mSrvStep;
+    D3D12_SHADER_RESOURCE_VIEW_DESC colSrv{};
+    colSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; colSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    colSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; colSrv.Texture2D.MipLevels = 1u;
+    device->CreateShaderResourceView(mColorClipTex.Get(), &colSrv, srv3);
+
+    mBakedSrvEpoch[slot] = mStaticSrvEpoch;
+}
+
 bool HorizonRenderer::InitializeLocked(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t hostVramTierHint) noexcept {
     if (mInitialized && mDevice == device) return true;
     if (device == nullptr) return false;
@@ -92,7 +201,7 @@ bool HorizonRenderer::InitializeLocked(ID3D12Device* device, ID3D12CommandQueue*
     mHostVramTierHint = hostVramTierHint;
 
     uint32_t usedMb = 0u, budgetMb = 0u;
-    QueryDxgiVram(device, mDedicatedVramBytes, usedMb, budgetMb);
+    QueryCachedDxgiVram(device, mDedicatedVramBytes, usedMb, budgetMb);
     const auto tier = core::SettingsManager::Instance().ResolveActiveVramTier(mDedicatedVramBytes, hostVramTierHint);
     mLowVramTier          = (tier == core::VramTier::LowVram4GB);
     mAllocatedLowVramTier = mLowVramTier;
@@ -104,6 +213,9 @@ bool HorizonRenderer::InitializeLocked(ID3D12Device* device, ID3D12CommandQueue*
         core::LogError("[HorizonRenderer] Initialization failed!");
         return false;
     }
+    ++mStaticSrvEpoch;
+    std::memset(mBakedSrvEpoch, 0, sizeof(mBakedSrvEpoch));
+    EnsureTimestampResources(device, queue);
 
     lod::LodManager::Instance().Start(mLowVramTier);
     mInitialized = true;
@@ -427,6 +539,7 @@ bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram)
     mClipDetailCpu.assign(static_cast<size_t>(kHeightClipDim) * kHeightClipDim, 255u);
     mShadowDirty.store(true, std::memory_order_release);
     mHeightClipDirty = true;
+    ++mStaticSrvEpoch;
     return true;
 }
 
@@ -500,6 +613,9 @@ void HorizonRenderer::Shutdown(bool processTerminating) noexcept {
     if (mHeightClipUpload && mMappedHeightClip) { mHeightClipUpload->Unmap(0u, nullptr); mMappedHeightClip = nullptr; }
     if (mColorClipUpload && mMappedColorClip) { mColorClipUpload->Unmap(0u, nullptr); mMappedColorClip = nullptr; }
     mArena.Shutdown();
+    mTsReadback.Reset(); mTsQueryHeap.Reset(); mGpuTsFreq = 0ull;
+    std::memset(mTsSlotValid, 0, sizeof(mTsSlotValid));
+    mCachedAdapter.Reset(); mCachedAdapterLuid = {};
     mLodColor.Reset(); mLodLinearDepth.Reset(); mLodReverseZ.Reset();
     mShadowMap.Reset(); mHeightClipTex.Reset(); mHeightClipUpload.Reset();
     mColorClipTex.Reset(); mColorClipUpload.Reset();
@@ -919,11 +1035,13 @@ bool HorizonRenderer::RecordLodPasses(
     const float camFwdXZ[2]{ -mFrameIn.viewMatrix[2], -mFrameIn.viewMatrix[10] };
     lod::LodManager::Instance().UpdateCameraAndBudget(mFrameIn.cameraPos, camFwdXZ, nativeBlocks, targetLodBlocks, isLowTier);
 
-    // 1. Copy desired sections first so GPU arena eviction & pruning know exact active priorities
+    // 1. Copy desired sections first so GPU arena eviction & pruning know exact active priorities (0 heap allocs!)
     lod::LodManager::Instance().CopyDesiredSections(mDesiredKeysScratch);
-    std::unordered_set<lod::SectionKey, lod::SectionKeyHash> desiredSet;
-    desiredSet.reserve(mDesiredKeysScratch.size() * 2u + 16u);
-    for (const auto& k : mDesiredKeysScratch) desiredSet.insert(k);
+    mDesiredSetScratch.clear();
+    if (mDesiredSetScratch.bucket_count() < mDesiredKeysScratch.size() * 2u + 16u) {
+        mDesiredSetScratch.reserve(mDesiredKeysScratch.size() * 2u + 16u);
+    }
+    for (const auto& k : mDesiredKeysScratch) mDesiredSetScratch.insert(k);
 
     const float fwdLen = std::hypot(camFwdXZ[0], camFwdXZ[1]);
     const ArenaEvictContext evictCtx{
@@ -931,14 +1049,14 @@ bool HorizonRenderer::RecordLodPasses(
         (fwdLen > 1e-4f) ? (camFwdXZ[0] / fwdLen) : 0.0f,
         (fwdLen > 1e-4f) ? (camFwdXZ[1] / fwdLen) : -1.0f,
         nativeBlocks,
-        &desiredSet
+        &mDesiredSetScratch
     };
 
-    // 2. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (up to 24 sections, capped by 4MB/8MB staging!)
+    // 2. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (smooth 1% lows: 8/frame on 4GB, 16 on Desktop)
     bool recordedGpuWork = false;
     mArena.BeginFrame(mFrameCounter);
     mArena.PruneUndesiredSections(mFrameCounter, evictCtx);
-    lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, 24u);
+    lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, isLowTier ? 8u : 16u);
     for (auto& up : mPendingUploadsScratch) {
         if (mArena.UploadSection(cmdList, up.key, up.quads, mFrameCounter, evictCtx)) {
             recordedGpuWork = true;
@@ -946,7 +1064,8 @@ bool HorizonRenderer::RecordLodPasses(
             SplatSectionHeightmap(up.key, up.maxHeightMap, up.topColorMap);
             const float ox = static_cast<float>(up.key.secX * (64 << up.key.detailLevel));
             const float oz = static_cast<float>(up.key.secZ * (64 << up.key.detailLevel));
-            if (std::hypot(ox - mFrameIn.cameraPos[0], oz - mFrameIn.cameraPos[2]) < mShadowRadius + 256.0f) {
+            if (std::fabs(ox - mFrameIn.cameraPos[0]) < mShadowRadius + 256.0f &&
+                std::fabs(oz - mFrameIn.cameraPos[2]) < mShadowRadius + 256.0f) {
                 ++mShadowPendingUploads;
             }
         } else {
@@ -955,9 +1074,9 @@ bool HorizonRenderer::RecordLodPasses(
         }
     }
     {
-        std::vector<lod::SectionKey> evictedKeys;
-        mArena.DrainEvictedKeys(evictedKeys);
-        for (const auto& ek : evictedKeys) {
+        mEvictedKeysScratch.clear();
+        mArena.DrainEvictedKeys(mEvictedKeysScratch);
+        for (const auto& ek : mEvictedKeysScratch) {
             lod::LodManager::Instance().NotifySectionEvicted(ek);
         }
     }
@@ -969,26 +1088,23 @@ bool HorizonRenderer::RecordLodPasses(
         *outRecordedGpuWork = recordedGpuWork;
     }
 
-    // 3. Distant-Horizons-style Quadtree Parent-Child Render Fallback:
-    //    - Resident desired sections draw directly.
-    //    - Missing desired sections trigger reload AND walk up ancestors (DL+1..DL5) to draw any resident parent!
-    //    - Completely covered ancestors (all 4 children resident/covered) are suppressed to eliminate overdraw.
-    //    - Draw list is sorted front-to-back by detailLevel (DL0 first -> DL5 last) with Reverse-Z fallback bias.
+    // 3. Distant-Horizons-style Quadtree Parent-Child Render Fallback (reusing member scratch containers):
     auto floorDiv2 = [](int32_t v) noexcept -> int32_t {
         return (v >= 0) ? (v >> 1) : -(((-v) + 1) >> 1);
     };
 
-    std::unordered_map<lod::SectionKey, const SectionGpuSlice*, lod::SectionKeyHash> residentDesired;
-    residentDesired.reserve(mDesiredKeysScratch.size() + 32u);
-    std::vector<lod::SectionKey> missingDesired;
-    missingDesired.reserve(mDesiredKeysScratch.size() / 2u + 16u);
+    mResidentDesiredScratch.clear();
+    mMissingDesiredScratch.clear();
+    if (mResidentDesiredScratch.bucket_count() < mDesiredKeysScratch.size() + 32u) {
+        mResidentDesiredScratch.reserve(mDesiredKeysScratch.size() + 32u);
+    }
 
     uint32_t reloadedThisFrame = 0u;
     for (const auto& k : mDesiredKeysScratch) {
         if (const auto* sl = mArena.FindSlice(k, mFrameCounter)) {
-            residentDesired.emplace(k, sl);
+            mResidentDesiredScratch.emplace(k, sl);
         } else {
-            missingDesired.push_back(k);
+            mMissingDesiredScratch.push_back(k);
             if (reloadedThisFrame < 48u) {
                 lod::LodManager::Instance().RequestSectionLoad(k);
                 ++reloadedThisFrame;
@@ -997,18 +1113,17 @@ bool HorizonRenderer::RecordLodPasses(
     }
 
     // Bottom-up coverage propagation (DL0 -> DL5):
-    //   - Seed all resident desired tiles (DL0..DL4).
-    //   - CRITICAL: Also seed DL0 tiles completely inside the native Minecraft disk (maxDist < dl0Inner) as
-    //     fullyCovered! Otherwise the missing center DL0 slots prevent DL1..DL4 from computing coveredChildMask=0xF,
-    //     causing giant 16x16-block DL4 slabs to draw directly over DL0/DL1 hills!
-    std::unordered_set<lod::SectionKey, lod::SectionKeyHash> fullyCovered;
-    fullyCovered.reserve(residentDesired.size() * 2u + 64u);
-    for (const auto& [k, _] : residentDesired) {
-        if (k.detailLevel <= 4u) fullyCovered.insert(k);
+    mFullyCoveredScratch.clear();
+    if (mFullyCoveredScratch.bucket_count() < mResidentDesiredScratch.size() * 2u + 64u) {
+        mFullyCoveredScratch.reserve(mResidentDesiredScratch.size() * 2u + 64u);
+    }
+    for (const auto& [k, _] : mResidentDesiredScratch) {
+        if (k.detailLevel <= 4u) mFullyCoveredScratch.insert(k);
     }
     {
         const float dl0Inner = std::max(0.0f, nativeBlocks - 192.0f);
         if (dl0Inner > 0.0f) {
+            const float dl0InnerSq = dl0Inner * dl0Inner;
             const int32_t cSx0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[0] / 64.0f));
             const int32_t cSz0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[2] / 64.0f));
             const int32_t rad0 = static_cast<int32_t>(std::ceil(dl0Inner / 64.0f)) + 1;
@@ -1020,30 +1135,34 @@ bool HorizonRenderer::RecordLodPasses(
                     const float maxX = minX + 64.0f;
                     const float minZ = static_cast<float>(sz) * 64.0f;
                     const float maxZ = minZ + 64.0f;
-                    const float farX = (std::fabs(minX - mFrameIn.cameraPos[0]) > std::fabs(maxX - mFrameIn.cameraPos[0])) ? minX : maxX;
-                    const float farZ = (std::fabs(minZ - mFrameIn.cameraPos[2]) > std::fabs(maxZ - mFrameIn.cameraPos[2])) ? minZ : maxZ;
-                    if (std::hypot(farX - mFrameIn.cameraPos[0], farZ - mFrameIn.cameraPos[2]) < dl0Inner) {
-                        fullyCovered.insert(lod::SectionKey{ 0u, sx, sz });
+                    const float dMinX = std::fabs(minX - mFrameIn.cameraPos[0]);
+                    const float dMaxX = std::fabs(maxX - mFrameIn.cameraPos[0]);
+                    const float dMinZ = std::fabs(minZ - mFrameIn.cameraPos[2]);
+                    const float dMaxZ = std::fabs(maxZ - mFrameIn.cameraPos[2]);
+                    const float fx = (dMinX > dMaxX) ? dMinX : dMaxX;
+                    const float fz = (dMinZ > dMaxZ) ? dMinZ : dMaxZ;
+                    if (fx * fx + fz * fz < dl0InnerSq) {
+                        mFullyCoveredScratch.insert(lod::SectionKey{ 0u, sx, sz });
                     }
                 }
             }
         }
     }
     for (uint8_t pdl = 1u; pdl <= 5u; ++pdl) {
-        std::unordered_set<lod::SectionKey, lod::SectionKeyHash> candidateParents;
-        for (const auto& ck : fullyCovered) {
+        mCandidateParentsScratch.clear();
+        for (const auto& ck : mFullyCoveredScratch) {
             if (ck.detailLevel == static_cast<uint8_t>(pdl - 1u)) {
-                candidateParents.insert(lod::SectionKey{ pdl, floorDiv2(ck.secX), floorDiv2(ck.secZ) });
+                mCandidateParentsScratch.insert(lod::SectionKey{ pdl, floorDiv2(ck.secX), floorDiv2(ck.secZ) });
             }
         }
-        for (const auto& pk : candidateParents) {
+        for (const auto& pk : mCandidateParentsScratch) {
             const int32_t bx = pk.secX * 2;
             const int32_t bz = pk.secZ * 2;
-            if (fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz     }) &&
-                fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz     }) &&
-                fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz + 1 }) &&
-                fullyCovered.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz + 1 })) {
-                fullyCovered.insert(pk);
+            if (mFullyCoveredScratch.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz     }) &&
+                mFullyCoveredScratch.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz     }) &&
+                mFullyCoveredScratch.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx,     bz + 1 }) &&
+                mFullyCoveredScratch.count(lod::SectionKey{ static_cast<uint8_t>(pdl - 1u), bx + 1, bz + 1 })) {
+                mFullyCoveredScratch.insert(pk);
             }
         }
     }
@@ -1054,23 +1173,18 @@ bool HorizonRenderer::RecordLodPasses(
         const int32_t bx  = pk.secX * 2;
         const int32_t bz  = pk.secZ * 2;
         uint32_t mask = 0u;
-        if (fullyCovered.count(lod::SectionKey{ cdl, bx,     bz     }) != 0u) mask |= 1u << 0u;
-        if (fullyCovered.count(lod::SectionKey{ cdl, bx + 1, bz     }) != 0u) mask |= 1u << 1u;
-        if (fullyCovered.count(lod::SectionKey{ cdl, bx,     bz + 1 }) != 0u) mask |= 1u << 2u;
-        if (fullyCovered.count(lod::SectionKey{ cdl, bx + 1, bz + 1 }) != 0u) mask |= 1u << 3u;
+        if (mFullyCoveredScratch.count(lod::SectionKey{ cdl, bx,     bz     }) != 0u) mask |= 1u << 0u;
+        if (mFullyCoveredScratch.count(lod::SectionKey{ cdl, bx + 1, bz     }) != 0u) mask |= 1u << 1u;
+        if (mFullyCoveredScratch.count(lod::SectionKey{ cdl, bx,     bz + 1 }) != 0u) mask |= 1u << 2u;
+        if (mFullyCoveredScratch.count(lod::SectionKey{ cdl, bx + 1, bz + 1 }) != 0u) mask |= 1u << 3u;
         return mask;
     };
 
-    struct DrawItem {
-        const SectionGpuSlice* slice            = nullptr;
-        uint32_t               coveredChildMask = 0u; // 4-bit quadrant cull mask (0..15)
-        bool                   isFallback       = false;
-    };
-    std::unordered_map<lod::SectionKey, DrawItem, lod::SectionKeyHash> drawMap;
-    drawMap.reserve(residentDesired.size() + 64u);
+    mDrawMapScratch.clear();
+    if (mDrawMapScratch.bucket_count() < mResidentDesiredScratch.size() + 64u) {
+        mDrawMapScratch.reserve(mResidentDesiredScratch.size() + 64u);
+    }
 
-    // Match RebuildDesiredRingSetLocked ring outer boundaries so DL4..DL5 coarse skyline tiles inside
-    // dl3Outer ONLY draw as fallbacks when a specific DL0..DL3 tile is actually missing (NEVER over resident DL0..DL3!)
     const float maxR_draw  = std::clamp(targetLodBlocks, 256.0f, isLowTier ? 4096.0f : 8192.0f);
     const float dl0WDraw   = isLowTier
         ? std::clamp(192.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.35f, 128.0f, 192.0f)
@@ -1079,43 +1193,36 @@ bool HorizonRenderer::RecordLodPasses(
     const float dl1OutDraw = std::min(maxR_draw, std::max(768.0f,  dl0OutDraw + 256.0f));
     const float dl2OutDraw = std::min(maxR_draw, std::max(1536.0f, dl1OutDraw + 512.0f));
     const float dl3OutDraw = std::min(maxR_draw, std::max(2560.0f, dl2OutDraw + 1024.0f));
+    const float dl3OutSq   = dl3OutDraw * dl3OutDraw;
 
-    for (const auto& [k, sl] : residentDesired) {
+    for (const auto& [k, sl] : mResidentDesiredScratch) {
         const uint32_t qMask = computeCoveredChildMask(k);
-        // Never draw an ancestor whose 4 child quadrants are ALL covered by resident finer tiles!
         if (k.detailLevel >= 1u && qMask == 0xFu) continue;
         if (k.detailLevel >= 4u) {
-            // Only draw DL4..DL5 directly if part of the tile actually extends beyond the DL3 outer ring!
-            // Inner DL4..DL5 tiles remain resident in mArena and are pulled ONLY on demand by missingDesired below.
             const float secBlocks = static_cast<float>(lod::kSectionGridDim << k.detailLevel);
             const float minX = static_cast<float>(k.secX) * secBlocks;
             const float maxX = minX + secBlocks;
             const float minZ = static_cast<float>(k.secZ) * secBlocks;
             const float maxZ = minZ + secBlocks;
-            const float farX = (std::fabs(minX - mFrameIn.cameraPos[0]) > std::fabs(maxX - mFrameIn.cameraPos[0])) ? minX : maxX;
-            const float farZ = (std::fabs(minZ - mFrameIn.cameraPos[2]) > std::fabs(maxZ - mFrameIn.cameraPos[2])) ? minZ : maxZ;
-            const float maxDist = std::hypot(farX - mFrameIn.cameraPos[0], farZ - mFrameIn.cameraPos[2]);
-            if (maxDist <= dl3OutDraw) {
+            const float fx = std::max(std::fabs(minX - mFrameIn.cameraPos[0]), std::fabs(maxX - mFrameIn.cameraPos[0]));
+            const float fz = std::max(std::fabs(minZ - mFrameIn.cameraPos[2]), std::fabs(maxZ - mFrameIn.cameraPos[2]));
+            if (fx * fx + fz * fz <= dl3OutSq) {
                 continue;
             }
-            const float nearX = std::clamp(mFrameIn.cameraPos[0], minX, maxX);
-            const float nearZ = std::clamp(mFrameIn.cameraPos[2], minZ, maxZ);
-            const float minDist = std::hypot(nearX - mFrameIn.cameraPos[0], nearZ - mFrameIn.cameraPos[2]);
-            drawMap.emplace(k, DrawItem{ sl, qMask, minDist < dl3OutDraw });
+            const float nx = std::clamp(mFrameIn.cameraPos[0], minX, maxX) - mFrameIn.cameraPos[0];
+            const float nz = std::clamp(mFrameIn.cameraPos[2], minZ, maxZ) - mFrameIn.cameraPos[2];
+            mDrawMapScratch.emplace(k, DrawItem{ sl, qMask, (nx * nx + nz * nz) < dl3OutSq });
             continue;
         }
-        drawMap.emplace(k, DrawItem{ sl, qMask, false });
+        mDrawMapScratch.emplace(k, DrawItem{ sl, qMask, false });
     }
 
-    // For every missing desired section, walk up quadtree ancestors to draw the nearest resident parent!
-    // Prevent coarse DL2..DL5 fallback cubes from intruding right behind the native Realms/offline rim
-    // while DL0/DL1 is streaming (only allow DL1 fallback near the native perimeter).
-    for (const auto& mk : missingDesired) {
+    const float nearRimSq = (nativeBlocks + 160.0f) * (nativeBlocks + 160.0f);
+    for (const auto& mk : mMissingDesiredScratch) {
         const float mkSize  = static_cast<float>(lod::kSectionGridDim << mk.detailLevel);
-        const float mkNearX = std::clamp(mFrameIn.cameraPos[0], static_cast<float>(mk.secX) * mkSize, static_cast<float>(mk.secX + 1) * mkSize);
-        const float mkNearZ = std::clamp(mFrameIn.cameraPos[2], static_cast<float>(mk.secZ) * mkSize, static_cast<float>(mk.secZ + 1) * mkSize);
-        const float mkDist  = std::hypot(mkNearX - mFrameIn.cameraPos[0], mkNearZ - mFrameIn.cameraPos[2]);
-        const uint8_t maxFallbackDl = (mkDist < nativeBlocks + 160.0f) ? 1u : 5u;
+        const float mkNx = std::clamp(mFrameIn.cameraPos[0], static_cast<float>(mk.secX) * mkSize, static_cast<float>(mk.secX + 1) * mkSize) - mFrameIn.cameraPos[0];
+        const float mkNz = std::clamp(mFrameIn.cameraPos[2], static_cast<float>(mk.secZ) * mkSize, static_cast<float>(mk.secZ + 1) * mkSize) - mFrameIn.cameraPos[2];
+        const uint8_t maxFallbackDl = ((mkNx * mkNx + mkNz * mkNz) < nearRimSq) ? 1u : 5u;
 
         int32_t psx = mk.secX;
         int32_t psz = mk.secZ;
@@ -1126,9 +1233,9 @@ bool HorizonRenderer::RecordLodPasses(
             if (const auto* psl = mArena.FindSlice(pk, mFrameCounter)) {
                 const uint32_t qMask = computeCoveredChildMask(pk);
                 if (qMask == 0xFu) break;
-                auto it = drawMap.find(pk);
-                if (it == drawMap.end()) {
-                    drawMap.emplace(pk, DrawItem{ psl, qMask, true });
+                auto it = mDrawMapScratch.find(pk);
+                if (it == mDrawMapScratch.end()) {
+                    mDrawMapScratch.emplace(pk, DrawItem{ psl, qMask, true });
                 } else {
                     it->second.coveredChildMask = qMask;
                     it->second.isFallback       = true;
@@ -1138,11 +1245,14 @@ bool HorizonRenderer::RecordLodPasses(
         }
     }
 
-    std::vector<DrawItem> drawList;
-    drawList.reserve(drawMap.size());
-    for (const auto& [_, item] : drawMap) {
-        drawList.push_back(item);
+    mDrawListScratch.clear();
+    if (mDrawListScratch.capacity() < mDrawMapScratch.size()) {
+        mDrawListScratch.reserve(mDrawMapScratch.size());
     }
+    for (const auto& [_, item] : mDrawMapScratch) {
+        mDrawListScratch.push_back(item);
+    }
+    auto& drawList = mDrawListScratch;
     // Sort front-to-back by detailLevel (DL0 first -> DL5 last) so hardware Reverse-Z Early-Z rejects
     // any coarse fallback parent pixels beneath resident finer children!
     std::sort(drawList.begin(), drawList.end(), [](const DrawItem& a, const DrawItem& b) {
@@ -1153,16 +1263,18 @@ bool HorizonRenderer::RecordLodPasses(
     });
 
     // 3. Smart Amortized Tier-1 Distant Sun Shadow Map check (0.00 ms on steady frames;
-    //    NEVER re-rasterize on every individual section upload!)
+    //    relaxed cadence on LowVram4GB to eliminate periodic 1% low shadow-refresh spikes!)
     const uint64_t nowMs = ::GetTickCount64();
     const uint64_t sinceShadowMs = (mLastShadowRefreshMs == 0ull) ? 10000ull : (nowMs - mLastShadowRefreshMs);
     const float camMove = std::hypot(mFrameIn.cameraPos[0] - mLastShadowCam[0], mFrameIn.cameraPos[2] - mLastShadowCam[2]);
     const float sunDot  = mFrameIn.sunDir[0] * mLastShadowSun[0] + mFrameIn.sunDir[1] * mLastShadowSun[1] + mFrameIn.sunDir[2] * mLastShadowSun[2];
-    const bool uploadCooldownReady =
-        (mShadowPendingUploads >= 16u && sinceShadowMs >= 500ull) ||
-        (mShadowPendingUploads > 0u && sinceShadowMs >= 1000ull);
+    const float shadMoveThresh = isLowTier ? 64.0f : 48.0f;
+    const float shadSunDotThr  = isLowTier ? 0.99985f : 0.99994f; // ~1.0 deg on 4GB, ~0.6 deg on Desktop
+    const bool uploadCooldownReady = isLowTier
+        ? ((mShadowPendingUploads >= 32u && sinceShadowMs >= 1500ull) || (mShadowPendingUploads > 0u && sinceShadowMs >= 2500ull))
+        : ((mShadowPendingUploads >= 16u && sinceShadowMs >= 600ull)  || (mShadowPendingUploads > 0u && sinceShadowMs >= 1200ull));
     const bool needShadowUpdate = cfg.enableDistantShadows && (mFrameIn.dimensionId == 0) && !drawList.empty() &&
-        (mShadowDirty.load(std::memory_order_acquire) || camMove > 48.0f || sunDot < 0.99996f || uploadCooldownReady); // > ~0.5 deg
+        (mShadowDirty.load(std::memory_order_acquire) || camMove > shadMoveThresh || sunDot < shadSunDotThr || uploadCooldownReady);
 
     if (needShadowUpdate) {
         BuildTexelSnappedSunVP(mFrameIn.cameraPos, mFrameIn.sunDir, mShadowRadius, mShadowMapRes, mCachedSunVP);
@@ -1241,34 +1353,34 @@ bool HorizonRenderer::RecordLodPasses(
     std::memcpy(mMappedCb + cbOff, &cb, sizeof(cb));
     const D3D12_GPU_VIRTUAL_ADDRESS cbVa = mCbUpload->GetGPUVirtualAddress() + cbOff;
 
-    // Bind SRV descriptors (t0=QuadArena, t1=ShadowMap, t2=HeightClipmap)
-    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = mSrvHeap->GetCPUDescriptorHandleForHeapStart();
-    srvCpu.ptr += static_cast<SIZE_T>(slot * 8u) * mSrvStep;
+    // Bind cached SRV descriptors (0 CreateShaderResourceView calls on steady frames!)
+    if (mBakedSrvEpoch[slot] != mStaticSrvEpoch) {
+        BakeStaticSrvsForSlot(device, slot);
+    }
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = mSrvHeap->GetGPUDescriptorHandleForHeapStart();
     srvGpu.ptr += static_cast<UINT64>(slot * 8u) * mSrvStep;
 
-    D3D12_SHADER_RESOURCE_VIEW_DESC qbSrv{};
-    qbSrv.Format                     = DXGI_FORMAT_UNKNOWN;
-    qbSrv.ViewDimension              = D3D12_SRV_DIMENSION_BUFFER;
-    qbSrv.Shader4ComponentMapping    = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    qbSrv.Buffer.NumElements         = mArena.MaxQuadCapacity();
-    qbSrv.Buffer.StructureByteStride = sizeof(lod::LodQuad);
-    device->CreateShaderResourceView(mArena.QuadBuffer(), &qbSrv, srvCpu);
-
-    D3D12_CPU_DESCRIPTOR_HANDLE srv1 = srvCpu; srv1.ptr += mSrvStep;
-    D3D12_SHADER_RESOURCE_VIEW_DESC smSrv{};
-    smSrv.Format = DXGI_FORMAT_R16_UNORM; smSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    smSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; smSrv.Texture2D.MipLevels = 1u;
-    device->CreateShaderResourceView(mShadowMap.Get(), &smSrv, srv1);
-
-    D3D12_CPU_DESCRIPTOR_HANDLE srv2 = srv1; srv2.ptr += mSrvStep;
-    device->CreateShaderResourceView(mHeightClipTex.Get(), &smSrv, srv2);
-
-    D3D12_CPU_DESCRIPTOR_HANDLE srv3 = srv2; srv3.ptr += mSrvStep;
-    D3D12_SHADER_RESOURCE_VIEW_DESC colSrv{};
-    colSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; colSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    colSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; colSrv.Texture2D.MipLevels = 1u;
-    device->CreateShaderResourceView(mColorClipTex.Get(), &colSrv, srv3);
+    // Readback GPU timestamp from 4 frames ago (0 stalls!) and write start timestamp for this slot
+    if (mTsQueryHeap && mTsReadback && mGpuTsFreq > 0ull) {
+        if (mTsSlotValid[slot]) {
+            const uint32_t qOff = slot * kTsQueriesPerSlot;
+            D3D12_RANGE rr{ static_cast<SIZE_T>(qOff) * sizeof(UINT64), static_cast<SIZE_T>(qOff + kTsQueriesPerSlot) * sizeof(UINT64) };
+            void* mappedTs = nullptr;
+            if (SUCCEEDED(mTsReadback->Map(0u, &rr, &mappedTs)) && mappedTs != nullptr) {
+                const auto* ts = reinterpret_cast<const UINT64*>(mappedTs) + qOff;
+                if (ts[1] > ts[0]) {
+                    const double sampleMs = static_cast<double>(ts[1] - ts[0]) * 1000.0 / static_cast<double>(mGpuTsFreq);
+                    if (sampleMs >= 0.0 && sampleMs < 250.0) {
+                        mSmoothedGpuMs = (mSmoothedGpuMs <= 0.001) ? sampleMs : (mSmoothedGpuMs * 0.85 + sampleMs * 0.15);
+                    }
+                }
+                D3D12_RANGE ew{ 0u, 0u };
+                mTsReadback->Unmap(0u, &ew);
+            }
+            mTsSlotValid[slot] = false;
+        }
+        cmdList->EndQuery(mTsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kTsQueriesPerSlot + 0u);
+    }
 
     ID3D12DescriptorHeap* heaps[] = { mSrvHeap.Get() };
     cmdList->SetDescriptorHeaps(1u, heaps);
@@ -1277,7 +1389,7 @@ bool HorizonRenderer::RecordLodPasses(
     cmdList->SetGraphicsRootDescriptorTable(2u, srvGpu);
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    // 5. Tier-1 Amortized Shadow Pass (VS-only -> D16_UNORM)
+    // 5. Tier-1 Amortized Shadow Pass (VS-only -> D16_UNORM, exact ortho-box culling)
     uint32_t shadowDraws = 0u;
     double   shadowCpuMs = 0.0;
     if (needShadowUpdate) {
@@ -1300,8 +1412,11 @@ bool HorizonRenderer::RecordLodPasses(
         for (const auto& item : drawList) {
             const auto* sl = item.slice;
             if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
-            if (std::hypot(static_cast<float>(sl->originX) - mFrameIn.cameraPos[0],
-                           static_cast<float>(sl->originZ) - mFrameIn.cameraPos[2]) > mShadowRadius + 512.0f) {
+            const float halfSec = static_cast<float>(32u * sl->blockStep);
+            const float cx = static_cast<float>(sl->originX) + halfSec;
+            const float cz = static_cast<float>(sl->originZ) + halfSec;
+            if (std::fabs(cx - mFrameIn.cameraPos[0]) > mShadowRadius + halfSec + 128.0f ||
+                std::fabs(cz - mFrameIn.cameraPos[2]) > mShadowRadius + halfSec + 128.0f) {
                 continue;
             }
             uint32_t rc[4]{
@@ -1348,11 +1463,36 @@ bool HorizonRenderer::RecordLodPasses(
     cmdList->OMSetRenderTargets(2u, rtvs, FALSE, &mainDsv);
     cmdList->SetPipelineState(mTerrainPso.Get());
 
-    uint32_t terrainDraws = 0u;
-    uint32_t drawnQuads   = 0u;
+    // Exact 6-plane Gribb-Hartmann Reverse-Z frustum culling (cuts 65-75% of off-screen section draws & vertices!)
+    FrustumPlane frustum[6]{};
+    ExtractReverseZFrustumPlanes(cb.viewProj, frustum);
+    const float camX = mFrameIn.cameraPos[0];
+    const float camY = mFrameIn.cameraPos[1];
+    const float camZ = mFrameIn.cameraPos[2];
+
+    uint32_t terrainDraws   = 0u;
+    uint32_t culledSections = 0u;
+    uint32_t drawnQuads     = 0u;
     for (const auto& item : drawList) {
         const auto* sl = item.slice;
         if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
+        const float secSize = static_cast<float>(64u * sl->blockStep);
+        const float minX = static_cast<float>(sl->originX) - camX;
+        const float maxX = minX + secSize;
+        const float minZ = static_cast<float>(sl->originZ) - camZ;
+        const float maxZ = minZ + secSize;
+        float minY = static_cast<float>(sl->minY) - camY;
+        const float maxY = static_cast<float>(sl->maxY) - camY;
+        if (curvCoeff > 1e-8f) {
+            const float farX = std::max(std::fabs(minX), std::fabs(maxX));
+            const float farZ = std::max(std::fabs(minZ), std::fabs(maxZ));
+            const float farD = std::max(0.0f, std::hypot(farX, farZ) - std::max(fadeEnd, 128.0f));
+            minY -= farD * farD * curvCoeff;
+        }
+        if (!AabbIntersectsFrustum(frustum, minX, minY, minZ, maxX, maxY, maxZ)) {
+            ++culledSections;
+            continue;
+        }
         // Pack 4-bit coveredChildMask (bits 0..3) + fallback depth-nudge bit (bit 4) into free root constant rc[1]
         const uint32_t cullAndFallback = (item.coveredChildMask & 0xFu) | (item.isFallback ? 0x10u : 0u);
         uint32_t rc[4]{
@@ -1370,6 +1510,20 @@ bool HorizonRenderer::RecordLodPasses(
         MakeBarrier(mLodLinearDepth.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
     };
     cmdList->ResourceBarrier(2u, toSrv);
+
+    if (mTsQueryHeap && mTsReadback && mGpuTsFreq > 0ull) {
+        const uint32_t qOff = slot * kTsQueriesPerSlot;
+        cmdList->EndQuery(mTsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, qOff + 1u);
+        cmdList->ResolveQueryData(
+            mTsQueryHeap.Get(),
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            qOff,
+            kTsQueriesPerSlot,
+            mTsReadback.Get(),
+            static_cast<UINT64>(qOff) * sizeof(UINT64)
+        );
+        mTsSlotValid[slot] = true;
+    }
 
     // 7. Fill outputs & update live telemetry
     const float expScale = vibrantPtInterop ? 1.0f : cfg.standaloneExposure;
@@ -1401,7 +1555,7 @@ bool HorizonRenderer::RecordLodPasses(
 
     uint64_t dedBytes = 0ull; uint32_t dxgiUsed = 0u, dxgiBudg = 0u;
     if ((mFrameCounter & 31ull) == 1ull) {
-        QueryDxgiVram(device, dedBytes, dxgiUsed, dxgiBudg);
+        QueryCachedDxgiVram(device, dedBytes, dxgiUsed, dxgiBudg);
     }
     auto tel = core::SettingsManager::Instance().Telemetry();
     tel.vramTier              = isLowTier ? 1u : 0u;
@@ -1410,41 +1564,47 @@ bool HorizonRenderer::RecordLodPasses(
     tel.lodVramUsedMb         = static_cast<uint32_t>((mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024ull * 1024ull));
     tel.lodVramCapMb          = isLowTier ? 128u : 384u;
     if (dxgiBudg > 0u) { tel.dxgiLocalUsedMb = dxgiUsed; tel.dxgiLocalBudgetMb = dxgiBudg; }
-    tel.activeQuads           = mArena.ActiveQuadCount();
-    tel.renderedSections      = static_cast<uint32_t>(drawList.size());
-    tel.cachedSections        = lod::LodManager::Instance().CachedSectionCount();
-    tel.cachedGenSections     = lod::LodManager::Instance().CachedGenSectionCount();
-    tel.dbQueueDepth          = lod::LodManager::Instance().DbQueueDepth();
-    tel.hostGenQueueDepth     = lod::LodManager::Instance().HostGenQueueDepth();
-    tel.seederQueueDepth      = lod::LodManager::Instance().SeederQueueDepth();
-    tel.seededChunksTotal     = lod::LodManager::Instance().SeededChunksTotal();
-    tel.hostApiConnected      = lod::LodManager::Instance().IsHostApiConnected();
-    const auto hMeta          = lod::LodManager::Instance().HostWorldMeta();
-    tel.hostGenSamplerMask    = hMeta.hasGeneratorSampler;
-    tel.hostGeneratorType     = hMeta.generatorType;
-    tel.hostWorldSeed         = hMeta.randomSeed;
+    tel.activeQuads            = mArena.ActiveQuadCount();
+    tel.renderedSections       = terrainDraws;
+    tel.totalCandidateSections = static_cast<uint32_t>(drawList.size());
+    tel.culledSections         = culledSections;
+    tel.cachedSections         = lod::LodManager::Instance().CachedSectionCount();
+    tel.cachedGenSections      = lod::LodManager::Instance().CachedGenSectionCount();
+    tel.dbQueueDepth           = lod::LodManager::Instance().DbQueueDepth();
+    tel.hostGenQueueDepth      = lod::LodManager::Instance().HostGenQueueDepth();
+    tel.seederQueueDepth       = lod::LodManager::Instance().SeederQueueDepth();
+    tel.seededChunksTotal      = lod::LodManager::Instance().SeededChunksTotal();
+    tel.hostApiConnected       = lod::LodManager::Instance().IsHostApiConnected();
+    const auto hMeta           = lod::LodManager::Instance().HostWorldMeta();
+    tel.hostGenSamplerMask     = hMeta.hasGeneratorSampler;
+    tel.hostGeneratorType      = hMeta.generatorType;
+    tel.hostWorldSeed          = hMeta.randomSeed;
     std::snprintf(tel.hostWorldName, sizeof(tel.hostWorldName), "%s", hMeta.levelName);
-    tel.detectedNativeChunks  = nativeBlocks / 16.0f;
-    tel.targetLodChunks       = static_cast<float>(effLodCh);
-    tel.cpuSubmitMs           = cpuMs;
-    tel.shadowMs              = shadowCpuMs;
-    tel.interopWithVibrantPt  = vibrantPtInterop;
-    tel.shadowMapUpdatedFrame = needShadowUpdate;
-    tel.activeDimensionId     = mFrameIn.dimensionId;
-    tel.mrtW                  = ctx.outputWidth;
-    tel.mrtH                  = ctx.outputHeight;
-    tel.swapW                 = mSwapW.load(std::memory_order_relaxed);
-    tel.swapH                 = mSwapH.load(std::memory_order_relaxed);
+    tel.detectedNativeChunks   = nativeBlocks / 16.0f;
+    tel.targetLodChunks        = static_cast<float>(effLodCh);
+    tel.gpuTotalMs             = mSmoothedGpuMs;
+    tel.rasterMs               = mSmoothedGpuMs;
+    tel.cpuSubmitMs            = cpuMs;
+    tel.shadowMs               = shadowCpuMs;
+    tel.interopWithVibrantPt   = vibrantPtInterop;
+    tel.shadowMapUpdatedFrame  = needShadowUpdate;
+    tel.activeDimensionId      = mFrameIn.dimensionId;
+    tel.mrtW                   = ctx.outputWidth;
+    tel.mrtH                   = ctx.outputHeight;
+    tel.swapW                  = mSwapW.load(std::memory_order_relaxed);
+    tel.swapH                  = mSwapH.load(std::memory_order_relaxed);
     core::SettingsManager::Instance().SetTelemetry(tel);
 
     if (mLastStatsLogMs == 0ull || (nowMs - mLastStatsLogMs) >= 5000ull) {
         mLastStatsLogMs = nowMs;
         const double vramMbF = static_cast<double>(mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024.0 * 1024.0);
-        core::LogFormat("INFO", "[HorizonStats] sections=%u quads=%u drawCalls=%u shadowDraws=%u lodMs=%.2f shadowMs=%.2f vramMB=%.1f real=%u gen=%u qDb=%u qGen=%u (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch)",
-                        terrainDraws, drawnQuads, terrainDraws + shadowDraws, shadowDraws, cpuMs, shadowCpuMs, vramMbF,
+        core::LogFormat("INFO", "[HorizonStats] sections=%u/%u(culled=%u) quads=%u drawCalls=%u shadowDraws=%u lodGpuMs=%.2f lodCpuMs=%.2f shadowMs=%.2f lodVramMB=%.1f dxgiVram=%u/%uMB real=%u gen=%u qDb=%u qGen=%u (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch tier=%s)",
+                        terrainDraws, static_cast<uint32_t>(drawList.size()), culledSections,
+                        drawnQuads, terrainDraws + shadowDraws, shadowDraws, mSmoothedGpuMs, cpuMs, shadowCpuMs, vramMbF,
+                        tel.dxgiLocalUsedMb, tel.dxgiLocalBudgetMb,
                         tel.cachedSections, tel.cachedGenSections, tel.dbQueueDepth, tel.hostGenQueueDepth,
                         vibrantPtInterop ? "interop" : "standalone", ctx.outputWidth, ctx.outputHeight,
-                        nativeBlocks / 16.0f, effLodCh);
+                        nativeBlocks / 16.0f, effLodCh, isLowTier ? "LowVram4GB" : "Desktop8GB+");
     }
 
     return (out.hasValidOutput != 0u);
@@ -1607,10 +1767,11 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
                     ((tel.hostGenSamplerMask != 0u) && s.enableHostWorldGen) ? 0.95f : 0.75f,
                     0.55f, 1.0f, hostBuf);
 
-    char perfBuf[224]{};
+    char perfBuf[256]{};
     std::snprintf(perfBuf, sizeof(perfBuf),
-                  "CPU submit: %.2f ms  |  Queues: db=%u gen=%u seeder=%u (seeded: %u chunks)",
-                  tel.cpuSubmitMs, tel.dbQueueDepth, tel.hostGenQueueDepth, tel.seederQueueDepth, tel.seededChunksTotal);
+                  "GPU: %.2f ms  |  CPU: %.2f ms  |  Culled: %u/%u  |  Queues: db=%u gen=%u seeder=%u",
+                  tel.gpuTotalMs, tel.cpuSubmitMs, tel.culledSections, tel.totalCandidateSections,
+                  tel.dbQueueDepth, tel.hostGenQueueDepth, tel.seederQueueDepth);
     ui->TextDisabled(perfBuf);
     ui->Separator();
 

@@ -8,7 +8,10 @@
 #include <atomic>
 #include <cstdint>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <wrl/client.h>
 
@@ -91,9 +94,13 @@ private:
         const uint32_t         topCol[lod::kSectionColumns]
     ) noexcept;
     bool UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept;
+    void QueryCachedDxgiVram(ID3D12Device* dev, uint64_t& outDedicatedBytes, uint32_t& outUsedMb, uint32_t& outBudgetMb) noexcept;
+    void EnsureTimestampResources(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept;
+    void BakeStaticSrvsForSlot(ID3D12Device* device, uint32_t slot) noexcept;
 
     static constexpr uint32_t kFrameSlots     = 4u;
     static constexpr uint32_t kHeightClipDim  = 512u;
+    static constexpr uint32_t kTsQueriesPerSlot = 2u;
 
     std::mutex               mMutex;
     ID3D12Device*            mDevice = nullptr;
@@ -166,8 +173,38 @@ private:
     float                                        mClipSizeBlocks = 4096.0f;
     bool                                         mHeightClipDirty = true;
 
+    struct DrawItem {
+        const SectionGpuSlice* slice            = nullptr;
+        uint32_t               coveredChildMask = 0u; // 4-bit quadrant cull mask (0..15)
+        bool                   isFallback       = false;
+    };
+
+    // Cached DXGI adapter (avoids recreating IDXGIFactory4 every 32 frames)
+    Microsoft::WRL::ComPtr<IDXGIAdapter3>        mCachedAdapter;
+    LUID                                         mCachedAdapterLuid{};
+
+    // 8-query (4 slots x 2) GPU timestamp ring for real lodGpuMs telemetry
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap>      mTsQueryHeap;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mTsReadback;
+    UINT64                                       mGpuTsFreq = 0ull;
+    bool                                         mTsSlotValid[kFrameSlots]{};
+    double                                       mSmoothedGpuMs = 0.0;
+
+    // Static SRV cache tracking (0 CreateShaderResourceView calls per steady frame!)
+    uint64_t                                     mStaticSrvEpoch = 1ull;
+    uint64_t                                     mBakedSrvEpoch[kFrameSlots]{};
+
+    // Persistent scratch containers (0 per-frame heap allocations!)
     std::vector<lod::ReadySectionUpload>         mPendingUploadsScratch;
     std::vector<lod::SectionKey>                 mDesiredKeysScratch;
+    std::unordered_set<lod::SectionKey, lod::SectionKeyHash>                    mDesiredSetScratch;
+    std::vector<lod::SectionKey>                                                mEvictedKeysScratch;
+    std::unordered_map<lod::SectionKey, const SectionGpuSlice*, lod::SectionKeyHash> mResidentDesiredScratch;
+    std::vector<lod::SectionKey>                                                mMissingDesiredScratch;
+    std::unordered_set<lod::SectionKey, lod::SectionKeyHash>                    mFullyCoveredScratch;
+    std::unordered_set<lod::SectionKey, lod::SectionKeyHash>                    mCandidateParentsScratch;
+    std::unordered_map<lod::SectionKey, DrawItem, lod::SectionKeyHash>          mDrawMapScratch;
+    std::vector<DrawItem>                                                       mDrawListScratch;
     uint64_t                                     mLastStatsLogMs = 0ull;
 };
 

@@ -336,6 +336,18 @@ bool LodGpuArena::UploadSection(
         mInCopyDest = true;
     }
 
+    // Compute tight world-Y bounds [minY, maxY] from packed quads for exact 3D frustum culling (L1-hot pre-memcpy pass)
+    int32_t loY = 1024;
+    int32_t hiY = -128;
+    for (const auto& q : quads) {
+        const int32_t  yTop    = static_cast<int32_t>((q.word0 >> 12u) & 1023u) + lod::kWorldMinY;
+        const uint32_t faceDir = (q.word0 >> 28u) & 7u;
+        const int32_t  yBot    = (faceDir >= 2u) ? (yTop - static_cast<int32_t>((q.word1 & 1023u) + 1u)) : yTop;
+        if (yBot < loY) loY = yBot;
+        if (yTop > hiY) hiY = yTop;
+    }
+    if (loY > hiY) { loY = -64; hiY = 320; }
+
     const uint64_t stageOff = static_cast<uint64_t>(mCurrentSlot) * mStagingSlotBytes + mStagingCursor;
     std::memcpy(mMappedStaging + stageOff, quads.data(), rawBytes);
     cmdList->CopyBufferRegion(mArenaBuffer.Get(), dstOff, mStagingBuffer.Get(), stageOff, rawBytes);
@@ -347,6 +359,8 @@ bool LodGpuArena::UploadSection(
     sl.quadCount     = static_cast<uint32_t>(quads.size());
     sl.byteOffset    = dstOff;
     sl.byteSize      = allocSz;
+    sl.minY          = static_cast<int16_t>(std::clamp(loY - 4, -128, 1024));
+    sl.maxY          = static_cast<int16_t>(std::clamp(hiY + 4, -128, 1024));
     sl.blockStep     = 1u << key.detailLevel;
     sl.originX       = key.secX * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel);
     sl.originZ       = key.secZ * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel);
