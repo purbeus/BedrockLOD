@@ -47,11 +47,13 @@ rule("bedrocklod.dxil")
         end
 
         local shaders = {
-            { "lod_terrain.hlsl",   "VSLodTerrain",   "vs_6_0", "LodTerrainVSDXIL.h",   "kLodTerrainVSDXIL" },
-            { "lod_terrain.hlsl",   "PSLodTerrain",   "ps_6_0", "LodTerrainPSDXIL.h",   "kLodTerrainPSDXIL" },
-            { "lod_shadow.hlsl",    "VSLodShadow",    "vs_6_0", "LodShadowVSDXIL.h",    "kLodShadowVSDXIL" },
-            { "lod_composite.hlsl", "VSLodComposite", "vs_6_0", "LodCompositeVSDXIL.h", "kLodCompositeVSDXIL" },
-            { "lod_composite.hlsl", "PSLodComposite", "ps_6_0", "LodCompositePSDXIL.h", "kLodCompositePSDXIL" },
+            { "lod_terrain.hlsl",    "VSLodTerrain",      "vs_6_0", "LodTerrainVSDXIL.h",     "kLodTerrainVSDXIL" },
+            { "lod_terrain.hlsl",    "PSLodTerrain",      "ps_6_0", "LodTerrainPSDXIL.h",     "kLodTerrainPSDXIL" },
+            { "lod_shadow.hlsl",     "VSLodShadow",       "vs_6_0", "LodShadowVSDXIL.h",      "kLodShadowVSDXIL" },
+            { "lod_composite.hlsl",  "VSLodComposite",    "vs_6_0", "LodCompositeVSDXIL.h",   "kLodCompositeVSDXIL" },
+            { "lod_composite.hlsl",  "PSLodComposite",    "ps_6_0", "LodCompositePSDXIL.h",   "kLodCompositePSDXIL" },
+            { "lod_mask_build.hlsl", "CSClearNativeMask", "cs_6_0", "LodMaskClearCSDXIL.h",   "kLodMaskClearCSDXIL" },
+            { "lod_mask_build.hlsl", "CSStampNativeMask", "cs_6_0", "LodMaskStampCSDXIL.h",   "kLodMaskStampCSDXIL" },
         }
 
         local compiled = 0

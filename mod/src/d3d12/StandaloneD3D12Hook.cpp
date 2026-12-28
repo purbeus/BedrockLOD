@@ -298,6 +298,18 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         rctx.frameIndex = g_FrameIndex; rctx.d3d12YDown = 1u;
         rctx.nativeOpaqueDepth = dep;
 
+        const D3D12_RESOURCE_STATES kDepSrvState =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        if (depState != kDepSrvState) {
+            D3D12_RESOURCE_BARRIER dToSrv{};
+            dToSrv.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            dToSrv.Transition.pResource   = dep;
+            dToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            dToSrv.Transition.StateBefore = depState;
+            dToSrv.Transition.StateAfter  = kDepSrvState;
+            g_SpliceList[slot]->ResourceBarrier(1u, &dToSrv);
+        }
+
         BedrockLodOutputsV1 rout{};
         bool recordedGpuWork = false;
         const bool hasValid = render::HorizonRenderer::Instance().RecordLodPasses(
@@ -305,8 +317,18 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         );
         if (hasValid) {
             render::HorizonRenderer::Instance().RecordStandaloneComposite(
-                g_SpliceList[slot].Get(), hdr, hdrState, dep, depState, w, h
+                g_SpliceList[slot].Get(), hdr, hdrState, dep, kDepSrvState, w, h
             );
+        }
+
+        if (depState != kDepSrvState) {
+            D3D12_RESOURCE_BARRIER dRestore{};
+            dRestore.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            dRestore.Transition.pResource   = dep;
+            dRestore.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            dRestore.Transition.StateBefore = kDepSrvState;
+            dRestore.Transition.StateAfter  = depState;
+            g_SpliceList[slot]->ResourceBarrier(1u, &dRestore);
         }
         if (hasValid || recordedGpuWork) {
             splicedOk = SUCCEEDED(g_SpliceList[slot]->Close());

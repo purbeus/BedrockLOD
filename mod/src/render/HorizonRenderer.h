@@ -96,7 +96,7 @@ private:
     ) noexcept;
     bool UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept;
     bool UpdateAndUploadNativeChunkMask(ID3D12GraphicsCommandList* cmdList, float nativeBlocks) noexcept;
-    bool IsDl0SectionFullyNativeMasked(int32_t secX, int32_t secZ) const noexcept;
+    bool BuildGpuNativeChunkMask(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, const BedrockLodRenderContextV1& ctx, uint32_t slot) noexcept;
     void QueryCachedDxgiVram(ID3D12Device* dev, uint64_t& outDedicatedBytes, uint32_t& outUsedMb, uint32_t& outBudgetMb) noexcept;
     void EnsureTimestampResources(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept;
     void BakeStaticSrvsForSlot(ID3D12Device* device, uint32_t slot) noexcept;
@@ -129,6 +129,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mShadowPso;
     Microsoft::WRL::ComPtr<ID3D12RootSignature>  mCompRootSig;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mCompPso;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>  mMaskBuildRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mMaskClearPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mMaskStampPso;
 
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mSrvHeap;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mRtvHeap;
@@ -179,14 +182,18 @@ private:
     bool                                         mHeightClipOriginShifted = false;
     uint64_t                                     mLastClipUploadFrame = 0ull;
 
-    // 64 KB Per-Chunk / Per-Subchunk Live Native Chunk Mask (128x128 R32_UINT @ t4, +/-64 chunks)
+    // 64 KB Per-Chunk/Per-Subchunk Native Chunk Mask:
+    //   mNativeMaskTex    = CPU-uploaded BedrockInjector near-camera host-loaded mask (t2 in CS)
+    //   mGpuNativeMaskTex = GPU-exact live depth-stamped rendered-subchunk mask (u0 in CS, t4 in PSLodTerrain)
     Microsoft::WRL::ComPtr<ID3D12Resource>       mNativeMaskTex;
     Microsoft::WRL::ComPtr<ID3D12Resource>       mNativeMaskUpload;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mGpuNativeMaskTex;
     uint8_t*                                     mMappedNativeMask = nullptr;
     std::vector<uint32_t>                        mNativeMaskCpu;
     int32_t                                      mNativeMaskOriginX = 0;
     int32_t                                      mNativeMaskOriginZ = 0;
     uint64_t                                     mLastMaskUploadFrame = 0ull;
+    bool                                         mGpuMaskBuiltThisFrame = false;
 
     struct DrawItem {
         const SectionGpuSlice* slice            = nullptr;

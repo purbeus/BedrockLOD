@@ -7,6 +7,8 @@
 #include "lod/LodShadowVSDXIL.h"
 #include "lod/LodCompositeVSDXIL.h"
 #include "lod/LodCompositePSDXIL.h"
+#include "lod/LodMaskClearCSDXIL.h"
+#include "lod/LodMaskStampCSDXIL.h"
 
 #include <dxgi1_4.h>
 #include <algorithm>
@@ -76,13 +78,75 @@ void Mul4x4RowMajor(const float a[16], const float b[16], float out[16]) noexcep
     }
 }
 
+bool Invert4x4RowMajor(const float mIn[16], float out[16]) noexcept {
+    double m[16];
+    for (int i = 0; i < 16; ++i) m[i] = static_cast<double>(mIn[i]);
+    double inv[16]{};
+
+    inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+
+    inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+
+    inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
+    inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
+    inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
+
+    inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
+    inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
+    inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
+
+    const double det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (!std::isfinite(det) || std::fabs(det) < 1e-12) return false;
+    const double invDet = 1.0 / det;
+    for (int i = 0; i < 16; ++i) {
+        const float v = static_cast<float>(inv[i] * invDet);
+        if (!std::isfinite(v)) return false;
+        out[i] = v;
+    }
+    return true;
+}
+
+DXGI_FORMAT ResolveDepthSrvFormat(DXGI_FORMAT raw) noexcept {
+    switch (raw) {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM:
+        return DXGI_FORMAT_R16_UNORM;
+    default:
+        return DXGI_FORMAT_R32_FLOAT;
+    }
+}
+
 constexpr D3D12_RESOURCE_STATES kSharedSrvState =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+constexpr uint32_t kSrvsPerSlot = 16u;
+constexpr uint64_t kCbSlotStride = 1536ull;
 
 struct alignas(16) LodCompCBData {
     float    compParams[4];
     float    fogColor[4];
     uint32_t sizes[4];
+};
+
+struct alignas(16) LodMaskBuildCBData {
+    float    invNativeVP[16];
+    float    camPos[4];
+    int32_t  maskOriginAndCam[4];
+    uint32_t dimsAndFlags[4];
 };
 
 } // namespace
@@ -162,9 +226,9 @@ void HorizonRenderer::EnsureTimestampResources(ID3D12Device* device, ID3D12Comma
 }
 
 void HorizonRenderer::BakeStaticSrvsForSlot(ID3D12Device* device, uint32_t slot) noexcept {
-    if (device == nullptr || !mSrvHeap || !mArena.QuadBuffer() || !mShadowMap || !mHeightClipTex || !mColorClipTex || !mNativeMaskTex) return;
+    if (device == nullptr || !mSrvHeap || !mArena.QuadBuffer() || !mShadowMap || !mHeightClipTex || !mColorClipTex || !mGpuNativeMaskTex) return;
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = mSrvHeap->GetCPUDescriptorHandleForHeapStart();
-    srvCpu.ptr += static_cast<SIZE_T>(slot * 8u) * mSrvStep;
+    srvCpu.ptr += static_cast<SIZE_T>(slot * kSrvsPerSlot) * mSrvStep;
 
     D3D12_SHADER_RESOURCE_VIEW_DESC qbSrv{};
     qbSrv.Format                     = DXGI_FORMAT_UNKNOWN;
@@ -193,7 +257,7 @@ void HorizonRenderer::BakeStaticSrvsForSlot(ID3D12Device* device, uint32_t slot)
     D3D12_SHADER_RESOURCE_VIEW_DESC maskSrv{};
     maskSrv.Format = DXGI_FORMAT_R32_UINT; maskSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     maskSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; maskSrv.Texture2D.MipLevels = 1u;
-    device->CreateShaderResourceView(mNativeMaskTex.Get(), &maskSrv, srv4);
+    device->CreateShaderResourceView(mGpuNativeMaskTex.Get(), &maskSrv, srv4);
 
     mBakedSrvEpoch[slot] = mStaticSrvEpoch;
 }
@@ -345,9 +409,37 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
         return false;
     }
 
+    // GPU Native Depth -> 128x128 Rendered Subchunk Mask Compute RootSig & PSOs (b0 CBV, t0..t2 SRVs, u0 UAV)
+    D3D12_DESCRIPTOR_RANGE mSrvRange{};
+    mSrvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; mSrvRange.NumDescriptors = 3u; mSrvRange.BaseShaderRegister = 0u;
+    D3D12_DESCRIPTOR_RANGE mUavRange{};
+    mUavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; mUavRange.NumDescriptors = 1u; mUavRange.BaseShaderRegister = 0u;
+    D3D12_ROOT_PARAMETER mp[3]{};
+    mp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; mp[0].Descriptor.ShaderRegister = 0u; mp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    mp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; mp[1].DescriptorTable = { 1u, &mSrvRange }; mp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    mp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; mp[2].DescriptorTable = { 1u, &mUavRange }; mp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC mrs{}; mrs.NumParameters = 3u; mrs.pParameters = mp;
+    ser.Reset(); err.Reset();
+    if (FAILED(D3D12SerializeRootSignature(&mrs, D3D_ROOT_SIGNATURE_VERSION_1, &ser, &err)) ||
+        FAILED(device->CreateRootSignature(0u, ser->GetBufferPointer(), ser->GetBufferSize(), IID_PPV_ARGS(&mMaskBuildRootSig)))) {
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC clrPso{};
+    clrPso.pRootSignature = mMaskBuildRootSig.Get();
+    clrPso.CS = { kLodMaskClearCSDXIL, sizeof(kLodMaskClearCSDXIL) };
+    if (FAILED(device->CreateComputePipelineState(&clrPso, IID_PPV_ARGS(&mMaskClearPso)))) {
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC stpPso{};
+    stpPso.pRootSignature = mMaskBuildRootSig.Get();
+    stpPso.CS = { kLodMaskStampCSDXIL, sizeof(kLodMaskStampCSDXIL) };
+    if (FAILED(device->CreateComputePipelineState(&stpPso, IID_PPV_ARGS(&mMaskStampPso)))) {
+        return false;
+    }
+
     // Descriptor heaps & CB ring
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = kFrameSlots * 8u; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = kFrameSlots * kSrvsPerSlot; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&mSrvHeap)))) return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC rd{}; rd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; rd.NumDescriptors = 3u;
@@ -363,7 +455,7 @@ bool HorizonRenderer::EnsurePipelines(ID3D12Device* device) noexcept {
     D3D12_HEAP_PROPERTIES upHp{}; upHp.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC cbd{};
     cbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    cbd.Width = kFrameSlots * 1024ull; cbd.Height = 1u; cbd.DepthOrArraySize = 1u; cbd.MipLevels = 1u;
+    cbd.Width = kFrameSlots * kCbSlotStride; cbd.Height = 1u; cbd.DepthOrArraySize = 1u; cbd.MipLevels = 1u;
     cbd.SampleDesc.Count = 1u; cbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     if (FAILED(device->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &cbd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&mCbUpload)))) {
         return false;
@@ -458,6 +550,7 @@ bool HorizonRenderer::ReallocateForTier(ID3D12Device* device, bool lowVram) noex
     mColorClipUpload.Reset();
     mNativeMaskTex.Reset();
     mNativeMaskUpload.Reset();
+    mGpuNativeMaskTex.Reset();
     if (!EnsureShadowAndClipmap(device, lowVram)) {
         core::LogError("[HorizonRenderer] ReallocateForTier: EnsureShadowAndClipmap failed!");
         mInitialized = false;
@@ -557,6 +650,12 @@ bool HorizonRenderer::EnsureShadowAndClipmap(ID3D12Device* device, bool lowVram)
             kSharedSrvState, nullptr, IID_PPV_ARGS(&mNativeMaskTex)))) {
         return false;
     }
+    D3D12_RESOURCE_DESC gmd = md;
+    gmd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(device->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &gmd,
+            kSharedSrvState, nullptr, IID_PPV_ARGS(&mGpuNativeMaskTex)))) {
+        return false;
+    }
     D3D12_RESOURCE_DESC mud = hud;
     mud.Width = static_cast<uint64_t>(kFrameSlots) * static_cast<uint64_t>(kNativeMaskDim) * kNativeMaskDim * 4ull;
     if (FAILED(device->CreateCommittedResource(&upHp, D3D12_HEAP_FLAG_NONE, &mud,
@@ -653,9 +752,10 @@ void HorizonRenderer::Shutdown(bool processTerminating) noexcept {
     mLodColor.Reset(); mLodLinearDepth.Reset(); mLodReverseZ.Reset();
     mShadowMap.Reset(); mHeightClipTex.Reset(); mHeightClipUpload.Reset();
     mColorClipTex.Reset(); mColorClipUpload.Reset();
-    mNativeMaskTex.Reset(); mNativeMaskUpload.Reset();
+    mNativeMaskTex.Reset(); mNativeMaskUpload.Reset(); mGpuNativeMaskTex.Reset();
     mCbUpload.Reset(); mSrvHeap.Reset(); mRtvHeap.Reset(); mDsvHeap.Reset();
     mTerrainPso.Reset(); mShadowPso.Reset(); mCompPso.Reset();
+    mMaskClearPso.Reset(); mMaskStampPso.Reset(); mMaskBuildRootSig.Reset();
     mGfxRootSig.Reset(); mCompRootSig.Reset();
     mInitialized = false;
 }
@@ -1014,23 +1114,118 @@ bool HorizonRenderer::UpdateAndUploadNativeChunkMask(ID3D12GraphicsCommandList* 
     return true;
 }
 
-bool HorizonRenderer::IsDl0SectionFullyNativeMasked(int32_t secX, int32_t secZ) const noexcept {
-    if (mNativeMaskCpu.size() != static_cast<size_t>(kNativeMaskDim) * kNativeMaskDim) return false;
-    const int32_t baseCx = secX * 4;
-    const int32_t baseCz = secZ * 4;
-    const int32_t lx0 = baseCx - mNativeMaskOriginX;
-    const int32_t lz0 = baseCz - mNativeMaskOriginZ;
-    if (lx0 < 0 || lz0 < 0 || lx0 + 4 > static_cast<int32_t>(kNativeMaskDim) || lz0 + 4 > static_cast<int32_t>(kNativeMaskDim)) {
+bool HorizonRenderer::BuildGpuNativeChunkMask(
+    ID3D12Device*                    device,
+    ID3D12GraphicsCommandList*       cmdList,
+    const BedrockLodRenderContextV1& ctx,
+    uint32_t                         slot
+) noexcept {
+    if (device == nullptr || cmdList == nullptr || ctx.nativeOpaqueDepth == nullptr ||
+        !mMaskBuildRootSig || !mMaskClearPso || !mMaskStampPso ||
+        !mGpuNativeMaskTex || !mNativeMaskTex || !mSrvHeap || mMappedCb == nullptr) {
         return false;
     }
-    for (int32_t dz = 0; dz < 4; ++dz) {
-        const size_t row = static_cast<size_t>(lz0 + dz) * kNativeMaskDim + static_cast<size_t>(lx0);
-        for (int32_t dx = 0; dx < 4; ++dx) {
-            if ((mNativeMaskCpu[row + static_cast<size_t>(dx)] & 0x80000000u) == 0u) {
-                return false;
-            }
-        }
+
+    // Build exact inverse of Mojang's camera-relative ViewProj that produced nativeOpaqueDepth
+    float vRot[16]{};
+    std::memcpy(vRot, mFrameIn.viewMatrix, sizeof(vRot));
+    vRot[12] = 0.0f; vRot[13] = 0.0f; vRot[14] = 0.0f; vRot[15] = 1.0f;
+    float vpNative[16]{};
+    Mul4x4RowMajor(vRot, mFrameIn.projMatrixUnjittered, vpNative);
+    float invNativeVP[16]{};
+    if (!Invert4x4RowMajor(vpNative, invNativeVP)) {
+        return false;
     }
+
+    const D3D12_RESOURCE_DESC opqDesc = ctx.nativeOpaqueDepth->GetDesc();
+    const uint32_t opqW = static_cast<uint32_t>(opqDesc.Width);
+    const uint32_t opqH = opqDesc.Height;
+    if (opqW == 0u || opqH == 0u) return false;
+
+    ID3D12Resource* trnRes = (ctx.nativeTranslucentDepth != nullptr && ctx.nativeTranslucentDepth != ctx.nativeOpaqueDepth)
+        ? ctx.nativeTranslucentDepth
+        : ctx.nativeOpaqueDepth;
+    const bool hasDistinctTrn = (trnRes != ctx.nativeOpaqueDepth);
+    const uint32_t stride = (opqW >= 1280u) ? 2u : 1u;
+
+    const int32_t camCx = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[0] / 16.0f));
+    const int32_t camCz = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[2] / 16.0f));
+    if (mLastMaskUploadFrame == 0ull) {
+        mNativeMaskOriginX = camCx - 64;
+        mNativeMaskOriginZ = camCz - 64;
+    }
+
+    LodMaskBuildCBData mcb{};
+    std::memcpy(mcb.invNativeVP, invNativeVP, sizeof(invNativeVP));
+    mcb.camPos[0]           = mFrameIn.cameraPos[0];
+    mcb.camPos[1]           = mFrameIn.cameraPos[1];
+    mcb.camPos[2]           = mFrameIn.cameraPos[2];
+    mcb.camPos[3]           = 0.0f;
+    mcb.maskOriginAndCam[0] = mNativeMaskOriginX;
+    mcb.maskOriginAndCam[1] = mNativeMaskOriginZ;
+    mcb.maskOriginAndCam[2] = camCx;
+    mcb.maskOriginAndCam[3] = camCz;
+    mcb.dimsAndFlags[0]     = stride;
+    mcb.dimsAndFlags[1]     = mFrameIn.depthInverted ? 1u : 0u;
+    mcb.dimsAndFlags[2]     = (ctx.d3d12YDown != 0u) ? 1u : 0u;
+    mcb.dimsAndFlags[3]     = hasDistinctTrn ? 1u : 0u;
+
+    const uint64_t cbOff = static_cast<uint64_t>(slot) * kCbSlotStride + 768ull;
+    std::memcpy(mMappedCb + cbOff, &mcb, sizeof(mcb));
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srvBaseC = mSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    srvBaseC.ptr += static_cast<SIZE_T>(slot * kSrvsPerSlot + 8u) * mSrvStep;
+    D3D12_GPU_DESCRIPTOR_HANDLE srvBaseG = mSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    srvBaseG.ptr += static_cast<UINT64>(slot * kSrvsPerSlot + 8u) * mSrvStep;
+
+    auto mkTex2dSrv = [&](ID3D12Resource* r, DXGI_FORMAT fmt, uint32_t idx) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvBaseC;
+        h.ptr += static_cast<SIZE_T>(idx) * mSrvStep;
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format                  = fmt;
+        d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2D.MipLevels     = 1u;
+        device->CreateShaderResourceView(r, &d, h);
+    };
+    mkTex2dSrv(ctx.nativeOpaqueDepth, ResolveDepthSrvFormat(opqDesc.Format), 0u);
+    mkTex2dSrv(trnRes, ResolveDepthSrvFormat(trnRes->GetDesc().Format), 1u);
+    mkTex2dSrv(mNativeMaskTex.Get(), DXGI_FORMAT_R32_UINT, 2u);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE uavC = srvBaseC; uavC.ptr += 3u * mSrvStep;
+    D3D12_GPU_DESCRIPTOR_HANDLE uavG = srvBaseG; uavG.ptr += 3u * mSrvStep;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uavD{};
+    uavD.Format        = DXGI_FORMAT_R32_UINT;
+    uavD.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    device->CreateUnorderedAccessView(mGpuNativeMaskTex.Get(), nullptr, &uavD, uavC);
+
+    D3D12_RESOURCE_BARRIER toUav = MakeBarrier(mGpuNativeMaskTex.Get(), kSharedSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmdList->ResourceBarrier(1u, &toUav);
+
+    ID3D12DescriptorHeap* heaps[] = { mSrvHeap.Get() };
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->SetComputeRootSignature(mMaskBuildRootSig.Get());
+    cmdList->SetComputeRootConstantBufferView(0u, mCbUpload->GetGPUVirtualAddress() + cbOff);
+    cmdList->SetComputeRootDescriptorTable(1u, srvBaseG);
+    cmdList->SetComputeRootDescriptorTable(2u, uavG);
+
+    // 1. Clear 128x128 mask & seed +/-2 chunk 3D near-camera guard
+    cmdList->SetPipelineState(mMaskClearPso.Get());
+    cmdList->Dispatch(kNativeMaskDim / 8u, kNativeMaskDim / 8u, 1u);
+
+    D3D12_RESOURCE_BARRIER uavBar{};
+    uavBar.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBar.UAV.pResource = mGpuNativeMaskTex.Get();
+    cmdList->ResourceBarrier(1u, &uavBar);
+
+    // 2. Stamp exact rendered (chunkXZ, subY) directly from Minecraft's live hardware depth buffers
+    const uint32_t sampW = (opqW + stride - 1u) / stride;
+    const uint32_t sampH = (opqH + stride - 1u) / stride;
+    cmdList->SetPipelineState(mMaskStampPso.Get());
+    cmdList->Dispatch((sampW + 7u) / 8u, (sampH + 7u) / 8u, 1u);
+
+    D3D12_RESOURCE_BARRIER toSrv = MakeBarrier(mGpuNativeMaskTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSharedSrvState);
+    cmdList->ResourceBarrier(1u, &toSrv);
     return true;
 }
 
@@ -1237,21 +1432,6 @@ bool HorizonRenderer::RecordLodPasses(
     for (const auto& [k, _] : mResidentDesiredScratch) {
         if (k.detailLevel <= 4u) mFullyCoveredScratch.insert(k);
     }
-    // Mark any DL0 section whose 4x4 chunks are 100% settled-native-masked as covered so DL1 never falls back over real chunks
-    // (replaces old circular dl0Inner heuristic -> zero Realms void moats & zero close-range LOD overlap!)
-    {
-        const int32_t minSx = (mNativeMaskOriginX >= 0) ? (mNativeMaskOriginX >> 2) : -(((-mNativeMaskOriginX) + 3) >> 2);
-        const int32_t minSz = (mNativeMaskOriginZ >= 0) ? (mNativeMaskOriginZ >> 2) : -(((-mNativeMaskOriginZ) + 3) >> 2);
-        const int32_t maxSx = minSx + static_cast<int32_t>(kNativeMaskDim / 4u);
-        const int32_t maxSz = minSz + static_cast<int32_t>(kNativeMaskDim / 4u);
-        for (int32_t sz = minSz; sz <= maxSz; ++sz) {
-            for (int32_t sx = minSx; sx <= maxSx; ++sx) {
-                if (IsDl0SectionFullyNativeMasked(sx, sz)) {
-                    mFullyCoveredScratch.insert(lod::SectionKey{ 0u, sx, sz });
-                }
-            }
-        }
-    }
     for (uint8_t pdl = 1u; pdl <= 5u; ++pdl) {
         mCandidateParentsScratch.clear();
         for (const auto& ck : mFullyCoveredScratch) {
@@ -1300,7 +1480,6 @@ bool HorizonRenderer::RecordLodPasses(
     const float dl3OutSq   = dl3OutDraw * dl3OutDraw;
 
     for (const auto& [k, sl] : mResidentDesiredScratch) {
-        if (k.detailLevel == 0u && IsDl0SectionFullyNativeMasked(k.secX, k.secZ)) continue;
         const uint32_t qMask = computeCoveredChildMask(k);
         if (k.detailLevel >= 1u && qMask == 0xFu) continue;
         if (k.detailLevel >= 4u) {
@@ -1390,8 +1569,13 @@ bool HorizonRenderer::RecordLodPasses(
         mLastShadowRefreshMs  = nowMs;
     }
 
-    // 4. Populate LodFrameCB (256 B)
+    // 4. Build GPU-exact live rendered subchunk mask from Minecraft's hardware depth buffers BEFORE PSLodTerrain!
     const uint32_t slot = static_cast<uint32_t>(mFrameCounter % kFrameSlots);
+    mGpuMaskBuiltThisFrame = BuildGpuNativeChunkMask(device, cmdList, ctx, slot);
+    if (mGpuMaskBuiltThisFrame && outRecordedGpuWork) {
+        *outRecordedGpuWork = true;
+    }
+
     // Reverse-Z D32_FLOAT retains sub-mm precision out to 8km at zNear=2m (eliminates corner near-plane amputation!)
     const float zNear = 2.0f;
     const float zFar  = std::max(4096.0f, targetLodBlocks * 1.5f);
@@ -1456,9 +1640,9 @@ bool HorizonRenderer::RecordLodPasses(
     cb.nativeMaskParams[0] = mNativeMaskOriginX;
     cb.nativeMaskParams[1] = mNativeMaskOriginZ;
     cb.nativeMaskParams[2] = static_cast<int32_t>(kNativeMaskDim);
-    cb.nativeMaskParams[3] = (mLastMaskUploadFrame > 0ull) ? 1 : 0;
+    cb.nativeMaskParams[3] = mGpuMaskBuiltThisFrame ? 1 : 0;
 
-    const uint64_t cbOff = static_cast<uint64_t>(slot) * 1024ull;
+    const uint64_t cbOff = static_cast<uint64_t>(slot) * kCbSlotStride;
     std::memcpy(mMappedCb + cbOff, &cb, sizeof(cb));
     const D3D12_GPU_VIRTUAL_ADDRESS cbVa = mCbUpload->GetGPUVirtualAddress() + cbOff;
 
@@ -1467,7 +1651,7 @@ bool HorizonRenderer::RecordLodPasses(
         BakeStaticSrvsForSlot(device, slot);
     }
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = mSrvHeap->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += static_cast<UINT64>(slot * 8u) * mSrvStep;
+    srvGpu.ptr += static_cast<UINT64>(slot * kSrvsPerSlot) * mSrvStep;
 
     // Readback GPU timestamp from 4 frames ago (0 stalls!) and write start timestamp for this slot
     if (mTsQueryHeap && mTsReadback && mGpuTsFreq > 0ull) {
@@ -1586,11 +1770,6 @@ bool HorizonRenderer::RecordLodPasses(
     for (const auto& item : drawList) {
         const auto* sl = item.slice;
         if (sl->quadOffset > 0xFFFFFFu || sl->quadCount == 0u) continue;
-        // Skip any DL0 section whose 4x4=16 chunks are ALL settled native-loaded chunks (0 wasted raster work!)
-        if (sl->key.detailLevel == 0u && IsDl0SectionFullyNativeMasked(sl->key.secX, sl->key.secZ)) {
-            ++culledSections;
-            continue;
-        }
         const float secSize = static_cast<float>(64u * sl->blockStep);
         const float minX = static_cast<float>(sl->originX) - camX;
         const float maxX = minX + secSize;
@@ -1713,11 +1892,12 @@ bool HorizonRenderer::RecordLodPasses(
     if (mLastStatsLogMs == 0ull || (nowMs - mLastStatsLogMs) >= 5000ull) {
         mLastStatsLogMs = nowMs;
         const double vramMbF = static_cast<double>(mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024.0 * 1024.0);
-        core::LogFormat("INFO", "[HorizonStats] sections=%u/%u(culled=%u) quads=%u drawCalls=%u shadowDraws=%u lodGpuMs=%.2f lodCpuMs=%.2f shadowMs=%.2f lodVramMB=%.1f dxgiVram=%u/%uMB real=%u gen=%u qDb=%u qGen=%u mask=%u(host=%d) (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch tier=%s)",
+        core::LogFormat("INFO", "[HorizonStats] sections=%u/%u(culled=%u) quads=%u drawCalls=%u shadowDraws=%u lodGpuMs=%.2f lodCpuMs=%.2f shadowMs=%.2f lodVramMB=%.1f dxgiVram=%u/%uMB real=%u gen=%u qDb=%u qGen=%u gpuMask=%d(near=%u,host=%d) (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch tier=%s)",
                         terrainDraws, static_cast<uint32_t>(drawList.size()), culledSections,
                         drawnQuads, terrainDraws + shadowDraws, shadowDraws, mSmoothedGpuMs, cpuMs, shadowCpuMs, vramMbF,
                         tel.dxgiLocalUsedMb, tel.dxgiLocalBudgetMb,
                         tel.cachedSections, tel.cachedGenSections, tel.dbQueueDepth, tel.hostGenQueueDepth,
+                        mGpuMaskBuiltThisFrame ? 1 : 0,
                         lod::LodManager::Instance().LastMaskedChunkCount(),
                         lod::LodManager::Instance().LastHostLoadedChunkCount(),
                         vibrantPtInterop ? "interop" : "standalone", ctx.outputWidth, ctx.outputHeight,
@@ -1764,13 +1944,13 @@ void HorizonRenderer::RecordStandaloneComposite(
     ccb.sizes[2]      = mFrameIn.depthInverted;
     std::memcpy(&ccb.sizes[3], &mFrameIn.farPlane, sizeof(uint32_t));
 
-    const uint64_t cbOff = static_cast<uint64_t>(slot) * 1024ull + 512ull;
+    const uint64_t cbOff = static_cast<uint64_t>(slot) * kCbSlotStride + 512ull;
     std::memcpy(mMappedCb + cbOff, &ccb, sizeof(ccb));
 
     D3D12_CPU_DESCRIPTOR_HANDLE baseC = mSrvHeap->GetCPUDescriptorHandleForHeapStart();
-    baseC.ptr += static_cast<SIZE_T>(slot * 8u + 4u) * mSrvStep;
+    baseC.ptr += static_cast<SIZE_T>(slot * kSrvsPerSlot + 5u) * mSrvStep;
     D3D12_GPU_DESCRIPTOR_HANDLE baseG = mSrvHeap->GetGPUDescriptorHandleForHeapStart();
-    baseG.ptr += static_cast<UINT64>(slot * 8u + 4u) * mSrvStep;
+    baseG.ptr += static_cast<UINT64>(slot * kSrvsPerSlot + 5u) * mSrvStep;
 
     auto mkTexSrv = [&](ID3D12Resource* r, DXGI_FORMAT fmt, uint32_t idx) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = baseC; h.ptr += static_cast<SIZE_T>(idx) * mSrvStep;

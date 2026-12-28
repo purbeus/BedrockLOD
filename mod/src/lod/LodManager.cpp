@@ -1590,7 +1590,7 @@ void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t by, int32_t bz, void
 
 void LodManager::BuildNativeChunkMask(
     const float camPos[3],
-    float       nativeRenderDistBlocks,
+    float       /*nativeRenderDistBlocks*/,
     bool        probeUnloadNow,
     int32_t&    outOriginChunkX,
     int32_t&    outOriginChunkZ,
@@ -1602,38 +1602,42 @@ void LodManager::BuildNativeChunkMask(
     outOriginChunkZ = camCz - 64;
     std::memset(outMask128x128, 0, 128u * 128u * sizeof(uint32_t));
 
-    const uint64_t nowMs   = ::GetTickCount64();
+    // HorizonRenderer's GPU CSStampNativeMask computes the exact per-chunk/per-subchunk rendered mask directly
+    // from Minecraft's live hardware depth buffers every frame (zero ring gap, zero vertical altitude hole!).
+    // CPU-side we only need an ultra-fast +/-4 chunk BedrockInjector Dimension::mChunkSource probe (~81 chunks, <0.02 ms)
+    // to seed the immediate +/-2 chunk 3D near-camera guard when looking straight up at empty sky!
     const int32_t  dimId   = mActiveDimId.load(std::memory_order_relaxed);
     const bool     inWorld = mInWorldActive.load(std::memory_order_acquire);
-    const uint32_t scanRad = static_cast<uint32_t>(std::clamp(static_cast<int32_t>(std::ceil(nativeRenderDistBlocks / 16.0f)) + 8, 18, 63));
+    constexpr uint32_t kNearScanRad = 4u;
 
-    static thread_local std::vector<uint32_t>   sHostGrid;
-    static thread_local std::vector<Chunk2DKey> sEvictKeys;
-    if (sHostGrid.size() != 128u * 128u) {
-        sHostGrid.assign(128u * 128u, 0u);
+    static thread_local std::vector<uint32_t> sNearHostGrid;
+    static thread_local int32_t               sCachedOriginX = 0x7FFFFFFF;
+    static thread_local int32_t               sCachedOriginZ = 0x7FFFFFFF;
+    static thread_local bool                  sHasCachedGrid = false;
+    if (sNearHostGrid.size() != 128u * 128u) {
+        sNearHostGrid.assign(128u * 128u, 0u);
     }
-    sEvictKeys.clear();
 
-    if (probeUnloadNow && inWorld) {
+    const bool needProbe = probeUnloadNow || !sHasCachedGrid ||
+                           (sCachedOriginX != outOriginChunkX) || (sCachedOriginZ != outOriginChunkZ);
+
+    if (needProbe && inWorld) {
         int32_t hostLoaded = -1;
-        // 1. Primary path: Authoritative Priority-5 BedrockInjector.dll Dimension::mChunkSource query (Realms & Local!)
         if (const BedrockHostApiV2* api2 = QueryHostApiV2();
             api2 != nullptr &&
             api2->structSize >= (offsetof(BedrockHostApiV2, QueryLoadedChunkGridV2) + sizeof(api2->QueryLoadedChunkGridV2)) &&
             api2->QueryLoadedChunkGridV2 != nullptr) {
             hostLoaded = api2->QueryLoadedChunkGridV2(
                 dimId, outOriginChunkX, outOriginChunkZ, 128u,
-                camCx, camCz, scanRad, sHostGrid.data()
+                camCx, camCz, kNearScanRad, sNearHostGrid.data()
             );
         }
-
-        // 2. Standalone fallback (when BedrockInjector.dll is absent): query captured Dimension::mChunkSource directly
         if (hostLoaded < 0) {
             void* const srcPtr = mLiveChunkSource.load(std::memory_order_acquire);
             if (srcPtr != nullptr) {
-                std::memset(sHostGrid.data(), 0, 128u * 128u * sizeof(uint32_t));
+                std::memset(sNearHostGrid.data(), 0, 128u * 128u * sizeof(uint32_t));
                 int32_t found = 0;
-                const int32_t r = static_cast<int32_t>(scanRad);
+                const int32_t r = static_cast<int32_t>(kNearScanRad);
                 for (int32_t dz = -r; dz <= r; ++dz) {
                     const int32_t lz = (camCz + dz) - outOriginChunkZ;
                     if (lz < 0 || lz >= 128) continue;
@@ -1641,7 +1645,7 @@ void LodManager::BuildNativeChunkMask(
                         const int32_t lx = (camCx + dx) - outOriginChunkX;
                         if (lx < 0 || lx >= 128) continue;
                         if (IsChunkLoadedInSourceSafe(srcPtr, camCx + dx, camCz + dz, 3u)) {
-                            sHostGrid[static_cast<size_t>(lz) * 128u + static_cast<size_t>(lx)] = 0x80000000u;
+                            sNearHostGrid[static_cast<size_t>(lz) * 128u + static_cast<size_t>(lx)] = 0x80000000u;
                             ++found;
                         }
                     }
@@ -1649,105 +1653,27 @@ void LodManager::BuildNativeChunkMask(
                 hostLoaded = found;
             }
         }
-
+        sCachedOriginX = outOriginChunkX;
+        sCachedOriginZ = outOriginChunkZ;
+        sHasCachedGrid = (hostLoaded >= 0);
         mLastHostLoadedChunks.store(hostLoaded, std::memory_order_relaxed);
+    }
 
-        if (hostLoaded >= 0) {
-            // Reconcile mLiveNativeChunks directly against authoritative live Dimension::mChunkSource grid:
-            //   - Any chunk NOT in Dimension::mChunkSource -> EVICT INSTANTLY (0 void moat on Realms unloads!).
-            //   - Any chunk within +/-4 chunks of camera -> MASK FULL COLUMN IMMEDIATELY (0 close-range LOD overlap!).
-            //   - Any interior chunk (all 8 neighbors loaded in Dimension::mChunkSource) -> track & settle to FULL COLUMN
-            //     after 300ms (catches chunks loaded BEFORE hook attach, while letting Realms upper tree subchunks arrive!).
-            //   - Outer 1-chunk lighting/neighbor apron -> ONLY mask if RenderChunkBuilder explicitly built it
-            //     (prevents 1-chunk moat on Realms' unrendered neighbor-lighting border!).
-            auto hasLoadedBit = [&](int32_t x, int32_t z) noexcept -> bool {
-                if (x < 0 || x >= 128 || z < 0 || z >= 128) return false;
-                return (sHostGrid[static_cast<size_t>(z) * 128u + static_cast<size_t>(x)] & 0x80000000u) != 0u;
-            };
-
-            std::lock_guard<std::mutex> mlk(mLiveMaskMutex);
-            for (const auto& [k, _] : mLiveNativeChunks) {
-                const int32_t lx = k.cx - outOriginChunkX;
-                const int32_t lz = k.cz - outOriginChunkZ;
-                if (!hasLoadedBit(lx, lz)) {
-                    sEvictKeys.push_back(k);
+    uint32_t nearCount = 0u;
+    if (sHasCachedGrid && sCachedOriginX == outOriginChunkX && sCachedOriginZ == outOriginChunkZ) {
+        std::memcpy(outMask128x128, sNearHostGrid.data(), 128u * 128u * sizeof(uint32_t));
+        for (int32_t dz = -2; dz <= 2; ++dz) {
+            for (int32_t dx = -2; dx <= 2; ++dx) {
+                const int32_t lx = (camCx + dx) - outOriginChunkX;
+                const int32_t lz = (camCz + dz) - outOriginChunkZ;
+                if (lx >= 0 && lx < 128 && lz >= 0 && lz < 128 &&
+                    (outMask128x128[static_cast<size_t>(lz) * 128u + static_cast<size_t>(lx)] & 0x80000000u) != 0u) {
+                    ++nearCount;
                 }
-            }
-            for (const auto& ek : sEvictKeys) {
-                mLiveNativeChunks.erase(ek);
-            }
-
-            const int32_t r = static_cast<int32_t>(scanRad);
-            for (int32_t dz = -r; dz <= r; ++dz) {
-                const int32_t cz = camCz + dz;
-                const int32_t lz = cz - outOriginChunkZ;
-                if (lz < 0 || lz >= 128) continue;
-                for (int32_t dx = -r; dx <= r; ++dx) {
-                    const int32_t cx = camCx + dx;
-                    const int32_t lx = cx - outOriginChunkX;
-                    if (lx < 0 || lx >= 128) continue;
-                    const uint32_t hostVal = sHostGrid[static_cast<size_t>(lz) * 128u + static_cast<size_t>(lx)];
-                    if ((hostVal & 0x80000000u) == 0u) continue;
-
-                    const bool isNearCam = (std::abs(dx) <= 4 && std::abs(dz) <= 4);
-                    const bool isInterior = !isNearCam &&
-                        hasLoadedBit(lx - 1, lz - 1) && hasLoadedBit(lx, lz - 1) && hasLoadedBit(lx + 1, lz - 1) &&
-                        hasLoadedBit(lx - 1, lz    ) &&                             hasLoadedBit(lx + 1, lz    ) &&
-                        hasLoadedBit(lx - 1, lz + 1) && hasLoadedBit(lx, lz + 1) && hasLoadedBit(lx + 1, lz + 1);
-
-                    if (isNearCam) {
-                        auto& e = mLiveNativeChunks[Chunk2DKey{ cx, cz }];
-                        if (e.firstSeenMs == 0ull) e.firstSeenMs = nowMs;
-                        e.subchunkBits |= 0x80000000u;
-                        e.lastSeenMs    = nowMs;
-                    } else if (isInterior) {
-                        auto& e = mLiveNativeChunks[Chunk2DKey{ cx, cz }];
-                        if (e.firstSeenMs == 0ull) e.firstSeenMs = nowMs;
-                        e.subchunkBits |= (hostVal & 0x00FFFFFFu);
-                        e.lastSeenMs    = nowMs;
-                    } else {
-                        // Outer 1-chunk lighting/neighbor apron: only keep if RenderChunkBuilder actually built it
-                        auto it = mLiveNativeChunks.find(Chunk2DKey{ cx, cz });
-                        if (it != mLiveNativeChunks.end() && it->second.builtByRenderer) {
-                            it->second.subchunkBits |= (hostVal & 0x00FFFFFFu);
-                            it->second.lastSeenMs    = nowMs;
-                        }
-                    }
-                }
-            }
-        } else {
-            // Neither Host API nor direct ChunkSource available: prune strictly beyond render radius
-            const int32_t maxRad = static_cast<int32_t>(scanRad);
-            std::lock_guard<std::mutex> mlk(mLiveMaskMutex);
-            for (const auto& [k, _] : mLiveNativeChunks) {
-                if (std::abs(k.cx - camCx) > maxRad || std::abs(k.cz - camCz) > maxRad) {
-                    sEvictKeys.push_back(k);
-                }
-            }
-            for (const auto& ek : sEvictKeys) {
-                mLiveNativeChunks.erase(ek);
             }
         }
     }
-
-    // Pack 128x128 GPU mask & settle mature interior/built chunks to FULL_COLUMN (bit 31)
-    uint32_t maskedCount = 0u;
-    {
-        std::lock_guard<std::mutex> mlk(mLiveMaskMutex);
-        for (auto& [k, e] : mLiveNativeChunks) {
-            const int32_t lx = k.cx - outOriginChunkX;
-            const int32_t lz = k.cz - outOriginChunkZ;
-            if (lx < 0 || lx >= 128 || lz < 0 || lz >= 128) continue;
-            if ((e.subchunkBits & 0x80000000u) == 0u && e.firstSeenMs != 0ull && (nowMs - e.firstSeenMs) >= 300ull) {
-                e.subchunkBits |= 0x80000000u;
-            }
-            if (e.subchunkBits != 0u) {
-                outMask128x128[static_cast<size_t>(lz) * 128u + static_cast<size_t>(lx)] = e.subchunkBits;
-                ++maskedCount;
-            }
-        }
-    }
-    mLastMaskedChunks.store(maskedCount, std::memory_order_relaxed);
+    mLastMaskedChunks.store(nearCount, std::memory_order_relaxed);
 }
 
 void LodManager::OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noexcept {
