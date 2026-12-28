@@ -184,7 +184,8 @@ float SampleTier2HeightfieldShadow(float3 worldPos, float3 L) {
     return vis;
 }
 
-// Smooth organic cloud reflection aligned with EvaluateLodCloudShadow's cloud deck (0 extra VRAM)
+// Crisp world-space blocky cloud reflection aligned 1:1 with VibrantPT's EvaluateBlockyCloudsEx grid
+// (pure world-space: zero SSR edge/occlusion artifacts, zero domain-warped ovals, works at every camera angle!)
 float3 ApplyLodCloudReflection(
     float3 originW,
     float3 reflDir,
@@ -194,34 +195,41 @@ float3 ApplyLodCloudReflection(
     float3 sunRad,
     float3 skyBase
 ) {
-    if (reflDir.y <= 0.035) return skyRefl;
+    if (reflDir.y <= 0.025) return skyRefl;
     float alt = max(192.0 - originW.y, 12.0);
     float tC  = alt / reflDir.y;
     if (tC > 2600.0) return skyRefl;
+
+    // Match VibrantPT's quantized blocky cloud cell grid (cellSize=10.0, coarse 2x2 macro + 1x1 fine rim)
     float2 projXZ = originW.xz + reflDir.xz * tC + g_CloudParams.xy;
-    float2 fp     = projXZ * (0.10 * max(g_CloudParams.z, 0.25));
-    float2 cp     = fp * 0.5;
-    // Domain-warp reflected cloud coordinates so broad water reflections stay silky and organic (zero blocky grid!)
-    float2 warp   = float2(LodValueNoise2D(cp * 0.14 + float2(3.1, -5.7)),
-                           LodValueNoise2D(cp * 0.14 + float2(-8.4, 6.2))) - 0.5;
-    float2 cpW    = cp + warp * 2.2;
-    float2 fpW    = fp + warp * 3.0;
-    float  front  = LodValueNoise2D(cpW * 0.026 + float2(7.3, -11.4));
-    float  coreD  = LodValueNoise2D(cpW * 0.11);
-    float  rimD   = LodValueNoise2D(fpW * 0.21 + float2(19.3, 7.1));
-    float  dens   = coreD * 0.72 + rimD * 0.28 + (front - 0.50) * 0.18;
+    float2 gridP  = projXZ * (0.10 * max(g_CloudParams.z, 0.25));
+    float2 fineC  = floor(gridP) + 0.5;
+    float2 crseC  = floor(gridP * 0.5) + 0.5;
+
+    float  front  = LodValueNoise2D(crseC * 0.026 + float2(7.3, -11.4));
+    float  coreD  = LodValueNoise2D(crseC * 0.11);
+    float  rimD   = LodValueNoise2D(fineC * 0.21 + float2(19.3, 7.1));
+    float  dens   = coreD * 0.78 + rimD * 0.22 + (front - 0.50) * 0.18;
     float  thBase = lerp(0.74, 0.34, saturate(g_CloudParams.w));
     float  thr    = lerp(thBase, min(thBase, 0.43), rain);
-    float  cAlpha = smoothstep(thr - 0.09, thr + 0.16, dens) * (1.0 - smoothstep(1050.0, 2400.0, tC));
+
+    // Subtle distance anti-aliasing on cell edges so far horizon water never shimmers while near/mid bay stays crisp & blocky
+    float  edgeSoft = lerp(0.018, 0.075, smoothstep(260.0, 1400.0, tC));
+    float  cAlpha   = smoothstep(thr - edgeSoft, thr + edgeSoft, dens) * (1.0 - smoothstep(1150.0, 2450.0, tC));
     if (cAlpha <= 0.01) return skyRefl;
-    float3 dayCloud   = lerp(skyBase * 1.12, float3(0.96, 0.96, 1.00) + sunRad * 0.22, 0.58) * (1.0 - 0.40 * rain);
+
+    // Match EvaluateSingleCloudDeck sunlit underside brightness & cool-white daytime tint (no muddy grey ovals!)
+    float  sunCore    = saturate((dens - thr) * 3.2);
+    float3 dayCloud   = lerp(skyBase * 0.96 + float3(0.14, 0.16, 0.20),
+                             float3(0.95, 0.97, 1.00) + sunRad * 0.28,
+                             0.54 + 0.26 * sunCore) * (1.0 - 0.40 * rain);
     float3 nightCloud = float3(0.012, 0.018, 0.032) * (1.0 - 0.35 * rain);
     float3 cloudCol   = lerp(nightCloud, dayCloud, dayFactor);
-    float  angleFade  = lerp(0.46, 0.68, smoothstep(0.04, 0.35, reflDir.y));
+    float  angleFade  = lerp(0.55, 0.88, smoothstep(0.03, 0.28, reflDir.y));
     return lerp(skyRefl, cloudCol, cAlpha * angleFade);
 }
 
-// Unified 16-step + 3-step binary-refined distant heightfield reflection for LOD water using t2/t3 clipmaps (0 MB extra VRAM)
+// High-resolution pure world-space heightfield reflection for LOD water using t2/t3 1024x1024 clipmaps (0 SSR!)
 bool TraceLodWaterHeightfieldRefl(
     float3 originW,
     float3 reflDir,
@@ -238,17 +246,23 @@ bool TraceLodWaterHeightfieldRefl(
 ) {
     outReflCol = skyReflCol;
     if (reflDir.y <= 0.005) return false;
+    uint clipW = 512u, clipH = 512u;
+    g_HeightClipmap.GetDimensions(clipW, clipH);
+    float clipDimF = max(float(clipW), 256.0);
+    float invDimF  = rcp(clipDimF);
+    int   clipMaxI = int(clipW) - 1;
+
     float clipSize = max(g_ClipmapParams.x, 64.0);
     float invClip  = rcp(clipSize);
-    float3 dir     = normalize(float3(reflDir.x, max(reflDir.y, 0.012), reflDir.z));
-    static const float kSteps[16] = {
-        4.0, 9.0, 16.0, 26.0, 40.0, 60.0, 88.0, 128.0,
-        185.0, 265.0, 375.0, 520.0, 710.0, 950.0, 1240.0, 1560.0
+    float3 dir     = normalize(float3(reflDir.x, max(reflDir.y, 0.010), reflDir.z));
+    static const float kSteps[20] = {
+        3.0, 7.0, 12.0, 19.0, 28.0, 40.0, 56.0, 78.0, 106.0, 144.0,
+        192.0, 255.0, 335.0, 435.0, 560.0, 715.0, 905.0, 1135.0, 1410.0, 1740.0
     };
     float tLo = 0.0;
     float tHi = 0.0;
     bool  hit = false;
-    [unroll] for (uint si = 0u; si < 16u; ++si) {
+    [unroll] for (uint si = 0u; si < 20u; ++si) {
         float  t = kSteps[si];
         float3 p = originW + dir * t;
         float2 uv = (p.xz - g_ShadowParams.zw) * invClip;
@@ -279,18 +293,18 @@ bool TraceLodWaterHeightfieldRefl(
         }
     }
     float  tHit  = tHi;
-    float  cellW = max(clipSize * (1.0 / 512.0), 1.0);
+    float  cellW = max(clipSize * invDimF, 1.0);
     // Nudge 0.45 texel into the intersected landform along dir.xz so shoreline cliff bases never sample adjacent water!
     float2 dirXZLen = dir.xz * rcp(max(length(dir.xz), 1e-3));
     float3 hitW     = originW + dir * tHit;
     float2 hitUv    = (hitW.xz + dirXZLen * (cellW * 0.45) - g_ShadowParams.zw) * invClip;
     if (hitUv.x <= 0.01 || hitUv.x >= 0.99 || hitUv.y <= 0.01 || hitUv.y >= 0.99) return false;
-    int2   texPx = clamp(int2(floor(hitUv * 512.0)), int2(0, 0), int2(511, 511));
+    int2   texPx = clamp(int2(floor(hitUv * clipDimF)), int2(0, 0), int2(clipMaxI, clipMaxI));
     float4 ctPt  = g_ColorClipmap.Load(int3(texPx, 0));
     if (ctPt.a < 0.05 || ctPt.a > 0.90) {
         // Fallback: probe 1 full texel further into landform for steep vertical cliff walls
         float2 deepUv = clamp((hitW.xz + dirXZLen * (cellW * 1.15) - g_ShadowParams.zw) * invClip, 0.002, 0.998);
-        int2   deepPx = clamp(int2(floor(deepUv * 512.0)), int2(0, 0), int2(511, 511));
+        int2   deepPx = clamp(int2(floor(deepUv * clipDimF)), int2(0, 0), int2(clipMaxI, clipMaxI));
         ctPt = g_ColorClipmap.Load(int3(deepPx, 0));
         if (ctPt.a < 0.05 || ctPt.a > 0.90) return false;
         hitUv = deepUv;
@@ -301,8 +315,8 @@ bool TraceLodWaterHeightfieldRefl(
 
     // 2-tap slope normal from height clipmap for realistic mountain/cliff/island shading
     float hC = g_HeightClipmap.SampleLevel(g_LinearClp, hitUv, 0) * 1023.0 - 64.0;
-    float hR = g_HeightClipmap.SampleLevel(g_LinearClp, clamp(hitUv + float2(1.0 / 512.0, 0.0), 0.002, 0.998), 0) * 1023.0 - 64.0;
-    float hD = g_HeightClipmap.SampleLevel(g_LinearClp, clamp(hitUv + float2(0.0, 1.0 / 512.0), 0.002, 0.998), 0) * 1023.0 - 64.0;
+    float hR = g_HeightClipmap.SampleLevel(g_LinearClp, clamp(hitUv + float2(invDimF, 0.0), 0.002, 0.998), 0) * 1023.0 - 64.0;
+    float hD = g_HeightClipmap.SampleLevel(g_LinearClp, clamp(hitUv + float2(0.0, invDimF), 0.002, 0.998), 0) * 1023.0 - 64.0;
     float3 hN     = normalize(float3(hC - hR, max(cellW * 0.85, 2.0), hC - hD));
     float  hNdotL = max(dot(hN, sunDir), 0.0);
     float  hFace  = lerp(0.76, 1.00, saturate(hN.y));
@@ -333,6 +347,12 @@ bool TraceLodWaterHeightfieldRefl(
 PSOut PSLodTerrain(VSOut i) {
     PSOut o;
     float3 relPos = i.worldPos - g_CamPos.xyz;
+    // Strict hardware-level horizontal XZ near-disk clip BEFORE Reverse-Z depth write:
+    // Prevents any near-camera LOD from writing depth (occluding distant mountains behind an invisible mask!)
+    // or popping into view inside the loaded native chunk disk!
+    float  distXZ      = length(relPos.xz);
+    float  innerClipXZ = max(g_ClipmapParams.y - 16.0, 32.0);
+    clip(distXZ - innerClipXZ);
     float  dist   = length(relPos);
     o.linearDepth = dist;
 
@@ -667,7 +687,9 @@ PSOut PSLodTerrain(VSOut i) {
         float clipSize = max(g_ClipmapParams.x, 64.0);
         float2 cuv = (i.worldPos.xz - g_ShadowParams.zw) / clipSize;
         if (cuv.x > 0.01 && cuv.x < 0.99 && cuv.y > 0.01 && cuv.y < 0.99) {
-            const float stepUv = 1.5 / 512.0;
+            uint cwT = 512u, chT = 512u;
+            g_ColorClipmap.GetDimensions(cwT, chT);
+            const float stepUv = 1.5 * rcp(max(float(cwT), 256.0));
             static const float2 kTownOff[4] = {
                 float2(-stepUv, 0.0), float2(stepUv, 0.0), float2(0.0, -stepUv), float2(0.0, stepUv)
             };

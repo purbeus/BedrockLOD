@@ -1339,7 +1339,7 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     const float  dl0Width    = lowVram
         ? std::clamp(192.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.35f, 128.0f, 192.0f)
         : std::clamp(320.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.55f, 160.0f, 320.0f);
-    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 192.0f);
+    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 96.0f);
     const float  dl0Outer    = std::min(maxR, nativeBlocks + dl0Width);
     const float  dl1Outer    = std::min(maxR, std::max(768.0f,  dl0Outer + 256.0f));
     const float  dl2Outer    = std::min(maxR, std::max(1536.0f, dl1Outer + 512.0f));

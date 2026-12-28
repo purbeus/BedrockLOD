@@ -52,11 +52,13 @@ float4 PSLodComposite(VSOut i) : SV_Target0 {
     float natDist   = LinearizeNativeDepth(rawNatD, nearP, farP, g_Sizes.z);
     bool  natSky    = (natDist > 5e5);
 
-    // Strict hardware-depth handoff in standalone mode too: native chunks ALWAYS win 100% (never overwrite real chunks!).
+    // Strict hardware-depth handoff in standalone mode too: native chunks ALWAYS win 100% (never overwrite real chunks!),
+    // and feather cleanly at innerClip (paired with PSLodTerrain's near-disk XZ clip -> zero near-camera LODs!).
     if (!natSky) {
         discard;
     }
-    float lodWeight = smoothstep(8.0, 14.0, lodDist);
+    float innerClip = max(fadeStart - 16.0, 32.0);
+    float lodWeight = smoothstep(innerClip, innerClip + 12.0, lodDist);
     if (lodWeight <= 0.001) {
         discard;
     }

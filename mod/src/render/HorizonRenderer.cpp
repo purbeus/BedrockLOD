@@ -867,6 +867,13 @@ void HorizonRenderer::SplatSectionHeightmap(
 
 bool HorizonRenderer::UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept {
     if (!mHeightClipDirty || !mHeightClipTex || !mHeightClipUpload || mMappedHeightClip == nullptr) return false;
+    // Throttle incremental 1024x1024 clipmap DMA copies to <=1 every 4 frames for smooth 1% lows during flying,
+    // while origin shifts and resets upload immediately.
+    if (!mHeightClipOriginShifted && mLastClipUploadFrame != 0ull && (mFrameCounter - mLastClipUploadFrame) < 4ull) {
+        return false;
+    }
+    mHeightClipOriginShifted = false;
+    mLastClipUploadFrame     = mFrameCounter;
     const size_t   hBytes = mHeightClipCpu.size() * sizeof(uint16_t);
     const uint64_t slot   = mFrameCounter % kFrameSlots;
     const uint64_t hOff   = slot * static_cast<uint64_t>(hBytes);
@@ -1011,9 +1018,10 @@ bool HorizonRenderer::RecordLodPasses(
             std::fill(mColorClipCpu.begin(), mColorClipCpu.end(), 0u);
             std::fill(mClipDetailCpu.begin(), mClipDetailCpu.end(), 255u);
         }
-        mClipOriginX     = newOriginX;
-        mClipOriginZ     = newOriginZ;
-        mHeightClipDirty = true;
+        mClipOriginX             = newOriginX;
+        mClipOriginZ             = newOriginZ;
+        mHeightClipDirty         = true;
+        mHeightClipOriginShifted = true;
     }
 
     // Consume pending world-switch / menu-exit arena purge BEFORE UpdateCameraAndBudget so mResidentGpuKeys
@@ -1028,7 +1036,8 @@ bool HorizonRenderer::RecordLodPasses(
         std::fill(mClipDetailCpu.begin(), mClipDetailCpu.end(), 255u);
         mLastShadowCam[0] = 1e9f; mLastShadowCam[1] = 0.0f; mLastShadowCam[2] = 1e9f;
         mShadowDirty.store(true, std::memory_order_release);
-        mHeightClipDirty  = true;
+        mHeightClipDirty         = true;
+        mHeightClipOriginShifted = true;
     }
 
     // Extract horizontal camera forward vector (-Z_view row-major column 2 -> (-view[2], -view[10])) for view-cone priority
@@ -1121,7 +1130,7 @@ bool HorizonRenderer::RecordLodPasses(
         if (k.detailLevel <= 4u) mFullyCoveredScratch.insert(k);
     }
     {
-        const float dl0Inner = std::max(0.0f, nativeBlocks - 192.0f);
+        const float dl0Inner = std::max(0.0f, nativeBlocks - 96.0f);
         if (dl0Inner > 0.0f) {
             const float dl0InnerSq = dl0Inner * dl0Inner;
             const int32_t cSx0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[0] / 64.0f));
@@ -1463,12 +1472,15 @@ bool HorizonRenderer::RecordLodPasses(
     cmdList->OMSetRenderTargets(2u, rtvs, FALSE, &mainDsv);
     cmdList->SetPipelineState(mTerrainPso.Get());
 
-    // Exact 6-plane Gribb-Hartmann Reverse-Z frustum culling (cuts 65-75% of off-screen section draws & vertices!)
+    // Exact 6-plane Gribb-Hartmann Reverse-Z frustum culling + inner native-disk culling
+    // (skips off-screen sections AND sections completely inside innerClipXZ that PSLodTerrain discards!)
     FrustumPlane frustum[6]{};
     ExtractReverseZFrustumPlanes(cb.viewProj, frustum);
     const float camX = mFrameIn.cameraPos[0];
     const float camY = mFrameIn.cameraPos[1];
     const float camZ = mFrameIn.cameraPos[2];
+    const float innerClipXZ   = std::max(fadeStart - 16.0f, 32.0f);
+    const float innerClipXZSq = innerClipXZ * innerClipXZ;
 
     uint32_t terrainDraws   = 0u;
     uint32_t culledSections = 0u;
@@ -1481,12 +1493,17 @@ bool HorizonRenderer::RecordLodPasses(
         const float maxX = minX + secSize;
         const float minZ = static_cast<float>(sl->originZ) - camZ;
         const float maxZ = minZ + secSize;
+        // Skip sections completely inside the native inner-clip disk (zero wasted GPU raster inside camera disk!)
+        const float farXAbs = std::max(std::fabs(minX), std::fabs(maxX));
+        const float farZAbs = std::max(std::fabs(minZ), std::fabs(maxZ));
+        if (farXAbs * farXAbs + farZAbs * farZAbs < innerClipXZSq) {
+            ++culledSections;
+            continue;
+        }
         float minY = static_cast<float>(sl->minY) - camY;
         const float maxY = static_cast<float>(sl->maxY) - camY;
         if (curvCoeff > 1e-8f) {
-            const float farX = std::max(std::fabs(minX), std::fabs(maxX));
-            const float farZ = std::max(std::fabs(minZ), std::fabs(maxZ));
-            const float farD = std::max(0.0f, std::hypot(farX, farZ) - std::max(fadeEnd, 128.0f));
+            const float farD = std::max(0.0f, std::hypot(farXAbs, farZAbs) - std::max(fadeEnd, 128.0f));
             minY -= farD * farD * curvCoeff;
         }
         if (!AabbIntersectsFrustum(frustum, minX, minY, minZ, maxX, maxY, maxZ)) {
@@ -1560,7 +1577,7 @@ bool HorizonRenderer::RecordLodPasses(
     auto tel = core::SettingsManager::Instance().Telemetry();
     tel.vramTier              = isLowTier ? 1u : 0u;
     const uint64_t rtBytes    = static_cast<uint64_t>(ctx.outputWidth) * ctx.outputHeight * (mColorFmt == DXGI_FORMAT_R11G11B10_FLOAT ? 12ull : 16ull);
-    const uint64_t shadBytes  = static_cast<uint64_t>(mShadowMapRes) * mShadowMapRes * 2ull + 512ull * 512ull * 6ull;
+    const uint64_t shadBytes  = static_cast<uint64_t>(mShadowMapRes) * mShadowMapRes * 2ull + static_cast<uint64_t>(kHeightClipDim) * kHeightClipDim * 6ull;
     tel.lodVramUsedMb         = static_cast<uint32_t>((mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024ull * 1024ull));
     tel.lodVramCapMb          = isLowTier ? 128u : 384u;
     if (dxgiBudg > 0u) { tel.dxgiLocalUsedMb = dxgiUsed; tel.dxgiLocalBudgetMb = dxgiBudg; }

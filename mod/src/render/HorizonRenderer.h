@@ -99,7 +99,7 @@ private:
     void BakeStaticSrvsForSlot(ID3D12Device* device, uint32_t slot) noexcept;
 
     static constexpr uint32_t kFrameSlots     = 4u;
-    static constexpr uint32_t kHeightClipDim  = 512u;
+    static constexpr uint32_t kHeightClipDim  = 1024u;
     static constexpr uint32_t kTsQueriesPerSlot = 2u;
 
     std::mutex               mMutex;
@@ -172,6 +172,8 @@ private:
     float                                        mClipOriginZ = -2048.0f;
     float                                        mClipSizeBlocks = 4096.0f;
     bool                                         mHeightClipDirty = true;
+    bool                                         mHeightClipOriginShifted = false;
+    uint64_t                                     mLastClipUploadFrame = 0ull;
 
     struct DrawItem {
         const SectionGpuSlice* slice            = nullptr;
