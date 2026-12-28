@@ -502,7 +502,7 @@ PSOut PSLodTerrain(VSOut i) {
         float  nightComp  = isInterop ? rcp(max(scale, 0.20)) : 1.0;
         float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.022, 0.032, 0.048));
         float  folSss     = isFoliage ? (max(-dot(N, L), 0.0) * 0.24 * effSunVis * dayFactor) : 0.0;
-        float  sunGain    = isFoliage ? 1.24 : 1.66;
+        float  sunGain    = isFoliage ? 1.10 : 1.34;
         float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim + folSss) * effSunVis * sunGain * dayFactor);
         float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * faceShade * ao * nightFactor * 0.72 * nightComp);
 

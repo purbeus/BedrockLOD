@@ -406,20 +406,24 @@ void ExpandCoarseColumnsV2To64x64(
             const uint32_t xn = std::min<uint32_t>(static_cast<uint32_t>(std::lround(cx)), coarseDim - 1u);
 
             BedrockHostColumnV2 dst = coarse[zn * coarseDim + xn];
-            // Smooth Overworld single-surface terrain height bilinearly while keeping multi-span Nether/End crisp
-            if (dimId == 0 && dst.spanCount == 1u &&
-                (dst.spans[0].flags & (BEDROCK_SPAN_FLAG_WATER | BEDROCK_SPAN_FLAG_LAVA)) == 0u) {
-                const auto& c00 = coarse[z0 * coarseDim + x0];
-                const auto& c10 = coarse[z0 * coarseDim + x1];
-                const auto& c01 = coarse[z1 * coarseDim + x0];
-                const auto& c11 = coarse[z1 * coarseDim + x1];
-                auto topYOf = [&](const BedrockHostColumnV2& c) noexcept -> float {
-                    return (c.spanCount > 0u) ? static_cast<float>(c.spans[c.spanCount - 1u].yTop) : static_cast<float>(dst.spans[0].yTop);
-                };
-                const float y0 = topYOf(c00) + (topYOf(c10) - topYOf(c00)) * tx;
-                const float y1 = topYOf(c01) + (topYOf(c11) - topYOf(c01)) * tx;
-                const int16_t iy = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(y0 + (y1 - y0) * tz)), kWorldMinY, 319));
-                dst.spans[0].yTop = std::max(dst.spans[0].yBottom, iy);
+            // Smooth Overworld topmost solid surface height bilinearly (including multi-span cliffs/overhangs!)
+            // while keeping Nether/End multi-span caverns crisp
+            if (dimId == 0 && dst.spanCount >= 1u) {
+                const uint32_t topIdx = std::min<uint32_t>(dst.spanCount, BEDROCK_HOST_MAX_SPANS) - 1u;
+                if ((dst.spans[topIdx].flags & (BEDROCK_SPAN_FLAG_WATER | BEDROCK_SPAN_FLAG_LAVA)) == 0u) {
+                    const auto& c00 = coarse[z0 * coarseDim + x0];
+                    const auto& c10 = coarse[z0 * coarseDim + x1];
+                    const auto& c01 = coarse[z1 * coarseDim + x0];
+                    const auto& c11 = coarse[z1 * coarseDim + x1];
+                    auto topYOf = [&](const BedrockHostColumnV2& c) noexcept -> float {
+                        return (c.spanCount > 0u) ? static_cast<float>(c.spans[std::min<uint32_t>(c.spanCount, BEDROCK_HOST_MAX_SPANS) - 1u].yTop)
+                                                  : static_cast<float>(dst.spans[topIdx].yTop);
+                    };
+                    const float y0 = topYOf(c00) + (topYOf(c10) - topYOf(c00)) * tx;
+                    const float y1 = topYOf(c01) + (topYOf(c11) - topYOf(c01)) * tx;
+                    const int16_t iy = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(std::lround(y0 + (y1 - y0) * tz)), kWorldMinY, 319));
+                    dst.spans[topIdx].yTop = std::max(dst.spans[topIdx].yBottom, iy);
+                }
             }
             out64[z * kSectionGridDim + x] = dst;
         }

@@ -52,15 +52,11 @@ float4 PSLodComposite(VSOut i) : SV_Target0 {
     float natDist   = LinearizeNativeDepth(rawNatD, nearP, farP, g_Sizes.z);
     bool  natSky    = (natDist > 5e5);
 
-    float lodWeight = 0.0;
-    if (natSky) {
-        lodWeight = smoothstep(fadeStart * 0.55, fadeStart * 0.95, lodDist);
-    } else if (natDist >= fadeStart && lodDist >= fadeStart * 0.70) {
-        float ign   = frac(52.9829189 * frac(dot(float2(px), float2(0.06711056, 0.00583715))));
-        float bandT = saturate((natDist - fadeStart) * rcp(max(fadeEnd - fadeStart, 1.0)));
-        lodWeight   = smoothstep(0.0, 1.0, saturate(bandT + (ign - 0.5) * 0.40));
+    // Strict hardware-depth handoff in standalone mode too: native chunks ALWAYS win 100% (never overwrite real chunks!).
+    if (!natSky) {
+        discard;
     }
-
+    float lodWeight = smoothstep(8.0, 14.0, lodDist);
     if (lodWeight <= 0.001) {
         discard;
     }
