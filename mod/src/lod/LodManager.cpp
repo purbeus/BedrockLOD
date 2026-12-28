@@ -2318,12 +2318,10 @@ void LodManager::LivePatchLoop() {
                     bool    sawWater     = false;
 
                     if (beg < end && end <= live->spans.size()) {
-                        int32_t lowestNewBot = 384;
                         for (uint16_t si = beg; si < end; ++si) {
                             const BedrockLodLiveSpanV1& sp = live->spans[si];
                             const int32_t sTop = std::clamp<int32_t>(sp.yTop, kWorldMinY, 384);
                             const int32_t sBot = std::clamp<int32_t>(sp.yBottom, kWorldMinY, sTop);
-                            lowestNewBot = std::min(lowestNewBot, sBot);
                             const uint32_t sH  = static_cast<uint32_t>(std::clamp(sTop - sBot + 1, 1, 1024));
                             const bool isWater = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_WATER) != 0u;
                             if (isWater) {
@@ -2360,45 +2358,53 @@ void LodManager::LivePatchLoop() {
                             if (!wroteAny || sTop > topY) topY = sTop;
                             wroteAny = true;
                         }
-                        // Bidirectional partial-subchunk merge: preserve existing ground when sky-only arrives,
-                        // AND preserve existing sky builds (airships, sphere towers Y>=80) above the highest
-                        // captured subchunk in live->subchunkMask! Explicit block edits bypass upper preservation.
-                        if (!existing.Empty()) {
-                            const uint32_t eb = existing.colOffsets[secCol];
-                            const uint32_t ee = existing.colOffsets[secCol + 1u];
-                            if ((live->subchunkMask & 0x0FFu) == 0u) {
-                                for (uint32_t ei = eb; ei < ee; ++ei) {
-                                    const ColumnSpan esp = existing.spans[ei];
-                                    if (esp.YTopWorld() < lowestNewBot - 1) {
-                                        outSec.spans.push_back(esp);
-                                        if (!wroteAny || esp.YTopWorld() > topY) topY = esp.YTopWorld();
-                                        wroteAny = true;
+                        // Exact 24-bit per-subchunk bidirectional partial merge:
+                        // Whenever a partial Realms/client chunk snapshot lacks specific subchunk bits in live->subchunkMask
+                        // (e.g. ground cy=-4..5 arrived while upper airship cy=7..10 had not yet streamed, or vice-versa),
+                        // preserve every existing span whose subchunks are NOT covered by live->subchunkMask!
+                        // Explicit block edits bypass preservation so intentional player demolitions always update immediately.
+                        if (!existing.Empty() && !live->isBlockEdit && live->subchunkMask != 0u) {
+                            const uint32_t eb       = existing.colOffsets[secCol];
+                            const uint32_t ee       = existing.colOffsets[secCol + 1u];
+                            const uint32_t colStart = outSec.colOffsets[secCol];
+                            const uint32_t colNewEnd = static_cast<uint32_t>(outSec.spans.size());
+                            bool           addedExisting = false;
+                            for (uint32_t ei = eb; ei < ee; ++ei) {
+                                const ColumnSpan esp  = existing.spans[ei];
+                                const int32_t    eBot = esp.YBottomWorld();
+                                const int32_t    eTop = esp.YTopWorld();
+                                const int32_t    sLo  = std::clamp((eBot >> 4) + 4, 0, 23);
+                                const int32_t    sHi  = std::clamp((eTop >> 4) + 4, 0, 23);
+                                uint32_t         eSubMask = 0u;
+                                for (int32_t sb = sLo; sb <= sHi; ++sb) {
+                                    eSubMask |= (1u << static_cast<uint32_t>(sb));
+                                }
+                                // Only preserve spans strictly outside the captured subchunks of this snapshot
+                                if ((eSubMask & live->subchunkMask) != 0u) continue;
+                                // Never overlap any newly captured span in [colStart, colNewEnd)
+                                bool overlapsNew = false;
+                                for (uint32_t ni = colStart; ni < colNewEnd; ++ni) {
+                                    const ColumnSpan& nsp = outSec.spans[ni];
+                                    if (!(eTop < nsp.YBottomWorld() || eBot > nsp.YTopWorld())) {
+                                        overlapsNew = true;
+                                        break;
                                     }
                                 }
+                                if (overlapsNew) continue;
+                                outSec.spans.push_back(esp);
+                                if (!wroteAny || eTop > topY) topY = eTop;
+                                wroteAny      = true;
+                                addedExisting = true;
                             }
-                            if (!live->isBlockEdit && live->subchunkMask != 0u) {
-                                int32_t maxLiveSubY = -4;
-                                for (uint32_t b = 0u; b < 24u; ++b) {
-                                    if ((live->subchunkMask & (1u << b)) != 0u) {
-                                        maxLiveSubY = static_cast<int32_t>(b) - 4;
+                            if (addedExisting) {
+                                // Keep column spans strictly sorted top-to-bottom (highest YTopWorld first)
+                                std::sort(
+                                    outSec.spans.begin() + colStart,
+                                    outSec.spans.end(),
+                                    [](const ColumnSpan& a, const ColumnSpan& b) noexcept {
+                                        return a.YTopWorld() > b.YTopWorld();
                                     }
-                                }
-                                const int32_t  liveCoveredTopY = (maxLiveSubY + 1) * 16 - 1;
-                                const int32_t  keepFloorY      = std::max(liveCoveredTopY, 79);
-                                const uint32_t colStart        = outSec.colOffsets[secCol];
-                                const int32_t  highestNewTop   = wroteAny ? topY : kWorldMinY;
-                                std::vector<ColumnSpan> upperKeep;
-                                for (uint32_t ei = eb; ei < ee; ++ei) {
-                                    const ColumnSpan esp = existing.spans[ei];
-                                    if (esp.YBottomWorld() > keepFloorY && esp.YBottomWorld() > highestNewTop + 1) {
-                                        upperKeep.push_back(esp);
-                                        if (!wroteAny || esp.YTopWorld() > topY) topY = esp.YTopWorld();
-                                        wroteAny = true;
-                                    }
-                                }
-                                if (!upperKeep.empty()) {
-                                    outSec.spans.insert(outSec.spans.begin() + colStart, upperKeep.begin(), upperKeep.end());
-                                }
+                                );
                             }
                         }
                     }

@@ -185,6 +185,67 @@ float SampleTier2HeightfieldShadow(float3 worldPos, float3 L) {
     return vis;
 }
 
+// 1:1 Analytical Sky Reflection matching VibrantPT sky.hlsli (EvaluateSkyNoCloudsEx):
+// Reproduces exact sunrise/sunset rose-pink & golden-peach twilight gradient, daytime cobalt gradient,
+// Mie solar aureole/glare, and midnight slate-navy so LOD ocean water matches native VibrantPT water seamlessly!
+float3 EvaluateLodWaterSkyRefl(float3 R, float3 sunDir, float sunEl, float rain) {
+    float3 d       = normalize(R);
+    float  up      = saturate(d.y);
+    float  cosSun  = dot(d, sunDir);
+    float  VdotSM1 = saturate(cosSun); VdotSM1 *= VdotSM1;
+    float  VdotSM2 = VdotSM1 * VdotSM1;
+
+    float dayT     = smoothstep(-0.04, 0.34, sunEl);
+    float noonT    = smoothstep(0.14, 0.62, sunEl);
+    float invNoon  = 1.0 - noonT;
+    float nightF   = saturate((-sunEl - 0.02) / 0.14);
+    float twilight = saturate(1.0 - abs(sunEl - 0.03) / 0.20) * smoothstep(-0.15, -0.02, sunEl) * (1.0 - 0.60 * rain);
+    float sw       = 1.60;
+
+    float3 dayZen  = max(g_SkyZenith.rgb, float3(0.02, 0.04, 0.08)) * float3(0.92, 1.02, 1.18);
+    float3 dayHor  = lerp(max(g_SkyHorizon.rgb, float3(0.02, 0.03, 0.05)) * float3(1.08, 1.04, 1.06),
+                          float3(1.38, 0.86, 0.50) * sw,
+                          invNoon * (0.45 + 0.35 * VdotSM1) * (1.0 - 0.70 * rain));
+    float3 dayMid  = lerp(dayZen * 1.18, dayHor * 0.98, 0.52);
+    float  vGrad   = pow(max(1.0 - up, 0.0), 1.85);
+    float  hGrad   = pow(max(1.0 - up, 0.0), 3.4);
+    float3 daySky  = lerp(lerp(dayZen, dayMid, vGrad), dayHor, hGrad);
+
+    float3 twiZen  = float3(0.036, 0.044, 0.235);
+    float3 twiMid  = float3(0.340, 0.190, 0.285);
+    float3 twiHor  = float3(1.120, 0.500, 0.215) * sw;
+    float3 twiSun  = float3(1.480, 0.680, 0.220) * sw;
+    float  twiUp1  = pow(max(1.0 - up, 0.0), 1.55);
+    float  twiUp2  = pow(max(1.0 - up, 0.0), 3.2);
+    float3 twiSky  = lerp(lerp(twiZen, twiMid, twiUp1), twiHor, twiUp2);
+    twiSky         = lerp(twiSky, twiSun, twiUp2 * VdotSM1 * 0.72);
+    float  twiPk   = max(twiSky.r, max(twiSky.g, twiSky.b));
+    if (twiPk > 1.10) {
+        float tL = dot(twiSky, float3(0.2126, 0.7152, 0.0722));
+        twiSky   = lerp(twiSky, float3(tL * 1.18, tL * 0.88, tL * 0.68), saturate((twiPk - 1.10) * 0.35));
+    }
+
+    float3 nightZen = float3(0.0009, 0.0026, 0.0068);
+    float3 nightMid = float3(0.0032, 0.0080, 0.0158);
+    float3 nightHor = float3(0.0095, 0.0185, 0.0305);
+    float  nUp1     = pow(max(1.0 - up, 0.0), 1.45);
+    float  nUp2     = pow(max(1.0 - up, 0.0), 2.80);
+    float3 nightSky = lerp(lerp(nightZen, nightMid, nUp1), nightHor, nUp2);
+
+    float3 skyCol   = lerp(lerp(daySky, nightSky, nightF), twiSky, twilight * 0.92);
+    skyCol         += dayMid * (VdotSM2 * 0.16 * dayT * (1.0 - rain));
+
+    float  glareCos = saturate(cosSun);
+    float  g2 = glareCos * glareCos; float g4 = g2 * g2; float g8 = g4 * g4;
+    float  glare    = (0.075 * rcp(1.0 - 0.925 * g8) - 0.075) * (1.0 - 0.55 * rain);
+    float3 glareCol = lerp(float3(0.38, 0.50, 0.66), float3(1.15, 0.88, 0.62) * sw, dayT);
+    skyCol         += glareCol * (glare * lerp(0.28, 0.55, dayT) * (0.55 + 0.45 * hGrad));
+
+    float  sLuma    = dot(skyCol, float3(0.2126, 0.7152, 0.0722));
+    skyCol          = lerp(skyCol, float3(sLuma * 0.92, sLuma * 0.97, sLuma * 1.06), 0.55 * rain) * (1.0 - 0.35 * rain);
+    return max(skyCol, 0.0);
+}
+
 // Crisp world-space blocky cloud reflection aligned 1:1 with VibrantPT's EvaluateBlockyCloudsEx grid
 // (pure world-space: zero SSR edge/occlusion artifacts, zero domain-warped ovals, works at every camera angle!)
 float3 ApplyLodCloudReflection(
@@ -192,6 +253,7 @@ float3 ApplyLodCloudReflection(
     float3 reflDir,
     float3 skyRefl,
     float  dayFactor,
+    float  twilightW,
     float  rain,
     float3 sunRad,
     float3 skyBase
@@ -219,13 +281,15 @@ float3 ApplyLodCloudReflection(
     float  cAlpha   = smoothstep(thr - edgeSoft, thr + edgeSoft, dens) * (1.0 - smoothstep(1150.0, 2450.0, tC));
     if (cAlpha <= 0.01) return skyRefl;
 
-    // Match EvaluateSingleCloudDeck sunlit underside brightness & cool-white daytime tint (no muddy grey ovals!)
+    // Match EvaluateSingleCloudDeck sunlit underside brightness & twilight rose-peach tint!
     float  sunCore    = saturate((dens - thr) * 3.2);
     float3 dayCloud   = lerp(skyBase * 0.96 + float3(0.14, 0.16, 0.20),
                              float3(0.95, 0.97, 1.00) + sunRad * 0.28,
                              0.54 + 0.26 * sunCore) * (1.0 - 0.40 * rain);
-    float3 nightCloud = float3(0.012, 0.018, 0.032) * (1.0 - 0.35 * rain);
-    float3 cloudCol   = lerp(nightCloud, dayCloud, dayFactor);
+    float3 twiCloud   = lerp(float3(0.42, 0.26, 0.34), float3(1.18, 0.64, 0.42), 0.35 + 0.45 * sunCore) * (1.0 - 0.45 * rain);
+    float3 nightCloud = float3(0.010, 0.015, 0.028) * (1.0 - 0.35 * rain);
+    float3 litCloud   = lerp(dayCloud, twiCloud, twilightW * 0.85);
+    float3 cloudCol   = lerp(nightCloud, litCloud, max(dayFactor, twilightW * 0.65));
     float  angleFade  = lerp(0.55, 0.88, smoothstep(0.03, 0.28, reflDir.y));
     return lerp(skyRefl, cloudCol, cAlpha * angleFade);
 }
@@ -654,21 +718,20 @@ PSOut PSLodTerrain(VSOut i) {
                 waterBase       = lerp(waterBase, float3(0.75, 0.84, 0.90) * scale * (0.55 + 0.45 * effSunVis), foamAmt);
             }
 
-            float3 skyRefl = max(lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, saturate(R.y * 0.65 + 0.15)), float3(0.0, 0.0, 0.0));
-            float  rLuma   = dot(skyRefl, float3(0.2126, 0.7152, 0.0722));
-            skyRefl        = lerp(skyRefl, float3(rLuma * 0.92, rLuma * 0.97, rLuma * 1.06), 0.55 * rain) * (1.0 - 0.38 * rain);
-            skyRefl        = lerp(min(skyRefl, float3(0.007, 0.013, 0.024)), skyRefl, dayFactor);
-            float  reflExp = isInterop ? lerp(0.20, 0.58, dayFactor) : scale;
+            // 1:1 VibrantPT sky & cloud reflection exposure (1.0x HDR in interop, matching translucent_composite.hlsl!)
+            float  twilightReflW = saturate(1.0 - abs(sunEl - 0.03) / 0.20) * smoothstep(-0.15, -0.02, sunEl) * (1.0 - 0.60 * rain);
+            float3 skyRefl       = EvaluateLodWaterSkyRefl(R, L, sunEl, rain);
+            float  reflExp       = isInterop ? 1.0 : scale;
             float3 scaledSkyRefl = skyRefl * reflExp;
-            float3 envRefl = scaledSkyRefl;
+            float3 envRefl       = scaledSkyRefl;
             if ((vFlags & LOD_VFLAG_WATER_REFLECTIONS) != 0u) {
-                float3 skyWithClouds = ApplyLodCloudReflection(i.worldPos, R, skyRefl, dayFactor, rain, sunRad, effSkyBase) * reflExp;
+                float3 skyWithClouds = ApplyLodCloudReflection(i.worldPos, R, skyRefl, dayFactor, twilightReflW, rain, sunRad, effSkyBase) * reflExp;
                 float3 terrRefl;
                 envRefl = TraceLodWaterHeightfieldRefl(i.worldPos, R, L, dayFactor, nightFactor, rain, sunRad, effSkyBase, skyWithClouds, scale, reflExp, terrRefl)
                     ? terrRefl : skyWithClouds;
             }
             outRgb = lerp(waterBase, envRefl, fresnel)
-                   + sunRad * (sunSpec * 0.52 * scale)
+                   + sunRad * (sunSpec * (isInterop ? 1.15 : (0.52 * scale)))
                    + float3(0.03, 0.05, 0.09) * (moonSpec * 0.26 * scale);
         }
     } else if (dimId == 1u) {
