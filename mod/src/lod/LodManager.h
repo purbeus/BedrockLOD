@@ -51,6 +51,7 @@ public:
         bool        lowVramTier
     ) noexcept;
 
+    void SetActiveDimChunkSource(void* dimChunkSource) noexcept;
     void NotifyLiveChunkBuilt(int32_t cx, int32_t cy, int32_t cz, void* chunkSource = nullptr) noexcept;
     void NotifyLiveBlockChanged(int32_t bx, int32_t by, int32_t bz, void* chunkSource = nullptr) noexcept;
     void OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noexcept;
@@ -98,6 +99,8 @@ public:
     [[nodiscard]] uint32_t HostGenQueueDepth() const noexcept { return mHostGenQueueDepth.load(std::memory_order_relaxed); }
     [[nodiscard]] int32_t  ActiveDimensionId() const noexcept { return mActiveDimId.load(std::memory_order_relaxed); }
     [[nodiscard]] bool     IsHostApiConnected() const noexcept { return mHostApiConnected.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t LastMaskedChunkCount() const noexcept { return mLastMaskedChunks.load(std::memory_order_relaxed); }
+    [[nodiscard]] int32_t  LastHostLoadedChunkCount() const noexcept { return mLastHostLoadedChunks.load(std::memory_order_relaxed); }
     [[nodiscard]] BedrockHostWorldMetaV1 HostWorldMeta() const noexcept;
 
 private:
@@ -196,14 +199,17 @@ private:
         }
     };
     struct LiveChunkMaskEntry {
-        uint32_t subchunkBits = 0u;   // bits 0..23 = cy=-4..19, bit 31 = FULL_COLUMN settled
-        uint64_t firstSeenMs  = 0ull;
-        uint64_t lastSeenMs   = 0ull;
+        uint32_t subchunkBits    = 0u;   // bits 0..23 = cy=-4..19, bit 31 = FULL_COLUMN settled
+        uint64_t firstSeenMs     = 0ull;
+        uint64_t lastSeenMs      = 0ull;
+        bool     builtByRenderer = false;
     };
 
     mutable std::mutex                                           mLiveMaskMutex;
     std::unordered_map<Chunk2DKey, LiveChunkMaskEntry, Chunk2DKeyHash> mLiveNativeChunks;
     std::atomic<void*>                                           mLiveChunkSource{ nullptr };
+    std::atomic<uint32_t>                                        mLastMaskedChunks{ 0u };
+    std::atomic<int32_t>                                         mLastHostLoadedChunks{ -1 };
 
     std::atomic<uint32_t> mSeederQueueDepth{ 0u };
     std::atomic<uint32_t> mSeededChunksTotal{ 0u };

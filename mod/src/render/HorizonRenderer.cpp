@@ -1237,30 +1237,17 @@ bool HorizonRenderer::RecordLodPasses(
     for (const auto& [k, _] : mResidentDesiredScratch) {
         if (k.detailLevel <= 4u) mFullyCoveredScratch.insert(k);
     }
+    // Mark any DL0 section whose 4x4 chunks are 100% settled-native-masked as covered so DL1 never falls back over real chunks
+    // (replaces old circular dl0Inner heuristic -> zero Realms void moats & zero close-range LOD overlap!)
     {
-        const float dl0Inner = std::max(0.0f, nativeBlocks - 96.0f);
-        if (dl0Inner > 0.0f) {
-            const float dl0InnerSq = dl0Inner * dl0Inner;
-            const int32_t cSx0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[0] / 64.0f));
-            const int32_t cSz0 = static_cast<int32_t>(std::floor(mFrameIn.cameraPos[2] / 64.0f));
-            const int32_t rad0 = static_cast<int32_t>(std::ceil(dl0Inner / 64.0f)) + 1;
-            for (int32_t dz = -rad0; dz <= rad0; ++dz) {
-                for (int32_t dx = -rad0; dx <= rad0; ++dx) {
-                    const int32_t sx = cSx0 + dx;
-                    const int32_t sz = cSz0 + dz;
-                    const float minX = static_cast<float>(sx) * 64.0f;
-                    const float maxX = minX + 64.0f;
-                    const float minZ = static_cast<float>(sz) * 64.0f;
-                    const float maxZ = minZ + 64.0f;
-                    const float dMinX = std::fabs(minX - mFrameIn.cameraPos[0]);
-                    const float dMaxX = std::fabs(maxX - mFrameIn.cameraPos[0]);
-                    const float dMinZ = std::fabs(minZ - mFrameIn.cameraPos[2]);
-                    const float dMaxZ = std::fabs(maxZ - mFrameIn.cameraPos[2]);
-                    const float fx = (dMinX > dMaxX) ? dMinX : dMaxX;
-                    const float fz = (dMinZ > dMaxZ) ? dMinZ : dMaxZ;
-                    if (fx * fx + fz * fz < dl0InnerSq) {
-                        mFullyCoveredScratch.insert(lod::SectionKey{ 0u, sx, sz });
-                    }
+        const int32_t minSx = (mNativeMaskOriginX >= 0) ? (mNativeMaskOriginX >> 2) : -(((-mNativeMaskOriginX) + 3) >> 2);
+        const int32_t minSz = (mNativeMaskOriginZ >= 0) ? (mNativeMaskOriginZ >> 2) : -(((-mNativeMaskOriginZ) + 3) >> 2);
+        const int32_t maxSx = minSx + static_cast<int32_t>(kNativeMaskDim / 4u);
+        const int32_t maxSz = minSz + static_cast<int32_t>(kNativeMaskDim / 4u);
+        for (int32_t sz = minSz; sz <= maxSz; ++sz) {
+            for (int32_t sx = minSx; sx <= maxSx; ++sx) {
+                if (IsDl0SectionFullyNativeMasked(sx, sz)) {
+                    mFullyCoveredScratch.insert(lod::SectionKey{ 0u, sx, sz });
                 }
             }
         }
@@ -1313,6 +1300,7 @@ bool HorizonRenderer::RecordLodPasses(
     const float dl3OutSq   = dl3OutDraw * dl3OutDraw;
 
     for (const auto& [k, sl] : mResidentDesiredScratch) {
+        if (k.detailLevel == 0u && IsDl0SectionFullyNativeMasked(k.secX, k.secZ)) continue;
         const uint32_t qMask = computeCoveredChildMask(k);
         if (k.detailLevel >= 1u && qMask == 0xFu) continue;
         if (k.detailLevel >= 4u) {
@@ -1457,15 +1445,18 @@ bool HorizonRenderer::RecordLodPasses(
         (cfg.enablePlanetaryCurvature      ? (1u << 6) : 0u) |
         (((mFrameIn.visualFlags & BEDROCK_LOD_VFLAG_DITHER_TRACER) != 0u) ? (1u << 7) : 0u) |
         (effectiveWaterRefl                ? (1u << 8) : 0u);
-    cb.visualFlags[1]   = mPackGrassShiftRgb24;
-    cb.visualFlags[2]   = mPackFoliageShiftRgb24;
-    cb.visualFlags[3]   = static_cast<uint32_t>(mNativeMaskOriginX);
+    cb.visualFlags[1]      = mPackGrassShiftRgb24;
+    cb.visualFlags[2]      = mPackFoliageShiftRgb24;
+    cb.visualFlags[3]      = 0u;
     const bool validShadOrigin = (std::fabs(mLastShadowCam[0]) < 1e8f && std::fabs(mLastShadowCam[2]) < 1e8f);
-    cb.shadowOrigin[0]  = validShadOrigin ? mLastShadowCam[0] : mFrameIn.cameraPos[0];
-    cb.shadowOrigin[1]  = validShadOrigin ? mLastShadowCam[1] : mFrameIn.cameraPos[1];
-    cb.shadowOrigin[2]  = validShadOrigin ? mLastShadowCam[2] : mFrameIn.cameraPos[2];
-    const uint32_t maskOrigZBits = static_cast<uint32_t>(mNativeMaskOriginZ);
-    std::memcpy(&cb.shadowOrigin[3], &maskOrigZBits, sizeof(uint32_t));
+    cb.shadowOrigin[0]     = validShadOrigin ? mLastShadowCam[0] : mFrameIn.cameraPos[0];
+    cb.shadowOrigin[1]     = validShadOrigin ? mLastShadowCam[1] : mFrameIn.cameraPos[1];
+    cb.shadowOrigin[2]     = validShadOrigin ? mLastShadowCam[2] : mFrameIn.cameraPos[2];
+    cb.shadowOrigin[3]     = 0.0f;
+    cb.nativeMaskParams[0] = mNativeMaskOriginX;
+    cb.nativeMaskParams[1] = mNativeMaskOriginZ;
+    cb.nativeMaskParams[2] = static_cast<int32_t>(kNativeMaskDim);
+    cb.nativeMaskParams[3] = (mLastMaskUploadFrame > 0ull) ? 1 : 0;
 
     const uint64_t cbOff = static_cast<uint64_t>(slot) * 1024ull;
     std::memcpy(mMappedCb + cbOff, &cb, sizeof(cb));
@@ -1722,11 +1713,13 @@ bool HorizonRenderer::RecordLodPasses(
     if (mLastStatsLogMs == 0ull || (nowMs - mLastStatsLogMs) >= 5000ull) {
         mLastStatsLogMs = nowMs;
         const double vramMbF = static_cast<double>(mArena.ArenaBytes() + mArena.StagingBytes() + rtBytes + shadBytes) / (1024.0 * 1024.0);
-        core::LogFormat("INFO", "[HorizonStats] sections=%u/%u(culled=%u) quads=%u drawCalls=%u shadowDraws=%u lodGpuMs=%.2f lodCpuMs=%.2f shadowMs=%.2f lodVramMB=%.1f dxgiVram=%u/%uMB real=%u gen=%u qDb=%u qGen=%u (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch tier=%s)",
+        core::LogFormat("INFO", "[HorizonStats] sections=%u/%u(culled=%u) quads=%u drawCalls=%u shadowDraws=%u lodGpuMs=%.2f lodCpuMs=%.2f shadowMs=%.2f lodVramMB=%.1f dxgiVram=%u/%uMB real=%u gen=%u qDb=%u qGen=%u mask=%u(host=%d) (mode=%s mrt=%ux%u rNat=%.1fch rLod=%dch tier=%s)",
                         terrainDraws, static_cast<uint32_t>(drawList.size()), culledSections,
                         drawnQuads, terrainDraws + shadowDraws, shadowDraws, mSmoothedGpuMs, cpuMs, shadowCpuMs, vramMbF,
                         tel.dxgiLocalUsedMb, tel.dxgiLocalBudgetMb,
                         tel.cachedSections, tel.cachedGenSections, tel.dbQueueDepth, tel.hostGenQueueDepth,
+                        lod::LodManager::Instance().LastMaskedChunkCount(),
+                        lod::LodManager::Instance().LastHostLoadedChunkCount(),
                         vibrantPtInterop ? "interop" : "standalone", ctx.outputWidth, ctx.outputHeight,
                         nativeBlocks / 16.0f, effLodCh, isLowTier ? "LowVram4GB" : "Desktop8GB+");
     }

@@ -30,10 +30,11 @@ struct alignas(16) LodFrameCBData {
     uint32_t flagsAndDim[4];
     float    cloudParams[4];    // x=windOffX, y=windOffZ, z=cloudScale, w=cloudCoverage
     float    visualParamsA[4];  // x=animTimeSec, y=cloudShadowStrength, z=curvatureCoeff, w=biomeHumidity
-    uint32_t visualFlags[4];    // x=LOD_VFLAG_*, y/z/w=0
+    uint32_t visualFlags[4];    // x=LOD_VFLAG_*, y=packGrassShift, z=packFoliageShift, w=0
     float    shadowOrigin[4];   // xyz=mLastShadowCam locked to sunViewProj, w=0
+    int32_t  nativeMaskParams[4]; // x=originChunkX, y=originChunkZ, z=maskDim(128), w=valid(1/0)
 };
-static_assert(sizeof(LodFrameCBData) == 320u, "LodFrameCBData must be 320 bytes");
+static_assert(sizeof(LodFrameCBData) == 336u, "LodFrameCBData must be 336 bytes");
 
 // Reverse-Z LOD Terrain Renderer + 2-Tier Distant Simple Shadows (D16 Shadow Map + 512^2 R16 Heightfield Clipmap)
 // + Standalone Vibrant Visuals CMD[70] Composite Pass + Live Telemetry.

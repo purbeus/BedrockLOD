@@ -239,6 +239,23 @@ typedef struct BedrockHostApiV2 {
 
     // Report active world directory path so world-specific resource_packs/ are layered on top of global packs
     void (*NotifyActiveWorldPath)(const wchar_t* worldDirPath);
+
+    // Authoritative live client Dimension::mChunkSource query (Realms & Local Worlds).
+    // Scans [originChunkX..originChunkX+gridDim-1] x [originChunkZ..originChunkZ+gridDim-1]
+    // clamped to scanRadiusChunks around (centerChunkX, centerChunkZ), filling outLoadedMask (gridDim*gridDim):
+    //   bit 31 (0x80000000u) = LevelChunk is currently loaded in client Dimension::mChunkSource
+    //   bits 0..23           = non-empty SubChunk storage present for cy = -4..+19
+    // Returns loaded chunk count (>= 0), or -1 if no active Dimension::mChunkSource is bound.
+    int32_t (*QueryLoadedChunkGridV2)(
+        int32_t   dimId,
+        int32_t   originChunkX,
+        int32_t   originChunkZ,
+        uint32_t  gridDim,
+        int32_t   centerChunkX,
+        int32_t   centerChunkZ,
+        uint32_t  scanRadiusChunks,
+        uint32_t* outLoadedMask
+    );
 } BedrockHostApiV2;
 
 typedef const BedrockHostApiV2* (*PFN_BedrockInjector_QueryHostApiV2)(uint32_t abiVersion);

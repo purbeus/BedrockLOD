@@ -218,6 +218,11 @@ bool TryReadEnvironment(
                 reinterpret_cast<FnGetDimId>(dimVtbl[st.dimGetDimIdVidx])(dim, &dimTmp);
                 if (dimTmp >= 0 && dimTmp <= 2) outDimId = dimTmp;
             }
+            // Capture full-world Dimension::mChunkSource for standalone fallback (never use RenderChunkBuilder::mLocalSource!)
+            void* dimCs = *reinterpret_cast<void* const*>(dim + st.dimChunkSource);
+            if (dimCs != nullptr) {
+                lod::LodManager::Instance().SetActiveDimChunkSource(dimCs);
+            }
             // Verified 1.26.7101.0 Dimension::mLevel (+192) & ILevel::vtbl[133]: int64_t(__fastcall*)(const void* level)
             const auto* level = *reinterpret_cast<const uint8_t* const*>(dim + st.dimLevel);
             if (level != nullptr) {
@@ -235,7 +240,8 @@ bool TryReadEnvironment(
                     static const void* sLastDim = nullptr;
                     static const void* sLastLvl = nullptr;
                     static int32_t     sLastDid = -999;
-                    if (dim != sLastDim || level != sLastLvl || outDimId != sLastDid) {
+                    const bool hostInactive = (sHostApi->IsWorldActive != nullptr && sHostApi->IsWorldActive() == 0);
+                    if (dim != sLastDim || level != sLastLvl || outDimId != sLastDid || hostInactive) {
                         sLastDim = dim; sLastLvl = level; sLastDid = outDimId;
                         sHostApi->NotifyActiveDimension(
                             const_cast<void*>(static_cast<const void*>(dim)),
@@ -447,11 +453,8 @@ void __fastcall DetourChunkBuild(void* self, void* rcg, bool a3, int a4, bool a5
             float next = (obs > prev) ? (prev * 0.85f + obs * 0.15f) : (prev * 0.995f + obs * 0.005f);
             g_SmoothedNativeChunks.store(next, std::memory_order_relaxed);
         }
-        void* chunkSrc = nullptr;
-        if (core::IsReadableUserMemory(self, g_St.rcbLocalSource + 8u)) {
-            chunkSrc = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(self) + g_St.rcbLocalSource);
-        }
-        lod::LodManager::Instance().NotifyLiveChunkBuilt(cx, cy, cz, chunkSrc);
+        // Do NOT pass RenderChunkBuilder::mLocalSource (tiny 3x3 worker window); Dimension::mChunkSource is authoritative!
+        lod::LodManager::Instance().NotifyLiveChunkBuilt(cx, cy, cz, nullptr);
         core::EndSehProbe();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         core::EndSehProbe();
