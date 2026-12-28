@@ -447,7 +447,11 @@ void __fastcall DetourChunkBuild(void* self, void* rcg, bool a3, int a4, bool a5
             float next = (obs > prev) ? (prev * 0.85f + obs * 0.15f) : (prev * 0.995f + obs * 0.005f);
             g_SmoothedNativeChunks.store(next, std::memory_order_relaxed);
         }
-        lod::LodManager::Instance().NotifyLiveChunkBuilt(cx, cy, cz);
+        void* chunkSrc = nullptr;
+        if (core::IsReadableUserMemory(self, g_St.rcbLocalSource + 8u)) {
+            chunkSrc = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(self) + g_St.rcbLocalSource);
+        }
+        lod::LodManager::Instance().NotifyLiveChunkBuilt(cx, cy, cz, chunkSrc);
         core::EndSehProbe();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         core::EndSehProbe();

@@ -1,4 +1,5 @@
 #include "lod/LodManager.h"
+#include "bedrock/BedrockOffsets.h"
 #include "core/LogDir.h"
 #include "core/Logger.h"
 
@@ -1271,6 +1272,37 @@ void LodManager::WorldPollerLoop() {
     }
 }
 
+using FnGetExistingChunkLod = void(__fastcall*)(void* chunkSource, std::shared_ptr<void>* outChunk, const int32_t chunkPos[2]);
+
+bool TryCallGetExistingChunkRawLod(void* chunkSrc, std::shared_ptr<void>* outPtr, int32_t cx, int32_t cz, uint32_t vidx) noexcept {
+    if (chunkSrc == nullptr || outPtr == nullptr || !core::IsReadableUserMemory(chunkSrc, 16u)) return false;
+    core::BeginSehProbe();
+    bool ok = false;
+    __try {
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(chunkSrc);
+        if (vtbl != nullptr && core::IsReadableUserMemory(vtbl, static_cast<size_t>(vidx + 1u) * sizeof(void*))) {
+            auto fn = reinterpret_cast<FnGetExistingChunkLod>(vtbl[vidx]);
+            if (fn != nullptr) {
+                const int32_t cp[2]{ cx, cz };
+                fn(chunkSrc, outPtr, cp);
+                ok = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    core::EndSehProbe();
+    return ok;
+}
+
+bool IsChunkLoadedInSourceSafe(void* chunkSrc, int32_t cx, int32_t cz, uint32_t vidx = 3u) noexcept {
+    std::shared_ptr<void> sp;
+    if (!TryCallGetExistingChunkRawLod(chunkSrc, &sp, cx, cz, vidx)) {
+        return false;
+    }
+    return (sp.get() != nullptr);
+}
+
 void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
     // Zero synchronous disk I/O here (may run on Present/render thread): pause in-world fallback until
     // camera frames resume so menu_exit never latches a closed save, and let WorldPollerLoop re-detect!
@@ -1292,6 +1324,11 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
     {
         std::lock_guard<std::mutex> llk(mLivePatchMutex);
         mLiveSnapshotQueue.clear();
+    }
+    mLiveChunkSource.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> mlk(mLiveMaskMutex);
+        mLiveNativeChunks.clear();
     }
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
@@ -1339,7 +1376,10 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     const float  dl0Width    = lowVram
         ? std::clamp(192.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.35f, 128.0f, 192.0f)
         : std::clamp(320.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.55f, 160.0f, 320.0f);
-    const float  dl0Inner    = std::max(0.0f, nativeBlocks - 96.0f);
+    // Keep DL0 tiles resident all the way to the camera (dl0Inner = 0) so ANY asymmetrically unloaded
+    // Realms chunk (even 6-8 chunks ahead during fast Elytra flight!) has an instant DL0 tile ready,
+    // while HorizonRenderer skips drawing any DL0 section whose 4x4 chunks are 100% masked by live native chunks!
+    const float  dl0Inner    = 0.0f;
     const float  dl0Outer    = std::min(maxR, nativeBlocks + dl0Width);
     const float  dl1Outer    = std::min(maxR, std::max(768.0f,  dl0Outer + 256.0f));
     const float  dl2Outer    = std::min(maxR, std::max(1536.0f, dl1Outer + 512.0f));
@@ -1481,8 +1521,23 @@ void LodManager::UpdateCameraAndBudget(
     if (needWake) mWorkerCv.notify_all();
 }
 
-void LodManager::NotifyLiveChunkBuilt(int32_t cx, int32_t /*cy*/, int32_t cz) noexcept {
+void LodManager::NotifyLiveChunkBuilt(int32_t cx, int32_t cy, int32_t cz, void* chunkSource) noexcept {
     // Runs on Mojang's RenderChunkBuilder::build worker threads: NEVER block on mStateMutex!
+    if (chunkSource != nullptr) {
+        mLiveChunkSource.store(chunkSource, std::memory_order_release);
+    }
+    {
+        const uint64_t nowMs = ::GetTickCount64();
+        const int32_t  subIdx = std::clamp(cy + 4, 0, 23);
+        const uint32_t subBit = 1u << static_cast<uint32_t>(subIdx);
+        std::unique_lock<std::mutex> mlk(mLiveMaskMutex, std::try_to_lock);
+        if (mlk.owns_lock()) {
+            auto& entry = mLiveNativeChunks[Chunk2DKey{ cx, cz }];
+            if (entry.firstSeenMs == 0ull) entry.firstSeenMs = nowMs;
+            entry.subchunkBits |= subBit;
+            entry.lastSeenMs    = nowMs;
+        }
+    }
     const SectionKey k{ 0u, FloorDiv4(cx), FloorDiv4(cz) };
     bool needWake = false;
     {
@@ -1511,7 +1566,7 @@ void LodManager::NotifyLiveChunkBuilt(int32_t cx, int32_t /*cy*/, int32_t cz) no
     if (needWake) mWorkerCv.notify_one();
 }
 
-void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t /*by*/, int32_t bz) noexcept {
+void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t by, int32_t bz, void* chunkSource) noexcept {
     const SectionKey k{ 0u, FloorDiv4(bx >> 4), FloorDiv4(bz >> 4) };
     {
         std::lock_guard<std::mutex> lk(mStateMutex);
@@ -1522,7 +1577,96 @@ void LodManager::NotifyLiveBlockChanged(int32_t bx, int32_t /*by*/, int32_t bz) 
         }
     }
     mIncrementalSeedNeeded.store(true, std::memory_order_release);
-    NotifyLiveChunkBuilt(bx >> 4, 0, bz >> 4);
+    NotifyLiveChunkBuilt(bx >> 4, by >> 4, bz >> 4, chunkSource);
+}
+
+void LodManager::BuildNativeChunkMask(
+    const float camPos[3],
+    float       nativeRenderDistBlocks,
+    bool        probeUnloadNow,
+    int32_t&    outOriginChunkX,
+    int32_t&    outOriginChunkZ,
+    uint32_t    outMask128x128[128u * 128u]
+) noexcept {
+    const int32_t camCx = static_cast<int32_t>(std::floor(camPos[0] / 16.0f));
+    const int32_t camCz = static_cast<int32_t>(std::floor(camPos[2] / 16.0f));
+    outOriginChunkX = camCx - 64;
+    outOriginChunkZ = camCz - 64;
+    std::memset(outMask128x128, 0, 128u * 128u * sizeof(uint32_t));
+
+    const uint64_t nowMs   = ::GetTickCount64();
+    void* const    srcPtr  = mLiveChunkSource.load(std::memory_order_acquire);
+    const bool     inWorld = mInWorldActive.load(std::memory_order_acquire);
+    const int32_t  maxRad  = std::clamp(static_cast<int32_t>(std::ceil(nativeRenderDistBlocks / 16.0f)) + 4, 12, 64);
+
+    // 1. Copy snapshot of tracked keys to probe outside mLiveMaskMutex (keeps worker NotifyLiveChunkBuilt lock-free!)
+    static thread_local std::vector<Chunk2DKey> sProbeKeys;
+    static thread_local std::vector<Chunk2DKey> sEvictKeys;
+    static thread_local std::vector<Chunk2DKey> sSeedNearKeys;
+    sProbeKeys.clear();
+    sEvictKeys.clear();
+    sSeedNearKeys.clear();
+
+    if (probeUnloadNow) {
+        {
+            std::lock_guard<std::mutex> mlk(mLiveMaskMutex);
+            sProbeKeys.reserve(mLiveNativeChunks.size());
+            for (const auto& [k, _] : mLiveNativeChunks) {
+                sProbeKeys.push_back(k);
+            }
+        }
+        if (srcPtr != nullptr && inWorld) {
+            constexpr uint32_t kVidx = 3u;
+            // Verify every tracked chunk against live ChunkSource::getExistingChunk -> instant Realms unload detection!
+            for (const auto& k : sProbeKeys) {
+                if (std::abs(k.cx - camCx) > 63 || std::abs(k.cz - camCz) > 63 ||
+                    !IsChunkLoadedInSourceSafe(srcPtr, k.cx, k.cz, kVidx)) {
+                    sEvictKeys.push_back(k);
+                }
+            }
+            // Seed immediate 5x5 chunks around camera if loaded in ChunkSource (guards first 200ms after world join!)
+            for (int32_t dz = -2; dz <= 2; ++dz) {
+                for (int32_t dx = -2; dx <= 2; ++dx) {
+                    const int32_t ncx = camCx + dx;
+                    const int32_t ncz = camCz + dz;
+                    if (IsChunkLoadedInSourceSafe(srcPtr, ncx, ncz, kVidx)) {
+                        sSeedNearKeys.push_back(Chunk2DKey{ ncx, ncz });
+                    }
+                }
+            }
+        } else {
+            // Fallback radial bound when ChunkSource pointer is unavailable
+            for (const auto& k : sProbeKeys) {
+                if (std::abs(k.cx - camCx) > maxRad || std::abs(k.cz - camCz) > maxRad) {
+                    sEvictKeys.push_back(k);
+                }
+            }
+        }
+    }
+
+    // 2. Apply evictions + near-camera seeds and pack 128x128 GPU mask
+    std::lock_guard<std::mutex> mlk(mLiveMaskMutex);
+    for (const auto& ek : sEvictKeys) {
+        mLiveNativeChunks.erase(ek);
+    }
+    for (const auto& nk : sSeedNearKeys) {
+        auto& e = mLiveNativeChunks[nk];
+        if (e.firstSeenMs == 0ull) e.firstSeenMs = nowMs;
+        e.subchunkBits |= 0x80000000u; // Immediate camera chunks are fully native-loaded
+        e.lastSeenMs    = nowMs;
+    }
+
+    for (auto& [k, e] : mLiveNativeChunks) {
+        const int32_t lx = k.cx - outOriginChunkX;
+        const int32_t lz = k.cz - outOriginChunkZ;
+        if (lx < 0 || lx >= 128 || lz < 0 || lz >= 128) continue;
+        // Promote to FULL_COLUMN (bit 31) once the chunk has had >= 300ms for its tall subchunks
+        // (e.g. giant tree canopy cy=6..8) to finish streaming & building from Realms!
+        if ((e.subchunkBits & 0x80000000u) == 0u && e.firstSeenMs != 0ull && (nowMs - e.firstSeenMs) >= 300ull) {
+            e.subchunkBits |= 0x80000000u;
+        }
+        outMask128x128[static_cast<size_t>(lz) * 128u + static_cast<size_t>(lx)] = e.subchunkBits;
+    }
 }
 
 void LodManager::OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noexcept {
@@ -1531,6 +1675,16 @@ void LodManager::OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noex
         snapshot.spanCount == 0u ||
         snapshot.spanCount > BEDROCK_LOD_LIVE_MAX_SPANS) {
         return;
+    }
+    {
+        const uint64_t nowMs = ::GetTickCount64();
+        std::unique_lock<std::mutex> mlk(mLiveMaskMutex, std::try_to_lock);
+        if (mlk.owns_lock()) {
+            auto& entry = mLiveNativeChunks[Chunk2DKey{ snapshot.chunkX, snapshot.chunkZ }];
+            if (entry.firstSeenMs == 0ull) entry.firstSeenMs = nowMs;
+            entry.subchunkBits |= (snapshot.subchunkMask & 0x00FFFFFFu);
+            entry.lastSeenMs    = nowMs;
+        }
     }
     CompactLiveChunk compact{};
     compact.chunkX       = snapshot.chunkX;

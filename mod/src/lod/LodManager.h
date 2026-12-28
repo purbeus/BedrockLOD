@@ -51,9 +51,20 @@ public:
         bool        lowVramTier
     ) noexcept;
 
-    void NotifyLiveChunkBuilt(int32_t cx, int32_t cy, int32_t cz) noexcept;
-    void NotifyLiveBlockChanged(int32_t bx, int32_t by, int32_t bz) noexcept;
+    void NotifyLiveChunkBuilt(int32_t cx, int32_t cy, int32_t cz, void* chunkSource = nullptr) noexcept;
+    void NotifyLiveBlockChanged(int32_t bx, int32_t by, int32_t bz, void* chunkSource = nullptr) noexcept;
     void OnLiveChunkSnapshot(const BedrockLodLiveChunkV1& snapshot) noexcept;
+
+    // Populates a 128x128 camera-centered R32_UINT per-chunk/per-subchunk native mask
+    // (bits 0..23 = built subchunks cy=-4..19, bit 31 = FULL_COLUMN settled) and prunes chunks unloaded by Realms.
+    void BuildNativeChunkMask(
+        const float camPos[3],
+        float       nativeRenderDistBlocks,
+        bool        probeUnloadNow,
+        int32_t&    outOriginChunkX,
+        int32_t&    outOriginChunkZ,
+        uint32_t    outMask128x128[128u * 128u]
+    ) noexcept;
 
     // Drains ready greedy-meshed sections to upload on the GPU render thread (bounded per frame, strict priority).
     void DrainReadyUploads(std::vector<ReadySectionUpload>& outUploads, uint32_t maxCount) noexcept;
@@ -172,6 +183,27 @@ private:
     std::thread                                      mLivePatchThread;
     std::thread                                      mSeederThread;
     std::thread                                      mPollerThread;
+
+    struct Chunk2DKey {
+        int32_t cx = 0;
+        int32_t cz = 0;
+        bool operator==(const Chunk2DKey& o) const noexcept { return cx == o.cx && cz == o.cz; }
+    };
+    struct Chunk2DKeyHash {
+        size_t operator()(const Chunk2DKey& k) const noexcept {
+            return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(k.cx)) * 73856093ull) ^
+                                       (static_cast<uint64_t>(static_cast<uint32_t>(k.cz)) * 83492791ull));
+        }
+    };
+    struct LiveChunkMaskEntry {
+        uint32_t subchunkBits = 0u;   // bits 0..23 = cy=-4..19, bit 31 = FULL_COLUMN settled
+        uint64_t firstSeenMs  = 0ull;
+        uint64_t lastSeenMs   = 0ull;
+    };
+
+    mutable std::mutex                                           mLiveMaskMutex;
+    std::unordered_map<Chunk2DKey, LiveChunkMaskEntry, Chunk2DKeyHash> mLiveNativeChunks;
+    std::atomic<void*>                                           mLiveChunkSource{ nullptr };
 
     std::atomic<uint32_t> mSeederQueueDepth{ 0u };
     std::atomic<uint32_t> mSeededChunksTotal{ 0u };

@@ -94,12 +94,15 @@ private:
         const uint32_t         topCol[lod::kSectionColumns]
     ) noexcept;
     bool UploadHeightClipmapIfDirty(ID3D12GraphicsCommandList* cmdList) noexcept;
+    bool UpdateAndUploadNativeChunkMask(ID3D12GraphicsCommandList* cmdList, float nativeBlocks) noexcept;
+    bool IsDl0SectionFullyNativeMasked(int32_t secX, int32_t secZ) const noexcept;
     void QueryCachedDxgiVram(ID3D12Device* dev, uint64_t& outDedicatedBytes, uint32_t& outUsedMb, uint32_t& outBudgetMb) noexcept;
     void EnsureTimestampResources(ID3D12Device* device, ID3D12CommandQueue* queue) noexcept;
     void BakeStaticSrvsForSlot(ID3D12Device* device, uint32_t slot) noexcept;
 
     static constexpr uint32_t kFrameSlots     = 4u;
     static constexpr uint32_t kHeightClipDim  = 1024u;
+    static constexpr uint32_t kNativeMaskDim  = 128u;
     static constexpr uint32_t kTsQueriesPerSlot = 2u;
 
     std::mutex               mMutex;
@@ -174,6 +177,15 @@ private:
     bool                                         mHeightClipDirty = true;
     bool                                         mHeightClipOriginShifted = false;
     uint64_t                                     mLastClipUploadFrame = 0ull;
+
+    // 64 KB Per-Chunk / Per-Subchunk Live Native Chunk Mask (128x128 R32_UINT @ t4, +/-64 chunks)
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mNativeMaskTex;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mNativeMaskUpload;
+    uint8_t*                                     mMappedNativeMask = nullptr;
+    std::vector<uint32_t>                        mNativeMaskCpu;
+    int32_t                                      mNativeMaskOriginX = 0;
+    int32_t                                      mNativeMaskOriginZ = 0;
+    uint64_t                                     mLastMaskUploadFrame = 0ull;
 
     struct DrawItem {
         const SectionGpuSlice* slice            = nullptr;

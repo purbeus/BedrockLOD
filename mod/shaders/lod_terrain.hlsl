@@ -3,7 +3,8 @@
 StructuredBuffer<LodQuad> g_QuadArena     : register(t0);
 Texture2D<float>          g_ShadowMap     : register(t1);
 Texture2D<float>          g_HeightClipmap : register(t2);
-Texture2D<float4>         g_ColorClipmap  : register(t3);
+Texture2D<float4>         g_ColorClipmap    : register(t3);
+Texture2D<uint>           g_NativeChunkMask : register(t4);
 
 SamplerComparisonState g_ShadowCmp : register(s0);
 SamplerState           g_LinearClp : register(s1);
@@ -346,17 +347,31 @@ bool TraceLodWaterHeightfieldRefl(
 
 PSOut PSLodTerrain(VSOut i) {
     PSOut o;
+    float3 N = normalize(i.normal);
+    // Exact per-chunk / per-subchunk live native chunk mask BEFORE Reverse-Z depth write:
+    // Nudge 0.05 blocks inward along -N so shared chunk-border faces unambiguously belong to their own chunk.
+    // Clips every settled native chunk (bit 31) and every actively-built subchunk (bits 0..23):
+    //   -> ZERO Realms void moats, ZERO invisible near-camera LOD cutouts, ZERO disappearing tall trees!
+    float3 maskWorld = i.worldPos - N * 0.05;
+    int2   chunkXZ   = int2(floor(maskWorld.xz * (1.0 / 16.0)));
+    int2   maskOrig  = int2(asint(g_VisualFlags.w), asint(g_ShadowOrigin.w));
+    int2   maskUv    = chunkXZ - maskOrig;
+    if (maskUv.x >= 0 && maskUv.x < 128 && maskUv.y >= 0 && maskUv.y < 128) {
+        uint cMask = g_NativeChunkMask.Load(int3(maskUv, 0));
+        if ((cMask & 0x80000000u) != 0u) {
+            clip(-1.0);
+        } else if (cMask != 0u) {
+            int subY = clamp(int(floor(maskWorld.y * (1.0 / 16.0))) + 4, 0, 23);
+            if ((cMask & (1u << uint(subY))) != 0u) {
+                clip(-1.0);
+            }
+        }
+    }
+
     float3 relPos = i.worldPos - g_CamPos.xyz;
-    // Strict hardware-level horizontal XZ near-disk clip BEFORE Reverse-Z depth write:
-    // Prevents any near-camera LOD from writing depth (occluding distant mountains behind an invisible mask!)
-    // or popping into view inside the loaded native chunk disk!
-    float  distXZ      = length(relPos.xz);
-    float  innerClipXZ = max(g_ClipmapParams.y - 16.0, 32.0);
-    clip(distXZ - innerClipXZ);
     float  dist   = length(relPos);
     o.linearDepth = dist;
 
-    float3 N = normalize(i.normal);
     float3 V = -relPos * rcp(max(dist, 1e-4));
     float  sunLen = length(g_SunDir.xyz);
     float3 L = (sunLen > 1e-4) ? (g_SunDir.xyz * rcp(sunLen)) : float3(0.35, 0.85, 0.38);

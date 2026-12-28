@@ -85,12 +85,12 @@ void ProvOnCameraAndEnv(void*, const BedrockLodFrameInputV1* input) {
     if (input) bedrocklod::render::HorizonRenderer::Instance().UpdateFrameInput(*input);
 }
 
-void ProvOnChunkBuilt(void*, int32_t cx, int32_t cy, int32_t cz, void*) {
-    bedrocklod::lod::LodManager::Instance().NotifyLiveChunkBuilt(cx, cy, cz);
+void ProvOnChunkBuilt(void*, int32_t cx, int32_t cy, int32_t cz, void* chunkSource) {
+    bedrocklod::lod::LodManager::Instance().NotifyLiveChunkBuilt(cx, cy, cz, chunkSource);
 }
 
-void ProvOnBlockChanged(void*, int32_t bx, int32_t by, int32_t bz, void*) {
-    bedrocklod::lod::LodManager::Instance().NotifyLiveBlockChanged(bx, by, bz);
+void ProvOnBlockChanged(void*, int32_t bx, int32_t by, int32_t bz, void* chunkSource) {
+    bedrocklod::lod::LodManager::Instance().NotifyLiveBlockChanged(bx, by, bz, chunkSource);
 }
 
 void ProvOnWorldReset(void*, int32_t newDimId) {
