@@ -101,7 +101,7 @@ bool TryReconstructInteriorSample(
     return true;
 }
 
-void StampVerifiedPair(Texture2D<float> depthTex, uint2 dims, uint2 px, uint stride) {
+void StampVerifiedPair(Texture2D<float> depthTex, uint2 dims, uint2 px, uint stride, bool isTranslucentPass) {
     if (px.x + stride >= dims.x || px.y >= dims.y) return;
 
     float2 invDims = rcp(float2(dims));
@@ -140,7 +140,7 @@ void StampVerifiedPair(Texture2D<float> depthTex, uint2 dims, uint2 px, uint str
     if (subY <= camSubY + 1 || dist0 < 96.0) {
         hiSub = min(23, max(hiSub, subY + 1));
     }
-    if (subY >= camSubY && dist0 < 96.0) {
+    if ((subY >= camSubY && dist0 < 96.0) || (isTranslucentPass && wy0 <= 65.0)) {
         loSub = max(0, min(loSub, subY - 1));
     }
 
@@ -161,7 +161,7 @@ void CSStampNativeMask(uint3 dtid : SV_DispatchThreadID) {
     uint2 px     = dtid.xy * stride;
     if (px.x >= opqDims.x || px.y >= opqDims.y) return;
 
-    StampVerifiedPair(g_NativeOpaqueDepth, opqDims, px, stride);
+    StampVerifiedPair(g_NativeOpaqueDepth, opqDims, px, stride, false);
 
     if (g_DimsAndFlags.w != 0u) {
         uint2 trnDims;
@@ -169,7 +169,7 @@ void CSStampNativeMask(uint3 dtid : SV_DispatchThreadID) {
         if (trnDims.x > 0u && trnDims.y > 0u) {
             float2 uv  = (float2(px) + 0.5) / float2(opqDims);
             uint2  tpx = min(uint2(floor(uv * float2(trnDims))), trnDims - 1u);
-            StampVerifiedPair(g_NativeTranslucentDepth, trnDims, tpx, stride);
+            StampVerifiedPair(g_NativeTranslucentDepth, trnDims, tpx, stride, true);
         }
     }
 }

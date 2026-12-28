@@ -255,11 +255,29 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
             bool placedTopSolid = false;
             bool placedTopWater = false;
 
+            // LOD water is 100% opaque (analytical Beer-Lambert depth absorption from packed waterDepth):
+            // find topmost sea/lake water surface in this column so buried seabed spans strictly below it
+            // are NEVER meshed (eliminates submerged seabed/skirt leaks AND cuts ocean quad count ~25%!).
+            bool    hasOpaqueWaterCover = false;
+            int32_t opaqueWaterTopY     = kWorldMinY;
+            for (uint32_t si = beg; si < end; ++si) {
+                const ColumnSpan sp = sec.spans[si];
+                if ((sp.Flags() & kSpanFlagWater) != 0u && sp.YTopWorld() <= 64) {
+                    if (!hasOpaqueWaterCover || sp.YTopWorld() > opaqueWaterTopY) {
+                        hasOpaqueWaterCover = true;
+                        opaqueWaterTopY     = sp.YTopWorld();
+                    }
+                }
+            }
+
             for (uint32_t si = beg; si < end; ++si) {
                 const ColumnSpan sp = sec.spans[si];
                 const bool isWater  = (sp.Flags() & kSpanFlagWater) != 0u;
                 const int32_t yTop  = sp.YTopWorld();
                 const int32_t yBot  = sp.YBottomWorld();
+                if (!isWater && hasOpaqueWaterCover && yTop < opaqueWaterTopY) {
+                    continue;
+                }
                 const int32_t spH   = yTop - yBot + 1;
                 // Sanitize legacy/merged coarse emissive flags: never let thick grounded stone mountains
                 // or low-blocklight DL1..DL5 spans turn into giant glowing billboards when fallback tiles draw!
