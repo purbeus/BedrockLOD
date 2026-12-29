@@ -18,6 +18,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <wrl/client.h>
 
@@ -140,6 +141,8 @@ std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES>            g_ResState
 std::unordered_map<ID3D12GraphicsCommandList*, D3D12_RESOURCE_STATES> g_HdrStateBeforeList;
 std::unordered_map<ID3D12GraphicsCommandList*, D3D12_RESOURCE_STATES> g_DepthStateBeforeList;
 std::unordered_map<ID3D12GraphicsCommandList*, SimpleListStates>      g_SimpleResStateAfterList;
+std::unordered_set<ID3D12GraphicsCommandList*>                        g_SimpleSceneLists;
+std::unordered_set<ID3D12GraphicsCommandList*>                        g_SimpleStopLists;
 
 std::atomic<bool> g_FactoryHooked{ false }, g_DeviceHooked{ false }, g_QueueHooked{ false }, g_ListHooked{ false }, g_SwapHooked{ false };
 
@@ -741,6 +744,7 @@ void STDMETHODCALLTYPE HookClearDsv(
     // marks the start of the first-person held-item pass: stop advancing g_SimpleLastSceneList!
     if (!g_GbufSeenThisFrame && g_SimpleSeenThisFrame && dsvRes == g_SimpleDepth) {
         g_SimpleHandClearSeen = true;
+        g_SimpleStopLists.insert(self);
         if (self == g_SimpleLastSceneList) {
             g_SimpleMidListHandClear = true;
         }
@@ -764,6 +768,13 @@ void STDMETHODCALLTYPE HookResourceBarrier(ID3D12GraphicsCommandList* self, UINT
                 auto& st = g_SimpleResStateAfterList[self];
                 st.colorState = barriers[i].Transition.StateAfter;
                 st.hasColor   = true;
+                constexpr D3D12_RESOURCE_STATES kStopMask =
+                    D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE |
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if ((barriers[i].Transition.StateBefore & D3D12_RESOURCE_STATE_RENDER_TARGET) != 0 &&
+                    (barriers[i].Transition.StateAfter & kStopMask) != 0) {
+                    g_SimpleStopLists.insert(self);
+                }
             }
             if (r == g_SimpleDepth) {
                 auto& st = g_SimpleResStateAfterList[self];
@@ -903,6 +914,10 @@ void STDMETHODCALLTYPE HookOMSetRT(
                                  (!g_SimpleExactSwap && exactSwap) ||
                                  (g_SimpleColor == nullptr || g_SimpleDepth == nullptr);
         if (shouldLatch) {
+            if (g_SimpleColor != e0.res || g_SimpleDepth != dsvRes) {
+                g_SimpleSceneLists.clear();
+                g_SimpleStopLists.clear();
+            }
             g_SimpleColor            = e0.res;
             g_SimpleDepth            = dsvRes;
             g_SimpleColorFmt         = rtvFmt;
@@ -917,8 +932,10 @@ void STDMETHODCALLTYPE HookOMSetRT(
             g_SimplePrevSceneList    = nullptr;
             g_SimpleLastSceneList    = self;
             g_SimpleFirstHudList     = nullptr;
+            g_SimpleSceneLists.insert(self);
         } else if (e0.res == g_SimpleColor && dsvRes == g_SimpleDepth) {
             ++g_SimpleSceneBindCount;
+            g_SimpleSceneLists.insert(self);
             if (!g_SimpleHandClearSeen && g_SimpleFirstHudList == nullptr) {
                 if (self != g_SimpleLastSceneList) {
                     g_SimplePrevSceneList = g_SimpleLastSceneList;
@@ -1018,21 +1035,32 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
                 isSimpleFancy      = false;
             }
         }
-        // Path 2: Simple & Fancy forward SceneColor + SceneDepth — splice AFTER last scene-depth list (before hand/HUD)
+        // Path 2: Simple & Fancy forward SceneColor + SceneDepth — splice AFTER ALL scene-depth lists in true GPU order (before hand/resolve/HUD)
         else if (!g_SplicedThisFrame && numLists >= 1u && g_Device &&
                  !g_GbufSeenThisFrame && g_SimpleSeenThisFrame &&
                  g_SimpleColor && g_SimpleDepth && g_SimpleW > 0u) {
             const bool allowSingleList = (numLists >= 2u) || g_SimpleHandClearSeen ||
                                          (g_SimpleFirstHudList != nullptr) || (g_SimpleSceneBindCount >= 2u);
-            ID3D12GraphicsCommandList* anchorList = (g_SimpleMidListHandClear && g_SimplePrevSceneList != nullptr)
-                ? g_SimplePrevSceneList
-                : g_SimpleLastSceneList;
-            if (allowSingleList && anchorList != nullptr) {
+            ID3D12GraphicsCommandList* anchorList = nullptr;
+            if (allowSingleList) {
+                uint32_t firstStop = numLists;
                 for (uint32_t i = 0u; i < numLists; ++i) {
-                    if (lists[i] == anchorList) {
-                        insertPos = i + 1u; // Strictly AFTER scene world draws, BEFORE held-item/HUD lists!
+                    auto* gcl = static_cast<ID3D12GraphicsCommandList*>(lists[i]);
+                    if (g_SimpleStopLists.find(gcl) != g_SimpleStopLists.end()) {
+                        firstStop = i;
                         break;
                     }
+                }
+                for (uint32_t i = 0u; i < firstStop; ++i) {
+                    auto* gcl = static_cast<ID3D12GraphicsCommandList*>(lists[i]);
+                    if (g_SimpleSceneLists.find(gcl) != g_SimpleSceneLists.end()) {
+                        insertPos  = i + 1u;
+                        anchorList = gcl;
+                    }
+                }
+                if (insertPos == UINT32_MAX && firstStop > 0u && firstStop < numLists) {
+                    insertPos  = firstStop;
+                    anchorList = static_cast<ID3D12GraphicsCommandList*>(lists[firstStop - 1u]);
                 }
             }
             if (insertPos != UINT32_MAX) {
@@ -1196,6 +1224,8 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
             g_HdrStateBeforeList.clear();
             g_DepthStateBeforeList.clear();
             g_SimpleResStateAfterList.clear();
+            g_SimpleSceneLists.clear();
+            g_SimpleStopLists.clear();
             ++g_FrameIndex;
         }
         PollGamepadMenuChord(outHwnd);
@@ -1233,6 +1263,8 @@ void ResetSwapChainForResize() noexcept {
     g_HdrStateBeforeList.clear();
     g_DepthStateBeforeList.clear();
     g_SimpleResStateAfterList.clear();
+    g_SimpleSceneLists.clear();
+    g_SimpleStopLists.clear();
     core::SettingsManager::Instance().SetStandaloneModeInfo(core::StandalonePipelineMode::None, 0u, 0u, 0u, 0u);
 }
 
@@ -1403,6 +1435,8 @@ void StandaloneD3D12Hook::ResetTargets() noexcept {
     g_HdrStateBeforeList.clear();
     g_DepthStateBeforeList.clear();
     g_SimpleResStateAfterList.clear();
+    g_SimpleSceneLists.clear();
+    g_SimpleStopLists.clear();
     core::SettingsManager::Instance().SetStandaloneModeInfo(core::StandalonePipelineMode::None, 0u, 0u, 0u, 0u);
 }
 
