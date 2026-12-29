@@ -50,11 +50,11 @@ bool LodGpuArena::Initialize(ID3D12Device* device, bool lowVramTier) noexcept {
     if (device == nullptr) return false;
 
     // Exact Resource Budget targets (floored to exact multiple of sizeof(LodQuad)=12 and <= 24-bit quadOffset cap):
-    //   LowVram4GB: 64 MB quad arena + 12 MB staging ring (3 MB x 4 slots -> <= 96 MB total LOD VRAM)
+    //   LowVram4GB: 56 MB quad arena + 12 MB staging ring (3 MB x 4 slots -> <= 90 MB steady-state LOD VRAM, <= 96 MB soft cap)
     //   Desktop:   192 MB quad arena + 24 MB staging ring (6 MB x 4 slots)
     constexpr uint64_t kQuadStride    = sizeof(lod::LodQuad);
     constexpr uint64_t kMax24BitBytes = 0x00FFFFF0ull * kQuadStride;
-    const uint64_t rawArenaBytes = lowVramTier ? (64ull * 1024ull * 1024ull) : (192ull * 1024ull * 1024ull);
+    const uint64_t rawArenaBytes = lowVramTier ? (56ull * 1024ull * 1024ull) : (192ull * 1024ull * 1024ull);
     mArenaBytes        = (std::min(rawArenaBytes, kMax24BitBytes) / kQuadStride) * kQuadStride;
     mStagingSlotBytes  = lowVramTier ? (3ull * 1024ull * 1024ull)   : (6ull * 1024ull * 1024ull);
     mStagingTotalBytes = mStagingSlotBytes * kRingSlots;

@@ -1092,11 +1092,15 @@ bool HorizonRenderer::UpdateAndUploadNativeChunkMask(ID3D12GraphicsCommandList* 
     const bool originMoved = (mLastMaskUploadFrame == 0ull) ||
                              (camCx - 64 != mNativeMaskOriginX) ||
                              (camCz - 64 != mNativeMaskOriginZ);
-    // Refresh 64 KB mask every 2 frames (or immediately on chunk-border crossing), and probe Realms unloads every 4 frames
-    if (!originMoved && (mFrameCounter - mLastMaskUploadFrame) < 2ull) {
+    // P1.4: Refresh immediately on chunk-border crossing; while stationary, throttle 64 KB mask upload
+    // to every 10 frames and QueryLoadedChunkGridV2 (host=969) unload probes to every 30 frames (~0.5s)
+    // after initial 120-frame warm-up to eliminate 2-3 ms stationary lodCpuMs spikes.
+    const uint64_t uploadInterval = (mFrameCounter < 120ull) ? 4ull : 10ull;
+    if (!originMoved && (mFrameCounter - mLastMaskUploadFrame) < uploadInterval) {
         return false;
     }
-    const bool probeUnloadNow = originMoved || ((mFrameCounter & 3ull) == 0ull);
+    const uint64_t probeInterval = (mFrameCounter < 120ull) ? 8ull : 30ull;
+    const bool probeUnloadNow = originMoved || ((mFrameCounter - mLastMaskUploadFrame) >= probeInterval) || ((mFrameCounter % probeInterval) < uploadInterval);
     lod::LodManager::Instance().BuildNativeChunkMask(
         mFrameIn.cameraPos, nativeBlocks, probeUnloadNow,
         mNativeMaskOriginX, mNativeMaskOriginZ, mNativeMaskCpu.data()
@@ -1158,7 +1162,7 @@ bool HorizonRenderer::BuildGpuNativeChunkMask(
     const D3D12_RESOURCE_DESC opqDesc = ctx.nativeOpaqueDepth->GetDesc();
     const uint32_t opqW = static_cast<uint32_t>(opqDesc.Width);
     const uint32_t opqH = opqDesc.Height;
-    if (opqW == 0u || opqH == 0u) return false;
+    if (opqW == 0u || opqH == 0u || opqDesc.SampleDesc.Count != 1u) return false;
 
     ID3D12Resource* trnRes = (ctx.nativeTranslucentDepth != nullptr && ctx.nativeTranslucentDepth != ctx.nativeOpaqueDepth)
         ? ctx.nativeTranslucentDepth

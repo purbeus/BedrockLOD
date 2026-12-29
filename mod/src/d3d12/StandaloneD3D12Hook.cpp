@@ -8,6 +8,7 @@
 
 #include "lod/LodCompositeVSDXIL.h"
 #include "lod/LodCompositePSDXIL.h"
+#include "lod/LodCompositeMsaaPSDXIL.h"
 
 #include <MinHook.h>
 #include <d3d12.h>
@@ -122,9 +123,9 @@ uint64_t                                          g_SpliceFenceVal[kSpliceSlots]
 uint64_t                                          g_NextFenceVal = 0ull;
 bool                                              g_SplicedThisFrame = false;
 
-// Format-matched Simple/Fancy composite pipeline resources (supports RGBA8_UNORM/SRGB, BGRA8, R10G10B10A2, RGBA16F)
+// Format+MSAA-matched Simple/Fancy composite pipeline resources (supports RGBA8_UNORM/SRGB, BGRA8, R10G10B10A2, RGBA16F at 1x..16x MSAA)
 Microsoft::WRL::ComPtr<ID3D12RootSignature>                                    g_SfCompRootSig;
-std::unordered_map<DXGI_FORMAT, Microsoft::WRL::ComPtr<ID3D12PipelineState>>   g_SfCompPsos;
+std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D12PipelineState>>      g_SfCompPsos;
 Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>                                   g_SfSrvHeap;
 Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>                                   g_SfRtvHeap;
 Microsoft::WRL::ComPtr<ID3D12Resource>                                         g_SfCbUpload;
@@ -368,15 +369,21 @@ bool EnsureSfCompositeResources(ID3D12Device* dev) noexcept {
     return true;
 }
 
-ID3D12PipelineState* GetOrCreateSfCompositePso(ID3D12Device* dev, DXGI_FORMAT rtvFmt) noexcept {
+ID3D12PipelineState* GetOrCreateSfCompositePso(ID3D12Device* dev, DXGI_FORMAT rtvFmt, uint32_t sampleCount, bool depthIsMsaa) noexcept {
     if (!dev || !g_SfCompRootSig || rtvFmt == DXGI_FORMAT_UNKNOWN) return nullptr;
-    if (auto it = g_SfCompPsos.find(rtvFmt); it != g_SfCompPsos.end()) {
+    const uint32_t effSamples = std::max<uint32_t>(1u, sampleCount);
+    const uint64_t key = (static_cast<uint64_t>(effSamples) << 33u) |
+                         (depthIsMsaa ? (1ull << 32u) : 0ull) |
+                         static_cast<uint64_t>(rtvFmt);
+    if (auto it = g_SfCompPsos.find(key); it != g_SfCompPsos.end()) {
         return it->second.Get();
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC cpd{};
     cpd.pRootSignature                                   = g_SfCompRootSig.Get();
     cpd.VS                                               = { kLodCompositeVSDXIL, sizeof(kLodCompositeVSDXIL) };
-    cpd.PS                                               = { kLodCompositePSDXIL, sizeof(kLodCompositePSDXIL) };
+    cpd.PS                                               = depthIsMsaa
+        ? D3D12_SHADER_BYTECODE{ kLodCompositeMsaaPSDXIL, sizeof(kLodCompositeMsaaPSDXIL) }
+        : D3D12_SHADER_BYTECODE{ kLodCompositePSDXIL,     sizeof(kLodCompositePSDXIL) };
     cpd.BlendState.RenderTarget[0].BlendEnable           = TRUE;
     cpd.BlendState.RenderTarget[0].SrcBlend              = D3D12_BLEND_SRC_ALPHA;
     cpd.BlendState.RenderTarget[0].DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
@@ -393,16 +400,16 @@ ID3D12PipelineState* GetOrCreateSfCompositePso(ID3D12Device* dev, DXGI_FORMAT rt
     cpd.PrimitiveTopologyType                            = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     cpd.NumRenderTargets                                 = 1u;
     cpd.RTVFormats[0]                                    = rtvFmt;
-    cpd.SampleDesc.Count                                 = 1u;
+    cpd.SampleDesc.Count                                 = effSamples;
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     if (FAILED(dev->CreateGraphicsPipelineState(&cpd, IID_PPV_ARGS(&pso))) || !pso) {
-        core::LogFormat("WARN", "[StandaloneSF] Failed to create format-matched composite PSO for fmt=%s (%u)",
-                        DxgiFormatTag(rtvFmt), static_cast<unsigned>(rtvFmt));
+        core::LogFormat("WARN", "[StandaloneSF] Failed to create composite PSO for fmt=%s (%u) msaa=%u depMsaa=%d",
+                        DxgiFormatTag(rtvFmt), static_cast<unsigned>(rtvFmt), effSamples, depthIsMsaa ? 1 : 0);
         return nullptr;
     }
     ID3D12PipelineState* raw = pso.Get();
-    g_SfCompPsos.emplace(rtvFmt, std::move(pso));
+    g_SfCompPsos.emplace(key, std::move(pso));
     return raw;
 }
 
@@ -423,11 +430,19 @@ bool RecordSimpleFancyComposite(
     if (!dev || !cmdList || !colorTarget || !nativeDepth || !rout.lodColor || !rout.lodLinearDepth || width == 0u || height == 0u) {
         return false;
     }
+    if (g_RtvStep == 0u) {
+        g_RtvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
     if (!EnsureSfCompositeResources(dev)) return false;
-    const DXGI_FORMAT concreteFmt = ResolveConcreteRtvFormat(colorTarget->GetDesc().Format, colorRtvFmt);
-    ID3D12PipelineState* pso = GetOrCreateSfCompositePso(dev, concreteFmt);
+    const D3D12_RESOURCE_DESC colorDesc = colorTarget->GetDesc();
+    const D3D12_RESOURCE_DESC depthDesc = nativeDepth->GetDesc();
+    const uint32_t colorSamples = std::max<uint32_t>(1u, colorDesc.SampleDesc.Count);
+    const uint32_t depthSamples = std::max<uint32_t>(1u, depthDesc.SampleDesc.Count);
+    const DXGI_FORMAT concreteFmt = ResolveConcreteRtvFormat(colorDesc.Format, colorRtvFmt);
+    ID3D12PipelineState* pso = GetOrCreateSfCompositePso(dev, concreteFmt, colorSamples, depthSamples > 1u);
     if (!pso) return false;
 
+    const uint32_t safeSlot = slot % kSpliceSlots;
     const float nearPlane = 0.05f;
     const float farPlane  = 512.0f;
     SfLodCompCBData ccb{};
@@ -444,33 +459,37 @@ bool RecordSimpleFancyComposite(
     ccb.sizes[2]      = depthInverted;
     std::memcpy(&ccb.sizes[3], &farPlane, sizeof(uint32_t));
 
-    const uint64_t cbOff = static_cast<uint64_t>(slot) * 256ull;
+    const uint64_t cbOff = static_cast<uint64_t>(safeSlot) * 256ull;
     std::memcpy(g_SfMappedCb + cbOff, &ccb, sizeof(ccb));
 
     D3D12_CPU_DESCRIPTOR_HANDLE srvC = g_SfSrvHeap->GetCPUDescriptorHandleForHeapStart();
-    srvC.ptr += static_cast<SIZE_T>(slot * 3u) * g_SfSrvStep;
+    srvC.ptr += static_cast<SIZE_T>(safeSlot * 3u) * g_SfSrvStep;
     D3D12_GPU_DESCRIPTOR_HANDLE srvG = g_SfSrvHeap->GetGPUDescriptorHandleForHeapStart();
-    srvG.ptr += static_cast<UINT64>(slot * 3u) * g_SfSrvStep;
+    srvG.ptr += static_cast<UINT64>(safeSlot * 3u) * g_SfSrvStep;
 
-    auto mkTexSrv = [&](ID3D12Resource* r, DXGI_FORMAT fmt, uint32_t idx) {
+    auto mkTexSrv = [&](ID3D12Resource* r, DXGI_FORMAT fmt, uint32_t idx, bool isMsaa) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = srvC;
         h.ptr += static_cast<SIZE_T>(idx) * g_SfSrvStep;
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
         d.Format                  = fmt;
-        d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        d.Texture2D.MipLevels     = 1u;
+        if (isMsaa) {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        } else {
+            d.ViewDimension       = D3D12_SRV_DIMENSION_TEXTURE2D;
+            d.Texture2D.MipLevels = 1u;
+        }
         dev->CreateShaderResourceView(r, &d, h);
     };
-    mkTexSrv(rout.lodColor, rout.lodColor->GetDesc().Format, 0u);
-    mkTexSrv(rout.lodLinearDepth, DXGI_FORMAT_R32_FLOAT, 1u);
-    mkTexSrv(nativeDepth, ResolveDepthSrvFormat(nativeDepth->GetDesc().Format), 2u);
+    mkTexSrv(rout.lodColor, rout.lodColor->GetDesc().Format, 0u, false);
+    mkTexSrv(rout.lodLinearDepth, DXGI_FORMAT_R32_FLOAT, 1u, false);
+    mkTexSrv(nativeDepth, ResolveDepthSrvFormat(depthDesc.Format), 2u, depthSamples > 1u);
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_SfRtvHeap->GetCPUDescriptorHandleForHeapStart();
-    rtvH.ptr += static_cast<SIZE_T>(slot) * g_RtvStep;
+    rtvH.ptr += static_cast<SIZE_T>(safeSlot) * g_RtvStep;
     D3D12_RENDER_TARGET_VIEW_DESC rtvD{};
     rtvD.Format        = concreteFmt;
-    rtvD.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    rtvD.ViewDimension = (colorSamples > 1u) ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
     dev->CreateRenderTargetView(colorTarget, &rtvD, rtvH);
 
     D3D12_RESOURCE_BARRIER pre[4]{};
@@ -564,7 +583,7 @@ void QueryDeviceAdapterForEnv(ID3D12Device* dev) noexcept {
 bool ShouldPromoteDepthForSrv(const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_DESC& outMod) noexcept {
     if (!pDesc) return false;
     if (pDesc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
-    if (pDesc->Width < 640u || pDesc->Height < 360u || pDesc->SampleDesc.Count != 1u) return false;
+    if (pDesc->Width < 640u || pDesc->Height < 360u || pDesc->SampleDesc.Count < 1u) return false;
     if ((pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0u) return false;
     if (!IsSceneDepthFormat(pDesc->Format, DXGI_FORMAT_UNKNOWN)) return false;
 
@@ -670,7 +689,9 @@ void STDMETHODCALLTYPE HookCreateDsv(ID3D12Device* self, ID3D12Resource* res, co
         std::lock_guard<std::mutex> lk(g_Mutex);
         if (auto it = g_PromotedDepthOrigFmt.find(res); it != g_PromotedDepthOrigFmt.end()) {
             fallbackDesc.Format        = it->second;
-            fallbackDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            fallbackDesc.ViewDimension = (res->GetDesc().SampleDesc.Count > 1u)
+                ? D3D12_DSV_DIMENSION_TEXTURE2DMS
+                : D3D12_DSV_DIMENSION_TEXTURE2D;
             useDesc                    = &fallbackDesc;
             viewFmt                    = it->second;
         }
@@ -859,7 +880,7 @@ void STDMETHODCALLTYPE HookOMSetRT(
         const auto rd = e0.res->GetDesc();
         const DXGI_FORMAT rtvFmt = ResolveConcreteRtvFormat(rd.Format, e0.viewFmt);
         if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
-        if (rd.SampleDesc.Count != 1u || dd.SampleDesc.Count != 1u) return;
+        if (rd.SampleDesc.Count < 1u || rd.SampleDesc.Count != dd.SampleDesc.Count) return;
         if (rd.Width < 640u || rd.Height < 360u || dd.Width != rd.Width || dd.Height != rd.Height) return;
         if (!IsSimpleFancyColorFormat(rtvFmt)) return;
         if (!IsSceneDepthFormat(dd.Format, dsvViewFmt)) return;
@@ -1411,3 +1432,34 @@ void StandaloneD3D12Hook::Uninstall() noexcept {
 }
 
 } // namespace bedrocklod::d3d12
+
+extern "C" __declspec(dllexport) int BedrockLOD_CompositeSimpleFancy(
+    ID3D12Device*              dev,
+    ID3D12GraphicsCommandList* cmdList,
+    uint32_t                   slot,
+    ID3D12Resource*            colorTarget,
+    uint32_t                   colorRtvFmt,
+    uint32_t                   colorState,
+    ID3D12Resource*            nativeDepth,
+    uint32_t                   nativeDepthState,
+    const BedrockLodOutputsV1* rout,
+    uint32_t                   width,
+    uint32_t                   height,
+    uint32_t                   depthInverted
+) {
+    if (!dev || !cmdList || !colorTarget || !nativeDepth || !rout) return 0;
+    return bedrocklod::d3d12::RecordSimpleFancyComposite(
+        dev,
+        cmdList,
+        slot,
+        colorTarget,
+        static_cast<DXGI_FORMAT>(colorRtvFmt),
+        static_cast<D3D12_RESOURCE_STATES>(colorState),
+        nativeDepth,
+        static_cast<D3D12_RESOURCE_STATES>(nativeDepthState),
+        *rout,
+        width,
+        height,
+        depthInverted
+    ) ? 1 : 0;
+}
