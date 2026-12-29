@@ -38,12 +38,13 @@ typedef struct BedrockHostStageStatsV3 {
 } BedrockHostStageStatsV3;
 
 // Bitmask flags for BedrockHostBlockTileV3::flags
-#define BEDROCK_TILE_FLAG_TOP_MERS     (1u << 0)
-#define BEDROCK_TILE_FLAG_SIDE_MERS    (1u << 1)
-#define BEDROCK_TILE_FLAG_BOTTOM_MERS  (1u << 2)
-#define BEDROCK_TILE_FLAG_TINT_TOP     (1u << 3)
-#define BEDROCK_TILE_FLAG_TINT_SIDE    (1u << 4)
-#define BEDROCK_TILE_FLAG_ALPHA_CUTOUT (1u << 5)
+#define BEDROCK_TILE_FLAG_TOP_MERS        (1u << 0)
+#define BEDROCK_TILE_FLAG_SIDE_MERS       (1u << 1)
+#define BEDROCK_TILE_FLAG_BOTTOM_MERS     (1u << 2)
+#define BEDROCK_TILE_FLAG_TINT_TOP        (1u << 3)
+#define BEDROCK_TILE_FLAG_TINT_SIDE       (1u << 4)
+#define BEDROCK_TILE_FLAG_ALPHA_CUTOUT    (1u << 5)
+#define BEDROCK_TILE_FLAG_ALPHA_TINT_SIDE (1u << 6) // grass_side.tga: alpha=1 grass overhang tinted, alpha=0 dirt untinted
 
 typedef struct BedrockHostBlockTileV3 {
     uint16_t topTileId;    // 1-based slice index into shared block texture array (0 = none)
