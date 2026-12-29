@@ -22,8 +22,9 @@ struct SectionGpuSlice {
     int32_t    originZ     = 0;
     int16_t    minY        = -64;
     int16_t    maxY        = 320;
-    uint32_t   blockStep   = 1u;
+    uint32_t   blockStep     = 1u;
     uint64_t   lastUsedFrame = 0ull;
+    uint64_t   lastUsedFence = 0ull;
 };
 
 struct ArenaEvictContext {
@@ -41,7 +42,7 @@ public:
     bool Initialize(ID3D12Device* device, bool lowVramTier) noexcept;
     void Shutdown() noexcept;
 
-    void BeginFrame(uint64_t frameIndex) noexcept;
+    void BeginFrame(uint64_t frameIndex, uint64_t currentFenceValue = 0ull, uint64_t completedFenceValue = 0ull) noexcept;
     // Proactively reclaims GPU-idle / retires undesired slices when arena free bytes drop below 15%.
     void PruneUndesiredSections(uint64_t frameIndex, const ArenaEvictContext& ctx) noexcept;
     bool UploadSection(
@@ -65,7 +66,7 @@ public:
 
 private:
     struct FreeBlock { uint32_t offset; uint32_t size; };
-    struct RetiredBlock { uint32_t offset; uint32_t size; uint64_t retireFrame; };
+    struct RetiredBlock { uint32_t offset; uint32_t size; uint64_t retireFrame; uint64_t retireFence; };
 
     bool AllocBytes(uint32_t bytes, uint32_t& outOffset) noexcept;
     void FreeBytes(uint32_t offset, uint32_t size) noexcept;
@@ -86,6 +87,8 @@ private:
     uint64_t mStagingSlotBytes  = 0ull;
     uint64_t mStagingTotalBytes = 0ull;
     uint64_t mStagingCursor     = 0ull;
+    uint64_t mCurrentFence      = 0ull;
+    uint64_t mCompletedFence    = 0ull;
     uint32_t mCurrentSlot       = 0u;
     uint32_t mActiveQuads       = 0u;
     bool     mInCopyDest        = false;

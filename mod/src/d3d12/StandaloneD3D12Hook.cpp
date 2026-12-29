@@ -30,7 +30,8 @@ UINT                g_RtvStep = 0u;
 
 // Tracked Vibrant Visuals targets for CMD[70] HDR splice (handles e.g. 2560x1440 MRT on 3840x2160 swapchain)
 ID3D12Resource*            g_DeferredHdr         = nullptr; // R11G11B10_FLOAT
-ID3D12Resource*            g_OpaqueDepth         = nullptr; // Locked strictly from 3-MRT G-Buffer pass (never handDepth!)
+ID3D12Resource*            g_OpaqueDepth         = nullptr; // Locked strictly from 1st 3-MRT G-Buffer pass (never translucent/handDepth!)
+ID3D12Resource*            g_TranslucentDepth    = nullptr; // 2nd 3-MRT G-Buffer pass (water/glass depth)
 ID3D12GraphicsCommandList* g_FirstForwardHdrList = nullptr;
 uint32_t                   g_TargetW             = 0u;
 uint32_t                   g_TargetH             = 0u;
@@ -75,6 +76,7 @@ using FnOMSetRT                   = void(STDMETHODCALLTYPE*)(ID3D12GraphicsComma
 using FnExecLists                 = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 using FnPresent                   = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using FnResizeBuffers             = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using FnResizeBuffers1            = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 
 FnD3D12CreateDevice         g_OrigCreateDevice   = nullptr;
 FnCreateDXGIFactory2        g_OrigCreateFactory2 = nullptr;
@@ -89,6 +91,7 @@ FnOMSetRT                   g_OrigOMSetRT        = nullptr;
 FnExecLists                 g_OrigExecLists      = nullptr;
 FnPresent                   g_OrigPresent        = nullptr;
 FnResizeBuffers             g_OrigResizeBuffers  = nullptr;
+FnResizeBuffers1            g_OrigResizeBuffers1 = nullptr;
 
 bool HookOne(void* target, void* detour, void** orig) {
     if (!target) return false;
@@ -195,10 +198,16 @@ void STDMETHODCALLTYPE HookOMSetRT(
                 d2.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                 d0.Width >= 640u && d0.Height >= 360u &&
                 dd.Width == d0.Width && dd.Height == d0.Height) {
-                g_OpaqueDepth       = dsvRes;
-                g_GbufSeenThisFrame = true;
-                g_TargetW           = static_cast<uint32_t>(d0.Width);
-                g_TargetH           = d0.Height;
+                const uint32_t w32 = static_cast<uint32_t>(d0.Width);
+                if (!g_GbufSeenThisFrame || g_OpaqueDepth == nullptr || g_TargetW != w32 || g_TargetH != d0.Height) {
+                    g_OpaqueDepth       = dsvRes;
+                    g_GbufSeenThisFrame = true;
+                    g_TargetW           = w32;
+                    g_TargetH           = d0.Height;
+                } else if (dsvRes != g_OpaqueDepth) {
+                    // 2nd 3-MRT pass is Translucent Prepass: preserve g_OpaqueDepth and capture translucentDepth separately!
+                    g_TranslucentDepth  = dsvRes;
+                }
             }
         }
         return;
@@ -241,6 +250,7 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
     ID3D12Device* dev = nullptr;
     ID3D12Resource* hdr = nullptr;
     ID3D12Resource* dep = nullptr;
+    ID3D12Resource* transDep = nullptr;
     ID3D12GraphicsCommandList* targetList = nullptr;
     D3D12_RESOURCE_STATES hdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
     D3D12_RESOURCE_STATES depState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -252,23 +262,28 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         if (!g_Queue) g_Queue = self;
         if (!g_SplicedThisFrame && numLists >= 16u && g_Device &&
             g_GbufSeenThisFrame && g_HdrSeenThisFrame &&
-            g_DeferredHdr && g_OpaqueDepth && g_TargetW > 0u) {
-            // Locate exact command list where forward PBR begins on deferredHdr (right after VV CMD[70] SSR Composite)
-            if (g_FirstForwardHdrList != nullptr) {
-                for (uint32_t i = 0u; i < numLists; ++i) {
-                    if (lists[i] == g_FirstForwardHdrList) { spliceIdx = i; targetList = g_FirstForwardHdrList; break; }
+            g_DeferredHdr && g_OpaqueDepth && g_TargetW > 0u &&
+            g_FirstForwardHdrList != nullptr) {
+            // Locate exact command list where forward PBR begins on deferredHdr (never blind-splice at 70%!)
+            for (uint32_t i = 0u; i < numLists; ++i) {
+                if (lists[i] == g_FirstForwardHdrList) { spliceIdx = i; targetList = g_FirstForwardHdrList; break; }
+            }
+            if (spliceIdx != UINT32_MAX) {
+                dev = g_Device; hdr = g_DeferredHdr; dep = g_OpaqueDepth; transDep = g_TranslucentDepth;
+                w = g_TargetW; h = g_TargetH;
+                if (auto it = g_HdrStateBeforeList.find(targetList); it != g_HdrStateBeforeList.end()) {
+                    hdrState = it->second;
+                } else if (auto st = g_ResStates.find(hdr); st != g_ResStates.end()) {
+                    hdrState = st->second;
                 }
+                if (auto it = g_DepthStateBeforeList.find(targetList); it != g_DepthStateBeforeList.end()) {
+                    depState = it->second;
+                } else if (auto st = g_ResStates.find(dep); st != g_ResStates.end()) {
+                    depState = st->second;
+                }
+                g_SplicedThisFrame = true;
+                shouldSplice = true;
             }
-            if (spliceIdx == UINT32_MAX) {
-                spliceIdx = std::min<uint32_t>(numLists, (numLists * 7u) / 10u);
-            }
-            dev = g_Device; hdr = g_DeferredHdr; dep = g_OpaqueDepth; w = g_TargetW; h = g_TargetH;
-            if (targetList != nullptr) {
-                if (auto it = g_HdrStateBeforeList.find(targetList); it != g_HdrStateBeforeList.end()) hdrState = it->second;
-                if (auto it = g_DepthStateBeforeList.find(targetList); it != g_DepthStateBeforeList.end()) depState = it->second;
-            }
-            g_SplicedThisFrame = true;
-            shouldSplice = true;
         }
     }
 
@@ -285,8 +300,15 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
 
     const uint32_t slot = g_FrameIndex % kSpliceSlots;
     if (g_SpliceFenceVal[slot] > 0ull && g_SpliceFence->GetCompletedValue() < g_SpliceFenceVal[slot]) {
-        g_SpliceFence->SetEventOnCompletion(g_SpliceFenceVal[slot], g_SpliceEvent);
-        WaitForSingleObject(g_SpliceEvent, 100u);
+        bool fenceOk = false;
+        if (SUCCEEDED(g_SpliceFence->SetEventOnCompletion(g_SpliceFenceVal[slot], g_SpliceEvent))) {
+            fenceOk = (WaitForSingleObject(g_SpliceEvent, 2000u) == WAIT_OBJECT_0);
+        }
+        if (!fenceOk) {
+            core::LogWarn("[StandaloneVV] Splice fence wait timed out; skipping frame to protect in-flight allocator.");
+            g_OrigExecLists(self, numLists, lists);
+            return;
+        }
     }
 
     bool splicedOk = false;
@@ -296,7 +318,8 @@ void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID
         rctx.abiVersion = BEDROCK_MOD_INTEROP_ABI_V1;
         rctx.outputWidth = w; rctx.outputHeight = h;
         rctx.frameIndex = g_FrameIndex; rctx.d3d12YDown = 1u;
-        rctx.nativeOpaqueDepth = dep;
+        rctx.nativeOpaqueDepth      = dep;
+        rctx.nativeTranslucentDepth = (transDep != nullptr) ? transDep : dep;
 
         const D3D12_RESOURCE_STATES kDepSrvState =
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -372,6 +395,7 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
             g_SplicedThisFrame    = false;
             g_GbufSeenThisFrame   = false;
             g_HdrSeenThisFrame    = false;
+            g_TranslucentDepth    = nullptr;
             g_FirstForwardHdrList = nullptr;
             g_HdrStateBeforeList.clear();
             g_DepthStateBeforeList.clear();
@@ -387,18 +411,34 @@ HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* self, UINT sync, UINT flag
     return g_OrigPresent(self, sync, flags);
 }
 
+void ResetSwapChainForResize() noexcept {
+    render::StandaloneOverlay::Instance().OnBeforeResize();
+    render::HorizonRenderer::Instance().OnBeforeResize();
+    std::lock_guard<std::mutex> lk(g_Mutex);
+    g_DeferredHdr = nullptr; g_OpaqueDepth = nullptr; g_TranslucentDepth = nullptr; g_FirstForwardHdrList = nullptr;
+    g_GbufSeenThisFrame = false; g_HdrSeenThisFrame = false;
+    g_TargetW = 0u; g_TargetH = 0u;
+    g_LastLoggedHdr = nullptr; g_LastLoggedDepth = nullptr; g_LastLoggedW = 0u; g_LastLoggedH = 0u;
+    g_ResStates.clear();
+}
+
 HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* self, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
     if (g_InternalDepth == 0) {
         ScopedInternal guard;
-        render::StandaloneOverlay::Instance().OnBeforeResize();
-        render::HorizonRenderer::Instance().OnBeforeResize();
-        std::lock_guard<std::mutex> lk(g_Mutex);
-        g_DeferredHdr = nullptr; g_OpaqueDepth = nullptr; g_FirstForwardHdrList = nullptr;
-        g_GbufSeenThisFrame = false; g_HdrSeenThisFrame = false;
-        g_TargetW = 0u; g_TargetH = 0u;
-        g_LastLoggedHdr = nullptr; g_LastLoggedDepth = nullptr; g_LastLoggedW = 0u; g_LastLoggedH = 0u;
+        ResetSwapChainForResize();
     }
     return g_OrigResizeBuffers(self, count, w, h, fmt, flags);
+}
+
+HRESULT STDMETHODCALLTYPE HookResizeBuffers1(
+    IDXGISwapChain3* self, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
+    const UINT* pCreationNodeMask, IUnknown* const* ppPresentQueue
+) {
+    if (g_InternalDepth == 0) {
+        ScopedInternal guard;
+        ResetSwapChainForResize();
+    }
+    return g_OrigResizeBuffers1(self, count, w, h, fmt, flags, pCreationNodeMask, ppPresentQueue);
 }
 
 void HookSwapChain(IDXGISwapChain* sc) {
@@ -406,6 +446,11 @@ void HookSwapChain(IDXGISwapChain* sc) {
     void** vtbl = *reinterpret_cast<void***>(sc);
     HookOne(vtbl[8],  reinterpret_cast<void*>(&HookPresent),       reinterpret_cast<void**>(&g_OrigPresent));
     HookOne(vtbl[13], reinterpret_cast<void*>(&HookResizeBuffers), reinterpret_cast<void**>(&g_OrigResizeBuffers));
+    Microsoft::WRL::ComPtr<IDXGISwapChain3> sc3;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
+        void** vtbl3 = *reinterpret_cast<void***>(sc3.Get());
+        HookOne(vtbl3[39], reinterpret_cast<void*>(&HookResizeBuffers1), reinterpret_cast<void**>(&g_OrigResizeBuffers1));
+    }
 }
 
 void HookCmdQueue(IUnknown* unk) {
@@ -516,6 +561,7 @@ void StandaloneD3D12Hook::ResetTargets() noexcept {
     std::lock_guard<std::mutex> lk(g_Mutex);
     g_DeferredHdr         = nullptr;
     g_OpaqueDepth         = nullptr;
+    g_TranslucentDepth    = nullptr;
     g_FirstForwardHdrList = nullptr;
     g_GbufSeenThisFrame   = false;
     g_HdrSeenThisFrame    = false;

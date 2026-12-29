@@ -21,6 +21,7 @@ typedef struct ID3D12Resource ID3D12Resource;
 #endif
 
 #define BEDROCK_MOD_INTEROP_ABI_V1 1u
+#define BEDROCK_MOD_INTEROP_ABI_V2 2u
 
 // Minimal C-ABI UI emitter so BedrockLOD draws inside VibrantPT's single ImGui DX12 context
 // without any cross-DLL ImGuiContext / CRT allocator coupling.
@@ -89,6 +90,14 @@ typedef struct BedrockLodFrameInputV1 {
     float    animTimeSec;
     float    biomeHumidity;
     uint32_t visualFlags;              // BEDROCK_LOD_VFLAG_*
+
+    // BedrockModInteropV2 explicit pack-shift & radiance/atmosphere sync (guarded by structSize)
+    uint32_t packGrassShiftRgb24;      // 0x00RRGGBB active-pack grass shift (updated every frame, zero bit-smuggling)
+    uint32_t packFoliageShiftRgb24;    // 0x00RRGGBB active-pack foliage shift (updated every frame)
+    float    lodRadianceScale;         // Explicit daytime linear HDR scale (e.g. 0.37 in VibrantPT interop)
+    float    nightRadianceScale;       // Explicit moonlight/night linear scale (1.0 in VibrantPT interop)
+    float    waterReflExposure;        // Explicit water sky/cloud reflection exposure (1.0 in VibrantPT interop)
+    float    cloudAltitudeBlocks;      // Exact lower cloud deck altitude (192.0 in VibrantPT)
 } BedrockLodFrameInputV1;
 
 typedef struct BedrockLodRenderContextV1 {

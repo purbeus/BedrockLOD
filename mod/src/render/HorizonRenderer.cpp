@@ -275,7 +275,12 @@ bool HorizonRenderer::InitializeLocked(ID3D12Device* device, ID3D12CommandQueue*
     const auto tier = core::SettingsManager::Instance().ResolveActiveVramTier(mDedicatedVramBytes, hostVramTierHint);
     mLowVramTier          = (tier == core::VramTier::LowVram4GB);
     mAllocatedLowVramTier = mLowVramTier;
-    mColorFmt             = mLowVramTier ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // Always preserve RGBA16F on all tiers so alphaTag (water/solid/blocklit/emissive) is NEVER lost on LowVram4GB!
+    mColorFmt             = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!mArenaFence) {
+        device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&mArenaFence));
+        mArenaFenceVal = 0ull;
+    }
 
     if (!EnsurePipelines(device) ||
         !mArena.Initialize(device, mLowVramTier) ||
@@ -516,7 +521,7 @@ bool HorizonRenderer::ReallocateForTier(ID3D12Device* device, bool lowVram) noex
     mOutH = 0u;
 
     mLowVramTier = lowVram;
-    mColorFmt    = lowVram ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    mColorFmt    = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     if (!RecreateTerrainPso(device)) {
         core::LogError("[HorizonRenderer] ReallocateForTier: RecreateTerrainPso failed!");
@@ -525,6 +530,8 @@ bool HorizonRenderer::ReallocateForTier(ID3D12Device* device, bool lowVram) noex
     }
 
     mArena.Shutdown();
+    mArenaFence.Reset();
+    mArenaFenceVal = 0ull;
     if (!mArena.Initialize(device, lowVram)) {
         core::LogError("[HorizonRenderer] ReallocateForTier: LodGpuArena::Initialize failed!");
         mInitialized = false;
@@ -564,12 +571,11 @@ bool HorizonRenderer::ReallocateForTier(ID3D12Device* device, bool lowVram) noex
     mHeightClipDirty      = true;
 
     lod::LodManager::Instance().OnTierChanged(lowVram);
-    core::LogFormat("INFO", "[HorizonRenderer] Live VRAM tier switched -> %s (arena=%lluMB staging=%lluMB shadow=%ux%u fmt=%s)",
+    core::LogFormat("INFO", "[HorizonRenderer] Live VRAM tier switched -> %s (arena=%lluMB staging=%lluMB shadow=%ux%u fmt=RGBA16F)",
                     lowVram ? "LowVram4GB" : "Desktop8GB+",
                     static_cast<unsigned long long>(mArena.ArenaBytes() / (1024ull * 1024ull)),
                     static_cast<unsigned long long>(mArena.StagingBytes() / (1024ull * 1024ull)),
-                    mShadowMapRes, mShadowMapRes,
-                    lowVram ? "R11G11B10F" : "RGBA16F");
+                    mShadowMapRes, mShadowMapRes);
     return true;
 }
 
@@ -746,6 +752,8 @@ void HorizonRenderer::Shutdown(bool processTerminating) noexcept {
     if (mColorClipUpload && mMappedColorClip) { mColorClipUpload->Unmap(0u, nullptr); mMappedColorClip = nullptr; }
     if (mNativeMaskUpload && mMappedNativeMask) { mNativeMaskUpload->Unmap(0u, nullptr); mMappedNativeMask = nullptr; }
     mArena.Shutdown();
+    mArenaFence.Reset();
+    mArenaFenceVal = 0ull;
     mTsReadback.Reset(); mTsQueryHeap.Reset(); mGpuTsFreq = 0ull;
     std::memset(mTsSlotValid, 0, sizeof(mTsSlotValid));
     mCachedAdapter.Reset(); mCachedAdapterLuid = {};
@@ -795,7 +803,8 @@ void HorizonRenderer::UpdateFrameInput(const BedrockLodFrameInputV1& input) noex
     auto sanitizeFloat = [](float v, float fallback) noexcept -> float {
         return std::isfinite(v) ? v : fallback;
     };
-    const bool hasExtEnv = (copyBytes >= sizeof(BedrockLodFrameInputV1));
+    const bool hasExtEnv = (copyBytes >= offsetof(BedrockLodFrameInputV1, visualFlags) + sizeof(uint32_t));
+    const bool hasV2Sync = (copyBytes >= sizeof(BedrockLodFrameInputV1));
     clean.cloudWindOffsetX    = hasExtEnv ? sanitizeFloat(clean.cloudWindOffsetX, 0.0f) : 0.0f;
     clean.cloudWindOffsetZ    = hasExtEnv ? sanitizeFloat(clean.cloudWindOffsetZ, 0.0f) : 0.0f;
     clean.cloudScale          = hasExtEnv ? std::clamp(sanitizeFloat(clean.cloudScale, 1.0f), 0.1f, 8.0f) : 1.0f;
@@ -804,6 +813,12 @@ void HorizonRenderer::UpdateFrameInput(const BedrockLodFrameInputV1& input) noex
     clean.animTimeSec         = hasExtEnv ? sanitizeFloat(clean.animTimeSec, clean.frameTimeSec) : sanitizeFloat(clean.frameTimeSec, 0.0f);
     clean.biomeHumidity       = hasExtEnv ? std::clamp(sanitizeFloat(clean.biomeHumidity, 0.5f), 0.0f, 1.0f) : 0.5f;
     clean.visualFlags         = hasExtEnv ? clean.visualFlags : BEDROCK_LOD_VFLAG_CLOUD_SHADOWS;
+    clean.packGrassShiftRgb24   = hasV2Sync ? (clean.packGrassShiftRgb24 & 0xFFFFFFu) : 0u;
+    clean.packFoliageShiftRgb24 = hasV2Sync ? (clean.packFoliageShiftRgb24 & 0xFFFFFFu) : 0u;
+    clean.lodRadianceScale      = hasV2Sync ? std::clamp(sanitizeFloat(clean.lodRadianceScale, 0.0f), 0.0f, 4.0f) : 0.0f;
+    clean.nightRadianceScale    = hasV2Sync ? std::clamp(sanitizeFloat(clean.nightRadianceScale, 0.0f), 0.0f, 4.0f) : 0.0f;
+    clean.waterReflExposure     = hasV2Sync ? std::clamp(sanitizeFloat(clean.waterReflExposure, 0.0f), 0.0f, 4.0f) : 0.0f;
+    clean.cloudAltitudeBlocks   = hasV2Sync ? std::clamp(sanitizeFloat(clean.cloudAltitudeBlocks, 192.0f), 64.0f, 512.0f) : 192.0f;
     clean.detectedNativeRenderDistBlocks = sanitizeFloat(clean.detectedNativeRenderDistBlocks, 256.0f);
     clean.nearPlane      = sanitizeFloat(clean.nearPlane, 0.05f);
     clean.farPlane       = sanitizeFloat(clean.farPlane, 4096.0f);
@@ -836,7 +851,10 @@ void HorizonRenderer::UpdateFrameInput(const BedrockLodFrameInputV1& input) noex
         prevDim           = mHasFrameIn ? mFrameIn.dimensionId : -1;
         mFrameIn          = clean;
         mHasFrameIn       = true;
-        if ((clean.visualFlags & (1u << 6u)) != 0u) {
+        if (hasV2Sync) {
+            mPackGrassShiftRgb24   = clean.packGrassShiftRgb24;
+            mPackFoliageShiftRgb24 = clean.packFoliageShiftRgb24;
+        } else if ((clean.visualFlags & (1u << 6u)) != 0u) {
             const uint32_t payload24 = (clean.visualFlags >> 8u) & 0xFFFFFFu;
             if ((clean.visualFlags & (1u << 7u)) != 0u) mPackFoliageShiftRgb24 = payload24;
             else                                        mPackGrassShiftRgb24   = payload24;
@@ -1363,7 +1381,15 @@ bool HorizonRenderer::RecordLodPasses(
 
     // 2. Upload bounded batch of ready greedy-meshed sections to GPU Quad Arena (smooth 1% lows: 8/frame on 4GB, 16 on Desktop)
     bool recordedGpuWork = false;
-    mArena.BeginFrame(mFrameCounter);
+    uint64_t arenaCurFence  = 0ull;
+    uint64_t arenaDoneFence = 0ull;
+    if (mQueue && mArenaFence) {
+        const uint64_t sigVal = ++mArenaFenceVal;
+        mQueue->Signal(mArenaFence.Get(), sigVal);
+        arenaDoneFence = mArenaFence->GetCompletedValue();
+        arenaCurFence  = sigVal + 1ull; // Any work recorded in this frame completes before next frame's Signal(sigVal + 1)!
+    }
+    mArena.BeginFrame(mFrameCounter, arenaCurFence, arenaDoneFence);
     mArena.PruneUndesiredSections(mFrameCounter, evictCtx);
     lod::LodManager::Instance().DrainReadyUploads(mPendingUploadsScratch, isLowTier ? 8u : 16u);
     for (auto& up : mPendingUploadsScratch) {
@@ -1582,9 +1608,20 @@ bool HorizonRenderer::RecordLodPasses(
 
     LodFrameCBData cb{};
     BuildReverseZViewProj(mFrameIn, zNear, zFar, cb.viewProj);
+    const float effDayScale = vibrantPtInterop
+        ? ((mFrameIn.lodRadianceScale > 0.001f) ? mFrameIn.lodRadianceScale : 0.37f)
+        : cfg.standaloneExposure;
+    const float effNightScale = vibrantPtInterop
+        ? ((mFrameIn.nightRadianceScale > 0.001f) ? mFrameIn.nightRadianceScale : 1.0f)
+        : cfg.standaloneExposure;
+    const float effWaterReflExp = vibrantPtInterop
+        ? ((mFrameIn.waterReflExposure > 0.001f) ? mFrameIn.waterReflExposure : 1.0f)
+        : cfg.standaloneExposure;
+    const float effCloudAlt = (mFrameIn.cloudAltitudeBlocks > 64.0f) ? mFrameIn.cloudAltitudeBlocks : 192.0f;
+
     std::memcpy(cb.sunViewProj, mCachedSunVP, sizeof(cb.sunViewProj));
     cb.camPos[0] = mFrameIn.cameraPos[0]; cb.camPos[1] = mFrameIn.cameraPos[1]; cb.camPos[2] = mFrameIn.cameraPos[2];
-    cb.camPos[3] = vibrantPtInterop ? 0.37f : cfg.standaloneExposure;
+    cb.camPos[3] = effDayScale;
     cb.sunDir[0] = mFrameIn.sunDir[0]; cb.sunDir[1] = mFrameIn.sunDir[1]; cb.sunDir[2] = mFrameIn.sunDir[2]; cb.sunDir[3] = mFrameIn.sunElevationSin;
     cb.sunRadiance[0] = mFrameIn.sunRadiance[0]; cb.sunRadiance[1] = mFrameIn.sunRadiance[1]; cb.sunRadiance[2] = mFrameIn.sunRadiance[2];
     cb.sunRadiance[3] = cfg.distantShadowStrength;
@@ -1637,10 +1674,14 @@ bool HorizonRenderer::RecordLodPasses(
     cb.shadowOrigin[1]     = validShadOrigin ? mLastShadowCam[1] : mFrameIn.cameraPos[1];
     cb.shadowOrigin[2]     = validShadOrigin ? mLastShadowCam[2] : mFrameIn.cameraPos[2];
     cb.shadowOrigin[3]     = 0.0f;
-    cb.nativeMaskParams[0] = mNativeMaskOriginX;
-    cb.nativeMaskParams[1] = mNativeMaskOriginZ;
-    cb.nativeMaskParams[2] = static_cast<int32_t>(kNativeMaskDim);
-    cb.nativeMaskParams[3] = mGpuMaskBuiltThisFrame ? 1 : 0;
+    cb.nativeMaskParams[0]   = mNativeMaskOriginX;
+    cb.nativeMaskParams[1]   = mNativeMaskOriginZ;
+    cb.nativeMaskParams[2]   = static_cast<int32_t>(kNativeMaskDim);
+    cb.nativeMaskParams[3]   = mGpuMaskBuiltThisFrame ? 1 : 0;
+    cb.interopScaleParams[0] = effDayScale;
+    cb.interopScaleParams[1] = effNightScale;
+    cb.interopScaleParams[2] = effWaterReflExp;
+    cb.interopScaleParams[3] = effCloudAlt;
 
     const uint64_t cbOff = static_cast<uint64_t>(slot) * kCbSlotStride;
     std::memcpy(mMappedCb + cbOff, &cb, sizeof(cb));

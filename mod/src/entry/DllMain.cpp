@@ -137,7 +137,14 @@ DWORD WINAPI BedrockLodInitThread(LPVOID lpParam) {
     bedrocklod::core::SettingsManager::Instance().Initialize();
 
     // 1. Detect VibrantPT.dll for zero-collision C-ABI Interop Mode!
+    // If BedrockInjector.dll is present, poll briefly so arbitrary DLL load order never falls into Standalone mode by race.
     HMODULE hVibrant = ::GetModuleHandleW(L"VibrantPT.dll");
+    if (hVibrant == nullptr && ::GetModuleHandleW(L"BedrockInjector.dll") != nullptr) {
+        for (int waitIdx = 0; waitIdx < 12 && hVibrant == nullptr; ++waitIdx) {
+            ::Sleep(50u);
+            hVibrant = ::GetModuleHandleW(L"VibrantPT.dll");
+        }
+    }
     if (hVibrant != nullptr) {
         auto queryFn = reinterpret_cast<PFN_VibrantPT_QueryInteropV1>(::GetProcAddress(hVibrant, "VibrantPT_QueryInteropV1"));
         if (queryFn != nullptr) {

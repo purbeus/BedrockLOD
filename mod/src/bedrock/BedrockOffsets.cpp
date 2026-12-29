@@ -74,6 +74,122 @@ void ParseRvaMap(const std::string& obj, std::unordered_map<std::string, uint64_
     }
 }
 
+void ParseStructIntMap(const std::string& obj, std::unordered_map<std::string, uint32_t>& out) {
+    size_t i = 0u;
+    auto skipWs = [&]() { while (i < obj.size() && (obj[i] == ' ' || obj[i] == '\t' || obj[i] == '\r' || obj[i] == '\n')) ++i; };
+    auto readStr = [&]() -> std::string {
+        skipWs();
+        if (i >= obj.size() || obj[i] != '"') return {};
+        ++i;
+        std::string res;
+        while (i < obj.size() && obj[i] != '"') {
+            if (obj[i] == '\\' && i + 1u < obj.size()) ++i;
+            res.push_back(obj[i++]);
+        }
+        if (i < obj.size() && obj[i] == '"') ++i;
+        return res;
+    };
+    while (i < obj.size()) {
+        skipWs();
+        if (i < obj.size() && obj[i] == '"') {
+            std::string k = readStr();
+            skipWs();
+            if (i < obj.size() && obj[i] == ':') {
+                ++i;
+                skipWs();
+                if (i < obj.size() && obj[i] == '"') {
+                    std::string v = readStr();
+                    if (!k.empty() && !v.empty()) out[k] = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0));
+                } else if (i < obj.size() && (obj[i] >= '0' && obj[i] <= '9')) {
+                    char* endP = nullptr;
+                    const unsigned long val = std::strtoul(obj.c_str() + i, &endP, 0);
+                    if (!k.empty() && endP != nullptr && endP > obj.c_str() + i) {
+                        out[k] = static_cast<uint32_t>(val);
+                        i = static_cast<size_t>(endP - obj.c_str());
+                        continue;
+                    }
+                }
+            }
+        }
+        ++i;
+    }
+}
+
+void ApplyStructsBlock(const std::string& structsObj, BedrockStructOffsets& st) noexcept {
+    auto parseSub = [&](const char* name, auto&& fn) {
+        const std::string needle = std::string("\"") + name + "\"";
+        const size_t p = structsObj.find(needle);
+        if (p == std::string::npos) return;
+        const size_t b = structsObj.find('{', p + needle.size());
+        if (b == std::string::npos) return;
+        std::unordered_map<std::string, uint32_t> kv;
+        ParseStructIntMap(ExtractBraceBlock(structsObj, b), kv);
+        auto get = [&](const char* k, uint32_t& dst) {
+            if (auto it = kv.find(k); it != kv.end()) dst = it->second;
+        };
+        fn(get);
+    };
+    parseSub("LevelRendererCamera", [&](auto& get) {
+        get("mCameraPos", st.lrcCameraPos);
+        get("mWorldSpaceCamera", st.lrcWorldSpaceCamera);
+        get("mDimension", st.lrcDimension);
+    });
+    parseSub("ViewRenderData", [&](auto& get) {
+        get("mCameraPos", st.vrdCameraPos);
+        get("mIsShadowPass", st.vrdIsShadowPass);
+    });
+    parseSub("mce::Camera", [&](auto& get) {
+        get("viewMatrixStack", st.camViewMatrixStack);
+        get("projectionMatrixStack", st.camProjMatrixStack);
+        get("mPosition", st.camPosition);
+        get("mAspectRatio", st.camAspectRatio);
+        get("mFov", st.camFov);
+        get("mZNear", st.camZNear);
+        get("mZFar", st.camZFar);
+    });
+    parseSub("Dimension", [&](auto& get) {
+        get("mLevel", st.dimLevel);
+        get("mChunkSource", st.dimChunkSource);
+        get("mWeather", st.dimWeather);
+        get("getDimensionId_vidx", st.dimGetDimIdVidx);
+    });
+    parseSub("Weather", [&](auto& get) {
+        get("mRainLevel", st.weatherRainLevel);
+        get("mLightningLevel", st.weatherLightning);
+    });
+    parseSub("RenderChunkBuilder", [&](auto& get) {
+        get("mLocalSource", st.rcbLocalSource);
+    });
+    parseSub("RenderChunkGeometry", [&](auto& get) {
+        get("mPosition", st.rcgPosition);
+    });
+    parseSub("ChunkSource", [&](auto& get) {
+        get("getExistingChunk_vidx", st.csGetExistingChunkVidx);
+    });
+    parseSub("LevelChunk", [&](auto& get) {
+        get("mMin", st.lcMin);
+        get("mMax", st.lcMax);
+        get("mSubChunks", st.lcSubChunks);
+        get("mSubChunkSize", st.lcSubChunkSize);
+    });
+    parseSub("SubChunk", [&](auto& get) {
+        get("mBlocksReadPtr", st.subBlocksReadPtr);
+    });
+    parseSub("SubChunkStorage", [&](auto& get) {
+        get("getElement_vidx", st.storageGetElementVidx);
+    });
+    parseSub("Block", [&](auto& get) {
+        get("mBlockType", st.blockType);
+    });
+    parseSub("BlockType", [&](auto& get) {
+        get("mNameInfo", st.blockTypeNameInfo);
+        get("mFullNameOffset", st.blockTypeFullNameOff);
+    });
+    parseSub("Level", [&](auto& get) {
+        get("getTime_vidx", st.levelGetTimeVidx);
+    });
+}
+
 } // namespace
 
 bool BedrockOffsets::Load(const std::filesystem::path& modDir) noexcept {
@@ -122,6 +238,12 @@ bool BedrockOffsets::Load(const std::filesystem::path& modDir) noexcept {
             if (rva >= textRvaStart && rva < textRvaEnd) {
                 mRvas[k] = rva;
             }
+        }
+        mStructs = BedrockStructOffsets{};
+        const size_t sp = blk.find("\"structs\"");
+        const size_t sb = (sp != std::string::npos) ? blk.find('{', sp) : std::string::npos;
+        if (sb != std::string::npos) {
+            ApplyStructsBlock(ExtractBraceBlock(blk, sb), mStructs);
         }
         return !mRvas.empty();
     };

@@ -65,8 +65,8 @@ def main() -> int:
 
     if quad_sz != 12:
         errors.append(f"HLSL LodQuad size {quad_sz} != 12")
-    if cb_sz != 336:
-        errors.append(f"HLSL LodFrameCB size {cb_sz} != 336")
+    if cb_sz != 352:
+        errors.append(f"HLSL LodFrameCB size {cb_sz} != 352")
 
     if CPP_LOD_TYPES.is_file():
         t = CPP_LOD_TYPES.read_text(encoding="utf-8")
@@ -75,8 +75,8 @@ def main() -> int:
 
     if CPP_HORIZON.is_file():
         t = CPP_HORIZON.read_text(encoding="utf-8")
-        if "static_assert(sizeof(LodFrameCBData) == 336u" not in t:
-            errors.append("C++ LodFrameCBData static_assert(336u) missing")
+        if "static_assert(sizeof(LodFrameCBData) == 352u" not in t:
+            errors.append("C++ LodFrameCBData static_assert(352u) missing")
 
     if INTEROP_LOD.is_file() and INTEROP_VPT.is_file():
         b_interop = INTEROP_LOD.read_bytes()

@@ -32,22 +32,21 @@ uint MakeSubchunkRangeMask(int loSubY, int hiSubY) {
     return (span << uint(lo)) & 0x00FFFFFFu;
 }
 
-// Pass 1: Clear 128x128 mask & seed immediate 3D near-camera guard (+/-2 chunks XZ, +/-3 subchunks Y)
-// so looking straight up at the sky inside a loaded real chunk never exposes stale close-range LOD blocks,
-// while flying high (e.g. Y=243) NEVER masks unrendered ground far below at Y=64!
+// Pass 1: Clear 128x128 mask and seed ONLY the immediate +/-2 chunk near-camera loaded air guard (bit 31).
+// All chunks beyond +/-2 are stamped strictly by CSStampNativeMask from live nativeOpaqueDepth + nativeTranslucentDepth
+// on the exact current frame, so the instant RenderDragon unrenders a chunk, LOD fills it immediately with 0 void gap!
 [numthreads(8, 8, 1)]
 void CSClearNativeMask(uint3 dtid : SV_DispatchThreadID) {
     if (dtid.x >= 128u || dtid.y >= 128u) return;
 
+    uint hostBits = g_HostLoadedMask.Load(int3(dtid.xy, 0));
+    uint initMask = 0u;
+
     int2 chunkXZ = g_MaskOriginAndCam.xy + int2(dtid.xy);
     int2 dCam    = abs(chunkXZ - g_MaskOriginAndCam.zw);
-    uint initMask = 0u;
-    if (dCam.x <= 2 && dCam.y <= 2) {
-        uint hostBits = g_HostLoadedMask.Load(int3(dtid.xy, 0));
-        if ((hostBits & 0x80000000u) != 0u) {
-            int camSubY = clamp(int(floor(g_CamPos.y * (1.0 / 16.0))) + 4, 0, 23);
-            initMask = MakeSubchunkRangeMask(camSubY - 3, camSubY + 3);
-        }
+    if (dCam.x <= 2 && dCam.y <= 2 && (hostBits & 0x80000000u) != 0u) {
+        int camSubY = clamp(int(floor(g_CamPos.y * (1.0 / 16.0))) + 4, 0, 23);
+        initMask = MakeSubchunkRangeMask(camSubY - 3, camSubY + 3);
     }
     g_GpuNativeMask[dtid.xy] = initMask;
 }
@@ -140,7 +139,7 @@ void StampVerifiedPair(Texture2D<float> depthTex, uint2 dims, uint2 px, uint str
     if (subY <= camSubY + 1 || dist0 < 96.0) {
         hiSub = min(23, max(hiSub, subY + 1));
     }
-    if ((subY >= camSubY && dist0 < 96.0) || (isTranslucentPass && wy0 <= 65.0)) {
+    if ((subY >= camSubY && dist0 < 96.0) || (isTranslucentPass && dist0 < 160.0)) {
         loSub = max(0, min(loSub, subY - 1));
     }
 

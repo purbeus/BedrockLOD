@@ -13,17 +13,6 @@ inline bool ColorsSimilar(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_
            std::abs(int(b0) - int(b1)) <= tol;
 }
 
-// Beer-Lambert ocean water color darkening by water depth (1..32+ blocks)
-inline void ApplyWaterDepthTint(uint8_t& r, uint8_t& g, uint8_t& b, uint32_t waterDepth) noexcept {
-    const float d = static_cast<float>(std::min<uint32_t>(waterDepth, 32u));
-    const float attR = std::exp(-d * 0.085f);
-    const float attG = std::exp(-d * 0.032f);
-    const float attB = std::exp(-d * 0.015f);
-    r = static_cast<uint8_t>(std::clamp(static_cast<int>(r * (0.35f + 0.65f * attR)), 8, 255));
-    g = static_cast<uint8_t>(std::clamp(static_cast<int>(g * (0.40f + 0.60f * attG)), 14, 255));
-    b = static_cast<uint8_t>(std::clamp(static_cast<int>(b * (0.45f + 0.55f * attB)), 28, 255));
-}
-
 } // namespace
 
 void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x16& out) {
@@ -60,7 +49,12 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
 
     const int32_t yMinWorld = minPresentSub * 16;
     const int32_t yMaxWorld = maxPresentSub * 16 + 15;
-    const bool    isNether  = (chunk.dimensionId == 1);
+    int32_t seaLevel = 64, ceilingY = 127;
+    bool    hasCeiling = false;
+    core::GetDimensionSeaAndCeiling(chunk.dimensionId, seaLevel, ceilingY, hasCeiling);
+    const bool    isNether  = (chunk.dimensionId == 1) || hasCeiling;
+    const int32_t ceilSpanMinY = std::max(ceilingY - 9, seaLevel + 8);
+    const int32_t ceilSkyDarkY = std::max(ceilingY - 5, seaLevel + 12);
 
     std::vector<ColumnSpan> colSpans;
     colSpans.reserve(16u);
@@ -81,6 +75,9 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
             uint8_t  curR = 0u, curG = 0u, curB = 0u, curFlags = 0u, curSky = 15u, curBlk = 0u, curMeta = 0u;
             uint8_t  skyLight = isNether ? 2u : 15u;
             uint16_t highestBiased = 0u;
+            uint8_t  pendingEmitLight = 0u;
+            uint8_t  pendingEmitCool  = 0u;
+            int32_t  pendingEmitY     = -1000;
 
             auto flushSpan = [&]() {
                 if (!inSpan || spanH == 0u) return;
@@ -88,9 +85,9 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 uint8_t meta = curMeta;
                 const int32_t spanBotY = spanTopY - static_cast<int32_t>(spanH) + 1;
                 if ((curFlags & kSpanFlagWater) != 0u) {
-                    ApplyWaterDepthTint(r, g, b, spanH);
+                    // Unified water Beer-Lambert absorption lives strictly in lod_terrain.hlsl (pass pure biome water RGB + depth!)
                     meta = static_cast<uint8_t>((std::min<uint32_t>(spanH * 4u, 63u) & kSpanMetaPayloadMask) | (curMeta & kSpanMetaCoolLight));
-                } else if (isNether && spanTopY >= 118 && spanBotY > 35 && (curFlags & kSpanFlagEmissive) == 0u) {
+                } else if (isNether && spanTopY >= ceilSpanMinY && spanBotY > (seaLevel + 3) && (curFlags & kSpanFlagEmissive) == 0u) {
                     meta = static_cast<uint8_t>(meta | kSpanMetaNetherCeiling);
                 }
                 colSpans.push_back(ColumnSpan::Make(spanTopY, spanH, curSky, curBlk, curFlags, r, g, b, meta));
@@ -111,11 +108,16 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 const uint16_t pIdx = sc->blocks[bIdx];
                 core::BlockVisual bv = (pIdx < sc->palette.size()) ? sc->palette[pIdx] : core::BlockVisual{};
 
-                // Capture thin emitters (torches/lanterns/campfires/end_rods) & pink_petals on top of ground without raising Y
+                // Capture thin emitters (torches/lanterns/campfires/end_rods) BOTH under open sky AND under overhangs/roofs!
                 if (bv.specialKind == 1u || bv.specialKind == 2u) {
                     if (colSpans.empty() && !inSpan && bv.blockLight > colTorchLight[colIdx]) {
                         colTorchLight[colIdx] = bv.blockLight;
                         colTorchCool[colIdx]  = (bv.specialKind == 2u) ? 1u : 0u;
+                    }
+                    if (bv.blockLight >= pendingEmitLight) {
+                        pendingEmitLight = bv.blockLight;
+                        pendingEmitCool  = (bv.specialKind == 2u) ? 1u : 0u;
+                        pendingEmitY     = wy;
                     }
                     flushSpan();
                     continue;
@@ -138,9 +140,18 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                     continue;
                 }
 
+                // Stamp pending overhang/porch/Nether thin emitter onto the immediately supporting solid block below
+                if (pendingEmitLight > 0u && (bv.flags & kSpanFlagWater) == 0u) {
+                    if (wy >= pendingEmitY - 2 && pendingEmitLight > bv.blockLight) {
+                        bv.blockLight = pendingEmitLight;
+                        bv.meta = static_cast<uint8_t>((bv.meta & kSpanMetaPayloadMask) | (pendingEmitCool ? kSpanMetaCoolLight : 0u));
+                    }
+                    pendingEmitLight = 0u;
+                }
+
                 // In the Nether, preserve the roof span tagged with kSpanMetaNetherCeiling (handled in flushSpan)
                 // so full caverns render by default and F9 "Hide Nether Ceiling" hides it in 0.00ms!
-                if (isNether && wy >= 122 && (bv.flags & kSpanFlagEmissive) == 0u) {
+                if (isNether && wy >= ceilSkyDarkY && (bv.flags & kSpanFlagEmissive) == 0u) {
                     skyLight = 2u;
                 }
 
@@ -197,7 +208,7 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
             auto isFSp = [](const ColumnSpan& s) noexcept { return (s.Flags() & kSpanFlagFoliage) != 0u; };
             if (chunk.dimensionId == 0 && !colSpans.empty()) {
                 for (size_t si = 1u; si + 1u < colSpans.size(); ) {
-                    if (isWSp(colSpans[si]) && colSpans[si].YTopWorld() > 64 &&
+                    if (isWSp(colSpans[si]) && colSpans[si].YTopWorld() > seaLevel &&
                         !isWSp(colSpans[si - 1u]) && !isWSp(colSpans[si + 1u]) &&
                         colSpans[si - 1u].YBottomWorld() == colSpans[si].YTopWorld() + 1 &&
                         colSpans[si].YBottomWorld() == colSpans[si + 1u].YTopWorld() + 1) {
@@ -214,7 +225,7 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 }
                 size_t foundationIdx = colSpans.size();
                 for (size_t si = 0u; si < colSpans.size(); ++si) {
-                    if (!isWSp(colSpans[si]) && !isFSp(colSpans[si]) && colSpans[si].YBottomWorld() <= 64) {
+                    if (!isWSp(colSpans[si]) && !isFSp(colSpans[si]) && colSpans[si].YBottomWorld() <= seaLevel) {
                         foundationIdx = si;
                         break;
                     }
@@ -246,7 +257,7 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                     const ColumnSpan b = colSpans[i + 1u];
                     if (a.YBottomWorld() != b.YTopWorld() + 1) continue;
                     const bool wA = isWSp(a), wB = isWSp(b);
-                    if (wA != wB && (wA ? a.YTopWorld() : b.YTopWorld()) <= 64) continue;
+                    if (wA != wB && (wA ? a.YTopWorld() : b.YTopWorld()) <= seaLevel) continue;
                     const bool topOfShell = (i == 0u) || (colSpans[i - 1u].YBottomWorld() > a.YTopWorld() + 1);
                     const bool botOfFloat = (b.YBottomWorld() > kWorldMinY + 8) &&
                                             ((i + 2u >= colSpans.size()) || (b.YBottomWorld() > colSpans[i + 2u].YTopWorld() + 1));
@@ -309,7 +320,7 @@ void ColumnBuilder::BuildChunkColumns(const DecodedChunk& chunk, ChunkColumns16x
                 size_t dropIdx = colSpans.size() - 1u;
                 int32_t dropH = 0x7FFFFFFF;
                 for (size_t i = 1u; i + 1u < colSpans.size(); ++i) {
-                    if (isWSp(colSpans[i]) && colSpans[i].YTopWorld() <= 64) continue;
+                    if (isWSp(colSpans[i]) && colSpans[i].YTopWorld() <= seaLevel) continue;
                     const int32_t h = colSpans[i].Height() + (((colSpans[i].Flags() & kSpanFlagEmissive) != 0u) ? 64 : 0);
                     if (h < dropH) { dropH = h; dropIdx = i; }
                 }

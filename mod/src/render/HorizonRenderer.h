@@ -31,10 +31,11 @@ struct alignas(16) LodFrameCBData {
     float    cloudParams[4];    // x=windOffX, y=windOffZ, z=cloudScale, w=cloudCoverage
     float    visualParamsA[4];  // x=animTimeSec, y=cloudShadowStrength, z=curvatureCoeff, w=biomeHumidity
     uint32_t visualFlags[4];    // x=LOD_VFLAG_*, y=packGrassShift, z=packFoliageShift, w=0
-    float    shadowOrigin[4];   // xyz=mLastShadowCam locked to sunViewProj, w=0
+    float    shadowOrigin[4];     // xyz=mLastShadowCam locked to sunViewProj, w=0
     int32_t  nativeMaskParams[4]; // x=originChunkX, y=originChunkZ, z=maskDim(128), w=valid(1/0)
+    float    interopScaleParams[4]; // x=lodRadianceScale, y=nightRadianceScale, z=waterReflExposure, w=cloudAltitudeBlocks
 };
-static_assert(sizeof(LodFrameCBData) == 336u, "LodFrameCBData must be 336 bytes");
+static_assert(sizeof(LodFrameCBData) == 352u, "LodFrameCBData must be 352 bytes");
 
 // Reverse-Z LOD Terrain Renderer + 2-Tier Distant Simple Shadows (D16 Shadow Map + 512^2 R16 Heightfield Clipmap)
 // + Standalone Vibrant Visuals CMD[70] Composite Pass + Live Telemetry.
@@ -123,6 +124,8 @@ private:
     std::atomic<bool>        mPendingArenaClear{ false };
 
     LodGpuArena              mArena;
+    Microsoft::WRL::ComPtr<ID3D12Fence> mArenaFence;
+    uint64_t                            mArenaFenceVal = 0ull;
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature>  mGfxRootSig;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mTerrainPso;
@@ -148,7 +151,7 @@ private:
     uint32_t                                     mOutH = 0u;
     std::atomic<uint32_t>                        mSwapW{ 0u };
     std::atomic<uint32_t>                        mSwapH{ 0u };
-    DXGI_FORMAT                                  mColorFmt = DXGI_FORMAT_R11G11B10_FLOAT;
+    DXGI_FORMAT                                  mColorFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
     Microsoft::WRL::ComPtr<ID3D12Resource>       mLodColor;       // State: NON_PIXEL_SHADER_RESOURCE
     Microsoft::WRL::ComPtr<ID3D12Resource>       mLodLinearDepth; // R32_FLOAT, State: NON_PIXEL_SHADER_RESOURCE
     Microsoft::WRL::ComPtr<ID3D12Resource>       mLodReverseZ;    // D32_FLOAT, State: DEPTH_WRITE

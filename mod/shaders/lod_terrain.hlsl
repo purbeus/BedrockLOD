@@ -48,7 +48,8 @@ float EvaluateLodCloudShadow(float3 worldPos, float3 sunDir, float distToCam) {
     float mistFade = 1.0 - smoothstep(260.0, 960.0, distToCam);
     if (mistFade <= 0.005) return 1.0;
     float sunY    = max(sunDir.y, 0.22);
-    float alt     = max(192.0 - worldPos.y, 8.0);
+    float cloudAlt = (g_InteropScaleParams.w > 64.0) ? g_InteropScaleParams.w : 192.0;
+    float alt     = max(cloudAlt - worldPos.y, 8.0);
     float2 projXZ = worldPos.xz + sunDir.xz * (alt / sunY) + g_CloudParams.xy;
     // Match EvaluateBlockyCloudsEx lower deck: cellSize=10.0, macroScale=0.11, detailScale=0.21, frontScale=0.026
     float2 fp     = projXZ * (0.10 * max(g_CloudParams.z, 0.25));
@@ -259,7 +260,8 @@ float3 ApplyLodCloudReflection(
     float3 skyBase
 ) {
     if (reflDir.y <= 0.025) return skyRefl;
-    float alt = max(192.0 - originW.y, 12.0);
+    float cloudAlt = (g_InteropScaleParams.w > 64.0) ? g_InteropScaleParams.w : 192.0;
+    float alt = max(cloudAlt - originW.y, 12.0);
     float tC  = alt / reflDir.y;
     if (tC > 2600.0) return skyRefl;
 
@@ -385,12 +387,7 @@ bool TraceLodWaterHeightfieldRefl(
     float3 hN     = normalize(float3(hC - hR, max(cellW * 0.85, 2.0), hC - hD));
     float  hNdotL = max(dot(hN, sunDir), 0.0);
     float  hFace  = lerp(0.76, 1.00, saturate(hN.y));
-    // Steep cliff walls store top-of-peak grass/tree green in the 2D color clipmap — correct steep green slopes
-    // to natural stone-grey cliff rock so off-screen fallback reflections never paint neon-green blobs under grey peaks!
-    float  steepW   = smoothstep(0.84, 0.42, hN.y);
-    float  greenTop = saturate((hitAlbRgb.g - max(hitAlbRgb.r, hitAlbRgb.b) * 0.95) * 4.5);
-    float3 cliffRgb = lerp(hitAlbRgb, float3(0.42, 0.43, 0.45), steepW * greenTop * 0.82);
-    float3 albLin   = saturate(cliffRgb) * saturate(cliffRgb);
+    float3 albLin = saturate(hitAlbRgb) * saturate(hitAlbRgb);
     // Match terrain reflection luminance cleanly to skyRefl exposure (eliminates overly dark reflected mountains!)
     float  terrReflScale = lerp(hdrScale, max(hdrScale * 1.40, reflExp * 0.62), dayFactor);
     float3 hLit   = albLin * (sunRad * (hNdotL * 0.94 * dayFactor) +
@@ -451,38 +448,26 @@ PSOut PSLodTerrain(VSOut i) {
     bool   isDither   = (vFlags & LOD_VFLAG_DITHER_TRACER) != 0u;
 
     float3 surfAlb    = i.albedo;
-    // Live GPU biome-relative encrypted-pack grade across DL0..DL5 (0 extra VRAM, 0 pop, preserves biome diversity!)
+    // Live GPU pack shift driven purely by concrete grass/foliage material flags (no RGB chroma heuristics!)
     if (dimId == 0u && !isWater && !isEmissive) {
-        // Strict green-vegetative chroma guard prevents submerged sand/shoreline/stone cells from ever getting grassShift
-        const bool isGreenishGrass = (surfAlb.g >= surfAlb.r * 0.72 && surfAlb.g > surfAlb.b * 1.15);
-        const bool isGrassSurf = ((i.quadMeta == 1u || i.quadMeta == 2u) && N.y > 0.5 && !isFoliage && isGreenishGrass);
+        const bool isGrassSurf = ((i.quadMeta == 1u || i.quadMeta == 2u) && N.y > 0.5 && !isFoliage);
         if (isGrassSurf && g_VisualFlags.y != 0u) {
             uint pG = g_VisualFlags.y;
             float3 shG = clamp(float3(float((pG >> 16u) & 255u), float((pG >> 8u) & 255u), float(pG & 255u)) * (1.0 / 200.0) + 0.5, 0.65, 1.30);
             surfAlb = clamp(surfAlb * (shG * shG), 0.0, 1.0);
         } else if (isFoliage && g_VisualFlags.z != 0u) {
-            float fMax = max(surfAlb.r, max(surfAlb.g, surfAlb.b));
-            float fMin = min(surfAlb.r, min(surfAlb.g, surfAlb.b));
-            float fSat = (fMax > 1e-4) ? ((fMax - fMin) / fMax) : 0.0;
-            if (surfAlb.g >= surfAlb.r * 0.78 && fSat >= 0.10) {
-                uint pF = g_VisualFlags.z;
-                float3 shF = clamp(float3(float((pF >> 16u) & 255u), float((pF >> 8u) & 255u), float(pF & 255u)) * (1.0 / 200.0) + 0.5, 0.65, 1.25);
-                surfAlb = clamp(surfAlb * lerp(float3(1.0, 1.0, 1.0), shF * shF, 0.75), 0.0, 1.0);
-            }
+            uint pF = g_VisualFlags.z;
+            float3 shF = clamp(float3(float((pF >> 16u) & 255u), float((pF >> 8u) & 255u), float(pF & 255u)) * (1.0 / 200.0) + 0.5, 0.65, 1.25);
+            surfAlb = clamp(surfAlb * lerp(float3(1.0, 1.0, 1.0), shF * shF, 0.75), 0.0, 1.0);
         }
     }
     float  detailFade = 1.0 - smoothstep(180.0, 650.0, dist);
     float3 sampleW    = isDither ? (floor(i.worldPos * 16.0) * (1.0 / 16.0)) : i.worldPos;
     float  velvetRim  = 0.0;
-    float  snowGlint  = 0.0;
 
-    // Procedural Biome Grass, Wildflowers & Micro-Surface Relief (distance-faded past DL2, zero extra VRAM)
+    // Procedural Grass Micro-Relief & Strata (driven purely by concrete material flags & surface normal — zero RGB guesses!)
     if (!isWater && !isEmissive && detailFade > 0.01) {
-        const bool isGrassTop = (dimId == 0u && i.quadMeta == 2u && N.y > 0.5 && !isFoliage &&
-                                 surfAlb.g >= surfAlb.r * 0.72 && surfAlb.g > surfAlb.b * 1.15);
-        const float maxAlb    = max(surfAlb.r, max(surfAlb.g, surfAlb.b));
-        const float minAlb    = min(surfAlb.r, min(surfAlb.g, surfAlb.b));
-        const float albSat    = (maxAlb > 1e-4) ? ((maxAlb - minAlb) / maxAlb) : 0.0;
+        const bool isGrassTop = (dimId == 0u && i.quadMeta == 2u && N.y > 0.5 && !isFoliage);
 
         if ((vFlags & LOD_VFLAG_PROC_FLORA) != 0u && isGrassTop) {
             float floraFade   = 1.0 - smoothstep(100.0, 520.0, dist);
@@ -490,53 +475,21 @@ PSOut PSLodTerrain(VSOut i) {
             float2 gCell = floor(sampleW.xz * 2.0);
             float  tuftN = LodHash2(gCell);
             float  macro = LodValueNoise2D(sampleW.xz * 0.16);
-            // Higher-contrast grass-tuft height shading + world-locked dark-green grass-blade micro-stipple (110m -> 420m)
             surfAlb *= lerp(1.0, (0.85 + 0.28 * tuftN) * (0.90 + 0.20 * macro), max(detailFade, floraFade));
             float bladeHash = LodHash2(gCell + float2(37.1, -91.3));
             float bladeMask = step(0.62, bladeHash) * stippleFade;
             surfAlb = lerp(surfAlb, surfAlb * float3(0.84, 0.91, 0.82), bladeMask * 0.22);
             velvetRim = pow(1.0 - saturate(dot(N, V)), 2.8) * saturate(dot(-V, L) * 0.5 + 0.5) * max(detailFade, floraFade) * 0.34;
-
-            // Coherent 2x2 block wildflower / clover / grass-tuft patches (visible across 100m -> 520m)
-            float2 patchCell = floor(sampleW.xz * 0.5);
-            float  pHash     = LodHash2(patchCell + float2(71.3, -37.9));
-            float  subHash   = LodHash2(floor(sampleW.xz) + float2(-23.1, 51.7));
-            if (floraFade > 0.01 && pHash > 0.875 && subHash > 0.42) {
-                float fVar = frac(pHash * 173.7);
-                float3 flowerCol = float3(0.96, 0.86, 0.22); // Dandelion / buttercup cluster
-                if (surfAlb.r > surfAlb.g * 0.96) {
-                    flowerCol = float3(0.68, 0.58, 0.24);    // Savanna golden dry grass tuft
-                } else if (surfAlb.g > 0.34 && surfAlb.r > 0.28) {
-                    flowerCol = (fVar > 0.42) ? float3(0.96, 0.58, 0.74) : float3(0.98, 0.94, 0.96); // Cherry / meadow petals
-                } else if (fVar > 0.72) {
-                    flowerCol = float3(0.90, 0.22, 0.18);    // Poppy / rose cluster
-                } else if (fVar > 0.44) {
-                    flowerCol = float3(0.42, 0.68, 0.98);    // Cornflower / azure cluster
-                } else if (fVar > 0.26) {
-                    flowerCol = surfAlb * 1.38;              // Bright clover / tall-grass highlight tuft
-                }
-                surfAlb = lerp(surfAlb, flowerCol, floraFade * 0.72);
-            }
         }
 
         if ((vFlags & LOD_VFLAG_MICRO_DETAIL) != 0u) {
             if (isFoliage) {
-                // Leafy canopy dappling
                 float dap = LodValueNoise2D(sampleW.xz * 0.55 + sampleW.yy * 0.35);
                 surfAlb *= lerp(1.0, 0.84 + 0.30 * dap, detailFade);
             } else if (abs(N.y) < 0.5) {
-                // Horizontal sedimentary cliff strata on steep stone / terracotta walls
                 float strata = sin(sampleW.y * 1.45 + LodValueNoise2D(sampleW.xz * 0.08) * 3.0) * 0.5 + 0.5;
                 float grain  = LodValueNoise2D(float2(sampleW.x + sampleW.z, sampleW.y) * 0.75);
                 surfAlb *= lerp(1.0, 0.88 + 0.18 * strata + 0.08 * (grain - 0.5), detailFade);
-            } else if (N.y > 0.5 && maxAlb > 0.68 && albSat < 0.12) {
-                // Snow micro-sparkle
-                float spk = LodHash2(floor(sampleW.xz * 3.0) + float2(13.1, 29.7));
-                snowGlint = step(0.972, spk) * detailFade * 0.42;
-            } else if (N.y > 0.5 && surfAlb.r > 0.42 && surfAlb.g > 0.35 && surfAlb.b < 0.35 && !isGrassTop) {
-                // Wind-swept sand ripples
-                float rip = sin(sampleW.x * 1.35 + sampleW.z * 0.85 + LodValueNoise2D(sampleW.xz * 0.12) * 2.5);
-                surfAlb *= lerp(1.0, 0.96 + 0.06 * rip, detailFade);
             }
         }
     }
@@ -569,9 +522,10 @@ PSOut PSLodTerrain(VSOut i) {
         }
     }
 
-    // Match VibrantPT linear HDR radiance (~0.37x in interop) or standalone Vibrant Visuals pre-exposure (~0.25x tunable)
+    // Explicit BedrockModInteropV2 exposure/radiance scales (zero hardcoded 0.37 or rcp(scale) hacks!)
     const bool  isInterop   = (g_FlagsAndDim.x & LOD_FLAG_VIBRANTPT_SCALE) != 0u;
-    const float scale       = (g_CamPos.w > 0.001) ? g_CamPos.w : (isInterop ? 0.37 : 0.25);
+    const float scale       = (g_InteropScaleParams.x > 0.001) ? g_InteropScaleParams.x : ((g_CamPos.w > 0.001) ? g_CamPos.w : 0.25);
+    const float nightScale  = (g_InteropScaleParams.y > 0.001) ? g_InteropScaleParams.y : scale;
     const float rain        = saturate(g_SkyZenith.w);
     const float sunEl       = g_SunDir.w;
     const float dayFactor   = smoothstep(-0.08, 0.18, sunEl);
@@ -598,14 +552,11 @@ PSOut PSLodTerrain(VSOut i) {
 
         float3 moonDir    = (sunEl < 0.0 && L.y > 0.05) ? L : normalize(float3(-L.x, max(-L.y, 0.18), -L.z));
         float  moonNdotL  = max(dot(N, moonDir), 0.0);
-        // Match VibrantPT live phase-scaled moonlight + neutral night ambient floor (indirect_spec.hlsl:175-218 parity)
-        // Native VibrantPT applies moonlight & baseAmb without the 0.37x daytime scale, keeping unlit night grass emerald-teal!
-        float  nightComp  = isInterop ? rcp(max(scale, 0.20)) : 1.0;
         float3 moonRad    = max(g_SunRadiance.rgb * (1.0 - 0.68 * rain), float3(0.022, 0.032, 0.048));
         float  folSss     = isFoliage ? (max(-dot(N, L), 0.0) * 0.24 * effSunVis * dayFactor) : 0.0;
         float  sunGain    = isFoliage ? 1.10 : 1.34;
         float3 directSun  = surfAlb * sunRad * ((ndotl + velvetRim + folSss) * effSunVis * sunGain * dayFactor);
-        float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * faceShade * ao * nightFactor * 0.72 * nightComp);
+        float3 directMoon = surfAlb * moonRad * (moonNdotL * (0.45 + 0.55 * skyL) * faceShade * ao * nightFactor * 0.72);
 
         // 1.2 Complementary Shadow Tinting (strong blue shadows on daytime foliage dark sides; softer on non-foliage walls!)
         float  sPeak      = max(sunRad.r, max(sunRad.g, sunRad.b));
@@ -617,13 +568,13 @@ PSOut PSLodTerrain(VSOut i) {
         float  dayAmbGain = isFoliage ? lerp(0.56, 0.36, inShadW) : lerp(0.66, 0.54, inShadW);
         float3 dayAmb     = surfAlb * skyAmb * lerp(float3(1.0, 1.0, 1.0), blueShad, shadTintW) * (faceShade * ao * dayAmbGain * dayFactor);
         float3 nightHemi  = (float3(0.0052, 0.0102, 0.0175) * (0.30 + 0.70 * skyL) + float3(0.0042, 0.0056, 0.0064)) * (1.0 - 0.32 * rain);
-        float3 nightAmb   = surfAlb * nightHemi * (faceShade * ao * (isFoliage ? 0.78 : 1.00) * nightFactor * nightComp);
+        float3 nightAmb   = surfAlb * nightHemi * (faceShade * ao * (isFoliage ? 0.78 : 1.00) * nightFactor);
         // Chromatic shadow terminator enrichment at the light-shadow boundary (matches composite.hlsl g_ArtColorA.z!)
         if (!isFoliage && dayFactor > 0.05) {
             float termW = smoothstep(0.0, 0.26, ndotl) * (1.0 - smoothstep(0.14, 0.42, ndotl)) * effSunVis * dayFactor;
             directSun  *= lerp(float3(1.0, 1.0, 1.0), float3(1.08, 0.98, 0.90), termW * 0.45);
         }
-        outRgb = (directSun + directMoon + dayAmb + nightAmb + sunRad * (snowGlint * effSunVis * dayFactor)) * scale;
+        outRgb = (directSun + dayAmb) * scale + (directMoon + nightAmb) * nightScale;
 
         if (isWater) {
             // Non-periodic quintic gradient-noise wave normals with Nyquist pixel-footprint damping
@@ -718,10 +669,10 @@ PSOut PSLodTerrain(VSOut i) {
                 waterBase       = lerp(waterBase, float3(0.75, 0.84, 0.90) * scale * (0.55 + 0.45 * effSunVis), foamAmt);
             }
 
-            // 1:1 VibrantPT sky & cloud reflection exposure (1.0x HDR in interop, matching translucent_composite.hlsl!)
+            // 1:1 VibrantPT sky & cloud reflection exposure synced via BedrockModInteropV2
             float  twilightReflW = saturate(1.0 - abs(sunEl - 0.03) / 0.20) * smoothstep(-0.15, -0.02, sunEl) * (1.0 - 0.60 * rain);
             float3 skyRefl       = EvaluateLodWaterSkyRefl(R, L, sunEl, rain);
-            float  reflExp       = isInterop ? 1.0 : scale;
+            float  reflExp       = (g_InteropScaleParams.z > 0.001) ? g_InteropScaleParams.z : scale;
             float3 scaledSkyRefl = skyRefl * reflExp;
             float3 envRefl       = scaledSkyRefl;
             if ((vFlags & LOD_VFLAG_WATER_REFLECTIONS) != 0u) {

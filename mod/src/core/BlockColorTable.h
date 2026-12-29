@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -30,6 +31,58 @@ struct BlockVisual {
     uint8_t meta        = 0u;   // low 7b: side-darken/hint, bit 7: kSpanMetaCoolLight
     uint8_t specialKind = 0u;   // 0=normal, 1=thinWarmEmitter, 2=thinCoolEmitter, 3=pinkPetals
 };
+
+struct BlockPaletteState {
+    bool        hasLit       = false;
+    bool        lit          = false;
+    int8_t      snowHeight   = -1;   // 0..7 for snow_layer
+    int16_t     legacyVal    = -1;   // legacy "val" TAG_Short when "states" absent
+    std::string colorState;          // e.g. "red", "cyan", "silver"
+    std::string variantState;        // e.g. "birch", "spruce", "granite", "red"
+};
+
+inline void GetDimensionSeaAndCeiling(int32_t dimId, int32_t& outSeaLevel, int32_t& outCeilingY, bool& outHasCeiling) noexcept {
+    outSeaLevel   = (dimId == 1) ? 32 : 64;
+    outCeilingY   = (dimId == 1) ? 127 : 319;
+    outHasCeiling = (dimId == 1);
+    if (const BedrockHostApiV2* api = HostVisualApiSlot().load(std::memory_order_acquire)) {
+        if (api->GetDimensionInfo != nullptr) {
+            BedrockHostDimensionInfoV2 info{};
+            if (api->GetDimensionInfo(dimId, &info) != 0) {
+                if (info.seaLevel >= -64 && info.seaLevel <= 320) outSeaLevel = info.seaLevel;
+                outHasCeiling = ((info.flags & BEDROCK_DIM_FLAG_HAS_CEILING) != 0u);
+                if (outHasCeiling && info.maxY > 0 && info.maxY <= 384) {
+                    outCeilingY = info.maxY;
+                }
+            }
+        }
+    }
+}
+
+inline void GetActiveGrassSideRgb(uint8_t& outR, uint8_t& outG, uint8_t& outB) noexcept {
+    outR = 134u; outG = 96u; outB = 67u;
+    if (const BedrockHostApiV2* api = HostVisualApiSlot().load(std::memory_order_acquire)) {
+        if (api->QueryBlockVisualByName != nullptr) {
+            static std::atomic<uint32_t> sCachedEpoch{ 0xFFFFFFFFu };
+            static std::atomic<uint32_t> sCachedSideRgb24{ 0u };
+            const uint32_t curEp = (api->GetBlockVisualEpoch != nullptr) ? api->GetBlockVisualEpoch() : 0u;
+            uint32_t rgb = sCachedSideRgb24.load(std::memory_order_relaxed);
+            if (sCachedEpoch.load(std::memory_order_acquire) != curEp || rgb == 0u) {
+                BedrockHostBlockVisualV2 hv{};
+                if (api->QueryBlockVisualByName("grass_block", &hv) != 0 && hv.valid != 0u && hv.sideRgb24 != 0u) {
+                    rgb = hv.sideRgb24;
+                    sCachedSideRgb24.store(rgb, std::memory_order_relaxed);
+                    sCachedEpoch.store(curEp, std::memory_order_release);
+                }
+            }
+            if (rgb != 0u) {
+                outR = static_cast<uint8_t>((rgb >> 16u) & 0xFFu);
+                outG = static_cast<uint8_t>((rgb >> 8u)  & 0xFFu);
+                outB = static_cast<uint8_t>( rgb         & 0xFFu);
+            }
+        }
+    }
+}
 
 struct BiomeTint {
     uint8_t grassR = 145u, grassG = 189u, grassB = 89u;
@@ -94,7 +147,49 @@ inline BiomeTint LookupBiomeTint(uint32_t biomeId) noexcept {
     }
 }
 
-inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
+inline std::string NormalizeLegacyBlockName(std::string_view shortName, const BlockPaletteState* st) {
+    if (st == nullptr) return std::string(shortName);
+
+    static constexpr const char* kDyeColors[16] = {
+        "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"
+    };
+    std::string color = st->colorState;
+    if (color == "silver") color = "light_gray";
+    if (color.empty() && st->legacyVal >= 0 && st->legacyVal < 16) {
+        if (shortName == "wool" || shortName == "concrete" || shortName == "concrete_powder" ||
+            shortName == "stained_hardened_clay" || shortName == "stained_glass" ||
+            shortName == "stained_glass_pane" || shortName == "shulker_box") {
+            color = kDyeColors[st->legacyVal];
+        }
+    }
+    if (!color.empty()) {
+        if (shortName == "wool")                  return color + "_wool";
+        if (shortName == "concrete")              return color + "_concrete";
+        if (shortName == "concrete_powder")       return color + "_concrete_powder";
+        if (shortName == "stained_hardened_clay") return color + "_terracotta";
+        if (shortName == "stained_glass")         return color + "_stained_glass";
+        if (shortName == "stained_glass_pane")    return color + "_stained_glass_pane";
+        if (shortName == "shulker_box")           return color + "_shulker_box";
+    }
+
+    const std::string& var = st->variantState;
+    if (!var.empty()) {
+        if (shortName == "leaves" || shortName == "leaves2") return var + "_leaves";
+        if (shortName == "log" || shortName == "log2")       return var + "_log";
+        if (shortName == "planks")                           return var + "_planks";
+        if (shortName == "sand" && var == "red")             return "red_sand";
+        if (shortName == "stone") {
+            if (var == "granite" || var == "granite_smooth")   return "granite";
+            if (var == "diorite" || var == "diorite_smooth")   return "diorite";
+            if (var == "andesite" || var == "andesite_smooth") return "andesite";
+        }
+        if (shortName == "prismarine" && var == "dark")      return "dark_prismarine";
+    }
+    return std::string(shortName);
+}
+
+inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName, const BlockPaletteState* state = nullptr) noexcept {
     // Strip "minecraft:" prefix if present
     if (fullName.size() > 10u && fullName.substr(0u, 10u) == "minecraft:") {
         fullName.remove_prefix(10u);
@@ -112,14 +207,29 @@ inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
         return BlockVisual{ 244, 167, 193, 0u, 0u, 0u, 0u, 3u };
     }
 
-    // Thin emitters: keep ground height, stamp blockLight4 (14..15) + warm/cool tint + 3x3 halo onto ground
-    if (fullName == "soul_torch" || fullName == "soul_wall_torch" || fullName == "soul_lantern" ||
-        fullName == "soul_campfire" || fullName == "end_rod") {
-        const uint8_t lvl = (fullName == "end_rod") ? 14u : ((fullName == "soul_lantern") ? 14u : 14u);
+    // Thick snow_layer (height >= 4 out of 0..7) acts as solid snow surface; thin snow layers stay non-structural
+    if (fullName == "snow_layer") {
+        if (state != nullptr && state->snowHeight >= 4) {
+            return { 244, 250, 252, S, 0u, 0u, 0u, 0u };
+        }
+        return BlockVisual{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    }
+
+    // Thin emitters: respect extinguished state on campfires!
+    if (fullName == "soul_campfire") {
+        if (state != nullptr && state->hasLit && !state->lit) return BlockVisual{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        return BlockVisual{ 115, 224, 255, 0u, 0u, 10u, C, 2u };
+    }
+    if (fullName == "campfire") {
+        if (state != nullptr && state->hasLit && !state->lit) return BlockVisual{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        return BlockVisual{ 255, 186, 86, 0u, 0u, 15u, 0u, 1u };
+    }
+    if (fullName == "soul_torch" || fullName == "soul_wall_torch" || fullName == "soul_lantern" || fullName == "end_rod") {
+        const uint8_t lvl = (fullName == "end_rod") ? 14u : ((fullName == "soul_lantern") ? 10u : 10u);
         return BlockVisual{ 115, 224, 255, 0u, 0u, lvl, C, 2u };
     }
-    if (fullName == "torch" || fullName == "wall_torch" || fullName == "lantern" || fullName == "campfire") {
-        const uint8_t lvl = (fullName == "lantern" || fullName == "campfire") ? 15u : 14u;
+    if (fullName == "torch" || fullName == "wall_torch" || fullName == "lantern") {
+        const uint8_t lvl = (fullName == "lantern") ? 15u : 14u;
         return BlockVisual{ 255, 186, 86, 0u, 0u, lvl, 0u, 1u };
     }
 
@@ -129,7 +239,7 @@ inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
         fullName.find("light_block_") == 0u || fullName == "short_grass" || fullName == "tall_grass" ||
         fullName == "tallgrass" || fullName == "fern" || fullName == "large_fern" ||
         fullName == "deadbush" || fullName == "seagrass" || fullName == "kelp" ||
-        fullName == "snow_layer" || fullName == "vine" || fullName == "glow_lichen" ||
+        fullName == "vine" || fullName == "glow_lichen" ||
         fullName == "rail" || fullName == "redstone_wire" ||
         fullName == "carpet" || fullName.find("_carpet") != std::string_view::npos ||
         fullName == "banner" || fullName.find("_banner") != std::string_view::npos ||
@@ -150,17 +260,41 @@ inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
         return { 244, 112, 28, static_cast<uint8_t>(S | E), 0u, 15u, 0u, 0u };
     }
 
+    // State-aware lit blocks (NEVER mark unlit redstone_lamp, copper_bulb, or furnace as emissive!)
+    if (fullName == "redstone_lamp") {
+        if (state != nullptr && state->hasLit && state->lit) {
+            return { 244, 206, 120, static_cast<uint8_t>(S | E), 0u, 15u, 0u, 0u };
+        }
+        return { 98, 62, 34, S, 0u, 0u, 0u, 0u };
+    }
+    if (fullName.find("copper_bulb") != std::string_view::npos) {
+        if (state != nullptr && state->hasLit && state->lit) {
+            return { 244, 186, 102, static_cast<uint8_t>(S | E), 0u, 15u, 0u, 0u };
+        }
+        if (fullName.find("oxidized") != std::string_view::npos)  return { 82, 162, 132, S, 0u, 0u, 0u, 0u };
+        if (fullName.find("weathered") != std::string_view::npos) return { 108, 152, 112, S, 0u, 0u, 0u, 0u };
+        return { 192, 108, 80, S, 0u, 0u, 0u, 0u };
+    }
+    if (fullName == "lit_furnace" || fullName == "lit_blast_furnace" || fullName == "lit_smoker") {
+        return { 188, 126, 74, static_cast<uint8_t>(S | E), 0u, 13u, 0u, 0u };
+    }
+    if (fullName == "furnace" || fullName == "blast_furnace" || fullName == "smoker") {
+        if (state != nullptr && state->hasLit && state->lit) {
+            return { 188, 126, 74, static_cast<uint8_t>(S | E), 0u, 13u, 0u, 0u };
+        }
+        return { 114, 114, 116, S, 0u, 0u, 0u, 0u };
+    }
+
     // Full-block emitters (directEmissive = kSpanFlagEmissive, blockLight4 = 15)
     if (fullName == "sea_lantern" || fullName == "beacon" || fullName == "pearlescent_froglight") {
         return { 176, 232, 240, static_cast<uint8_t>(S | E), 0u, 15u, C, 0u };
     }
     if (fullName == "crying_obsidian") {
-        return { 112, 54, 198, static_cast<uint8_t>(S | E), 0u, 15u, C, 0u };
+        return { 112, 54, 198, static_cast<uint8_t>(S | E), 0u, 10u, C, 0u };
     }
     if (fullName == "glowstone" || fullName == "shroomlight" || fullName == "ochre_froglight" ||
         fullName == "verdant_froglight" || fullName == "lit_pumpkin" || fullName == "jack_o_lantern" ||
-        fullName == "lit_redstone_lamp" || fullName == "redstone_lamp" ||
-        fullName.find("copper_bulb") != std::string_view::npos) {
+        fullName == "lit_redstone_lamp") {
         return { 244, 206, 120, static_cast<uint8_t>(S | E), 0u, 15u, 0u, 0u };
     }
     if (fullName == "magma") {
@@ -291,33 +425,59 @@ inline BlockVisual ClassifyBlockNameStatic(std::string_view fullName) noexcept {
     }
     if (fullName == "bell") return { 238, 198, 68, S, 0u, 0u, 0u };
     if (fullName == "grindstone") return { 142, 138, 132, S, 0u, 0u, 0u };
+    if (fullName == "decorated_pot") return { 136, 78, 56, S, 0u, 0u, 0u, 0u };
+    if (fullName.find("shulker_box") != std::string_view::npos) {
+        uint8_t r = 148, g = 104, b = 148;
+        colorPrefix(r, g, b);
+        return { r, g, b, S, 0u, 0u, 0u, 0u };
+    }
     if (fullName == "lectern" || fullName == "composter" || fullName.find("chest") != std::string_view::npos ||
         fullName == "scaffolding") {
-        if (fullName == "ender_chest") return { 38, 48, 58, S, 0u, 0u, 0u };
-        return { 156, 122, 74, S, 0u, 0u, 0u };
+        if (fullName == "ender_chest") return { 38, 48, 58, S, 0u, 0u, 0u, 0u };
+        return { 156, 122, 74, S, 0u, 0u, 0u, 0u };
     }
-    if (fullName == "lightning_rod") return { 186, 108, 78, S, 0u, 0u, 0u };
+    if (fullName == "lightning_rod") return { 186, 108, 78, S, 0u, 0u, 0u, 0u };
 
     // Default solid block fallback (neutral stone-tan)
-    return { 136, 134, 128, S, 0u, 0u, 0u };
+    return { 136, 134, 128, S, 0u, 0u, 0u, 0u };
 }
 
-inline BlockVisual ClassifyBlockName(std::string_view fullName) noexcept {
-    BlockVisual base = ClassifyBlockNameStatic(fullName);
+inline BlockVisual ClassifyBlockName(std::string_view fullName, const BlockPaletteState* state = nullptr) noexcept {
+    std::string_view shortName = fullName;
+    if (shortName.size() > 10u && shortName.substr(0u, 10u) == "minecraft:") {
+        shortName.remove_prefix(10u);
+    }
+    std::string normalized;
+    if (state != nullptr && (!state->colorState.empty() || !state->variantState.empty() || state->legacyVal >= 0)) {
+        normalized = NormalizeLegacyBlockName(shortName, state);
+        shortName  = normalized;
+    }
+
+    BlockVisual base = ClassifyBlockNameStatic(shortName, state);
     if (base.flags == 0u || base.specialKind != 0u) return base; // Air / thin emitters / pink_petals keep static behavior
     if (const BedrockHostApiV2* api = HostVisualApiSlot().load(std::memory_order_acquire)) {
-        if (api->QueryBlockVisualByName != nullptr && !fullName.empty() && fullName.size() < 96u) {
+        if (api->QueryBlockVisualByName != nullptr && !shortName.empty() && shortName.size() < 96u) {
             char nameBuf[96]{};
-            std::memcpy(nameBuf, fullName.data(), fullName.size());
-            nameBuf[fullName.size()] = '\0';
+            std::memcpy(nameBuf, shortName.data(), shortName.size());
+            nameBuf[shortName.size()] = '\0';
             BedrockHostBlockVisualV2 hv{};
             if (api->QueryBlockVisualByName(nameBuf, &hv) != 0 && hv.valid != 0u && hv.topRgb24 != 0u) {
-                // Adopt exact active resource-pack RGB for untinted & pre-colored blocks (e.g. Autumn Forest crimson/amber leaves & custom grass!)
+                // Adopt exact active resource-pack RGB, flags, and blockLight4 from canonical BlockVisualRegistry!
                 if (hv.tintMode == 0u || base.tintMode == 0u) {
                     base.r = static_cast<uint8_t>((hv.topRgb24 >> 16u) & 0xFFu);
                     base.g = static_cast<uint8_t>((hv.topRgb24 >> 8u)  & 0xFFu);
                     base.b = static_cast<uint8_t>( hv.topRgb24         & 0xFFu);
                     if (hv.tintMode == 0u) base.tintMode = 0u;
+                }
+                if ((hv.flags & BEDROCK_SPAN_FLAG_FOLIAGE) != 0u) base.flags |= static_cast<uint8_t>(bedrocklod::lod::kSpanFlagFoliage);
+                if ((hv.flags & BEDROCK_SPAN_FLAG_GRASS_SIDE) != 0u && base.meta == 0u) base.meta = 1u;
+                if ((hv.flags & BEDROCK_SPAN_FLAG_COOL_LIGHT) != 0u) base.meta |= bedrocklod::lod::kSpanMetaCoolLight;
+                const bool stateExplicitlyUnlit = (state != nullptr && state->hasLit && !state->lit);
+                if (!stateExplicitlyUnlit && hv.blockLight4 > base.blockLight) {
+                    base.blockLight = hv.blockLight4;
+                    if ((hv.flags & BEDROCK_SPAN_FLAG_EMISSIVE) != 0u) {
+                        base.flags |= static_cast<uint8_t>(bedrocklod::lod::kSpanFlagEmissive);
+                    }
                 }
             }
         }

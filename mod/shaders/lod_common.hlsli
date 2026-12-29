@@ -41,8 +41,9 @@ cbuffer LodFrameCB : register(b0) {
     float4             g_CloudParams;   // x=windOffX, y=windOffZ, z=cloudScale, w=cloudCoverage
     float4             g_VisualParamsA; // x=animTimeSec, y=cloudShadowStrength, z=curvatureCoeff, w=biomeHumidity
     uint4              g_VisualFlags;      // x=LOD_VFLAG_*, y=packGrassShift, z=packFoliageShift, w=0
-    float4             g_ShadowOrigin;     // xyz=mLastShadowCam locked to g_SunViewProj, w=0
-    int4               g_NativeMaskParams; // x=originChunkX, y=originChunkZ, z=maskDim(128), w=valid(1/0)
+    float4             g_ShadowOrigin;       // xyz=mLastShadowCam locked to g_SunViewProj, w=0
+    int4               g_NativeMaskParams;   // x=originChunkX, y=originChunkZ, z=maskDim(128), w=valid(1/0)
+    float4             g_InteropScaleParams; // x=lodRadianceScale, y=nightRadianceScale, z=waterReflExposure, w=cloudAltitudeBlocks
 };
 
 cbuffer LodSectionCB : register(b1) {

@@ -322,8 +322,58 @@ bool SkipNbtPayload(uint8_t tagType, const uint8_t*& p, const uint8_t* end) noex
     }
 }
 
-bool ReadBlockPaletteNbtName(const uint8_t*& p, const uint8_t* end, std::string& outName) {
+bool ReadBlockStatesCompound(const uint8_t*& p, const uint8_t* end, core::BlockPaletteState& st) {
+    auto need = [&](size_t n) noexcept -> bool { return static_cast<size_t>(end - p) >= n; };
+    while (p < end) {
+        const uint8_t t = *p++;
+        if (t == 0u) return true; // TAG_End
+        if (!need(2u)) return false;
+        const uint16_t kLen = ReadU16LE(p); p += 2u;
+        if (!need(kLen)) return false;
+        const std::string_view key(reinterpret_cast<const char*>(p), kLen);
+        p += kLen;
+
+        if ((t == 1u || t == 3u) && (key == "lit" || key == "lit_bit")) {
+            const int32_t v = (t == 1u) ? (need(1u) ? static_cast<int32_t>(*p++) : -1)
+                                        : (need(4u) ? (p += 4u, ReadI32LE(p - 4u)) : -1);
+            if (v < 0) return false;
+            st.hasLit = true;
+            st.lit    = (v != 0);
+        } else if ((t == 1u || t == 3u) && key == "extinguished") {
+            const int32_t v = (t == 1u) ? (need(1u) ? static_cast<int32_t>(*p++) : -1)
+                                        : (need(4u) ? (p += 4u, ReadI32LE(p - 4u)) : -1);
+            if (v < 0) return false;
+            st.hasLit = true;
+            st.lit    = (v == 0);
+        } else if ((t == 1u || t == 3u) && key == "height") {
+            const int32_t v = (t == 1u) ? (need(1u) ? static_cast<int32_t>(*p++) : -1)
+                                        : (need(4u) ? (p += 4u, ReadI32LE(p - 4u)) : -1);
+            if (v < 0) return false;
+            st.snowHeight = static_cast<int8_t>(std::clamp(v, 0, 15));
+        } else if (t == 8u && key == "color") {
+            if (!need(2u)) return false;
+            const uint16_t vLen = ReadU16LE(p); p += 2u;
+            if (!need(vLen)) return false;
+            st.colorState.assign(reinterpret_cast<const char*>(p), vLen);
+            p += vLen;
+        } else if (t == 8u && (key == "wood_type" || key == "old_leaf_type" || key == "new_leaf_type" ||
+                               key == "old_log_type" || key == "new_log_type" || key == "stone_type" ||
+                               key == "sand_type" || key == "prismarine_block_type")) {
+            if (!need(2u)) return false;
+            const uint16_t vLen = ReadU16LE(p); p += 2u;
+            if (!need(vLen)) return false;
+            st.variantState.assign(reinterpret_cast<const char*>(p), vLen);
+            p += vLen;
+        } else {
+            if (!SkipNbtPayload(t, p, end)) return false;
+        }
+    }
+    return false;
+}
+
+bool ReadBlockPaletteNbtEntry(const uint8_t*& p, const uint8_t* end, std::string& outName, core::BlockPaletteState& outState) {
     outName.clear();
+    outState = {};
     if (p >= end || *p++ != 10u) return false; // TAG_Compound
     if (static_cast<size_t>(end - p) < 2u) return false;
     const uint16_t rootNameLen = ReadU16LE(p); p += 2u;
@@ -344,6 +394,12 @@ bool ReadBlockPaletteNbtName(const uint8_t*& p, const uint8_t* end, std::string&
             if (static_cast<size_t>(end - p) < vLen) return false;
             outName.assign(reinterpret_cast<const char*>(p), vLen);
             p += vLen;
+        } else if (t == 10u && key == "states") {
+            if (!ReadBlockStatesCompound(p, end, outState)) return false;
+        } else if (t == 2u && key == "val") {
+            if (static_cast<size_t>(end - p) < 2u) return false;
+            outState.legacyVal = static_cast<int16_t>(ReadU16LE(p));
+            p += 2u;
         } else {
             if (!SkipNbtPayload(t, p, end)) return false;
         }
@@ -393,23 +449,28 @@ bool ParsePalettedBlockLayer(
 
     outPalette.resize(paletteSize);
     if (isRuntime) {
-        // Runtime varint IDs (rare on disk; skip gracefully)
+        // Runtime varint IDs (zigzag-encoded network runtime IDs; air = 0, preserve non-zero solid presence cleanly)
         for (uint32_t i = 0u; i < paletteSize; ++i) {
-            uint32_t dummy = 0u;
-            if (!DecodeVarint32(p, end, dummy)) return false;
+            uint32_t rawVar = 0u;
+            if (!DecodeVarint32(p, end, rawVar)) return false;
+            const int32_t runtimeId = static_cast<int32_t>((rawVar >> 1u) ^ -static_cast<int32_t>(rawVar & 1u));
+            outPalette[i] = (!isWaterLayer && runtimeId > 0)
+                ? core::BlockVisual{ 136, 134, 128, static_cast<uint8_t>(kSpanFlagSolid), 0u, 0u, 0u, 0u }
+                : core::BlockVisual{};
         }
         return true;
     }
 
     std::string bName;
+    core::BlockPaletteState bState;
     for (uint32_t i = 0u; i < paletteSize; ++i) {
-        if (!ReadBlockPaletteNbtName(p, end, bName)) return false;
+        if (!ReadBlockPaletteNbtEntry(p, end, bName, bState)) return false;
         if (isWaterLayer) {
             outPalette[i] = (bName == "minecraft:water" || bName == "minecraft:flowing_water" || bName == "water")
-                ? core::BlockVisual{ 60, 118, 224, static_cast<uint8_t>(kSpanFlagWater), 3u, 0u, 0u }
+                ? core::BlockVisual{ 60, 118, 224, static_cast<uint8_t>(kSpanFlagWater), 3u, 0u, 0u, 0u }
                 : core::BlockVisual{};
         } else {
-            outPalette[i] = core::ClassifyBlockName(bName);
+            outPalette[i] = core::ClassifyBlockName(bName, &bState);
         }
     }
     return true;

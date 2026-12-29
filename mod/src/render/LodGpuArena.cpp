@@ -133,11 +133,18 @@ void LodGpuArena::DrainEvictedKeys(std::vector<lod::SectionKey>& outEvicted) noe
     outEvicted.swap(mEvictedKeys);
 }
 
-void LodGpuArena::BeginFrame(uint64_t frameIndex) noexcept {
-    mCurrentSlot   = static_cast<uint32_t>(frameIndex % kRingSlots);
-    mStagingCursor = 0ull;
-    while (!mRetired.empty() && frameIndex >= mRetired.front().retireFrame + kRingSlots) {
-        FreeBytes(mRetired.front().offset, mRetired.front().size);
+void LodGpuArena::BeginFrame(uint64_t frameIndex, uint64_t currentFenceValue, uint64_t completedFenceValue) noexcept {
+    mCurrentSlot    = static_cast<uint32_t>(frameIndex % kRingSlots);
+    mStagingCursor  = 0ull;
+    mCurrentFence   = currentFenceValue;
+    mCompletedFence = completedFenceValue;
+    while (!mRetired.empty()) {
+        const auto& rb = mRetired.front();
+        const bool safeByFence = (rb.retireFence > 0ull)
+            ? (mCompletedFence >= rb.retireFence)
+            : (frameIndex >= rb.retireFrame + kRingSlots);
+        if (!safeByFence) break;
+        FreeBytes(rb.offset, rb.size);
         mRetired.pop_front();
     }
 }
@@ -191,10 +198,16 @@ void LodGpuArena::PruneUndesiredSections(uint64_t frameIndex, const ArenaEvictCo
 
     std::vector<lod::SectionKey> toEvict;
     toEvict.reserve(maxEvict);
+    auto isSliceGpuIdle = [&](const SectionGpuSlice& sl) noexcept -> bool {
+        if (sl.lastUsedFence > 0ull && mCurrentFence > 0ull) {
+            return mCompletedFence >= sl.lastUsedFence;
+        }
+        return sl.lastUsedFrame + kRingSlots < frameIndex;
+    };
     for (const auto& [k, sl] : mSlices) {
         if (ctx.desiredSet->find(k) == ctx.desiredSet->end()) {
             // Reclaim stale/undesired slices promptly (e.g. old inner DL0 ring after render distance increase!)
-            if (underPressure || (sl.lastUsedFrame + kRingSlots < frameIndex)) {
+            if (underPressure || isSliceGpuIdle(sl)) {
                 toEvict.push_back(k);
                 if (toEvict.size() >= maxEvict) break;
             }
@@ -205,11 +218,11 @@ void LodGpuArena::PruneUndesiredSections(uint64_t frameIndex, const ArenaEvictCo
         if (it == mSlices.end()) continue;
         const SectionGpuSlice sl = it->second;
         mActiveQuads = (mActiveQuads >= sl.quadCount) ? (mActiveQuads - sl.quadCount) : 0u;
-        // GPU-idle slices (not referenced in the last kRingSlots frames) can be freed immediately!
-        if (sl.lastUsedFrame + kRingSlots < frameIndex) {
+        // GPU-idle slices (fence completed) can be freed immediately; otherwise fence-retire safely!
+        if (isSliceGpuIdle(sl)) {
             FreeBytes(sl.byteOffset, sl.byteSize);
         } else {
-            mRetired.push_back(RetiredBlock{ sl.byteOffset, sl.byteSize, frameIndex });
+            mRetired.push_back(RetiredBlock{ sl.byteOffset, sl.byteSize, frameIndex, std::max(sl.lastUsedFence, mCurrentFence) });
         }
         mEvictedKeys.push_back(k);
         mSlices.erase(it);
@@ -241,7 +254,9 @@ bool LodGpuArena::EvictLowestPrioritySection(
             }
         }
 
-        const bool gpuIdle = (it->second.lastUsedFrame + kRingSlots < currentFrame);
+        const bool gpuIdle = (it->second.lastUsedFence > 0ull && mCurrentFence > 0ull)
+            ? (mCompletedFence >= it->second.lastUsedFence)
+            : (it->second.lastUsedFrame + kRingSlots < currentFrame);
         bool better = false;
         if (bestIt == mSlices.end()) {
             better = true;
@@ -266,7 +281,7 @@ bool LodGpuArena::EvictLowestPrioritySection(
         FreeBytes(victim.byteOffset, victim.byteSize);
         outFreedImmediately = true;
     } else {
-        mRetired.push_back(RetiredBlock{ victim.byteOffset, victim.byteSize, currentFrame });
+        mRetired.push_back(RetiredBlock{ victim.byteOffset, victim.byteSize, currentFrame, std::max(victim.lastUsedFence, mCurrentFence) });
         outFreedImmediately = false;
     }
     mEvictedKeys.push_back(victim.key);
@@ -317,10 +332,13 @@ bool LodGpuArena::UploadSection(
     if (auto it = mSlices.find(key); it != mSlices.end()) {
         const SectionGpuSlice oldSl = it->second;
         mActiveQuads = (mActiveQuads >= oldSl.quadCount) ? (mActiveQuads - oldSl.quadCount) : 0u;
-        if (oldSl.lastUsedFrame + kRingSlots < frameIndex) {
+        const bool oldIdle = (oldSl.lastUsedFence > 0ull && mCurrentFence > 0ull)
+            ? (mCompletedFence >= oldSl.lastUsedFence)
+            : (oldSl.lastUsedFrame + kRingSlots < frameIndex);
+        if (oldIdle) {
             FreeBytes(oldSl.byteOffset, oldSl.byteSize);
         } else {
-            mRetired.push_back(RetiredBlock{ oldSl.byteOffset, oldSl.byteSize, frameIndex });
+            mRetired.push_back(RetiredBlock{ oldSl.byteOffset, oldSl.byteSize, frameIndex, std::max(oldSl.lastUsedFence, mCurrentFence) });
         }
         mSlices.erase(it);
     }
@@ -365,6 +383,7 @@ bool LodGpuArena::UploadSection(
     sl.originX       = key.secX * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel);
     sl.originZ       = key.secZ * (static_cast<int32_t>(lod::kSectionGridDim) << key.detailLevel);
     sl.lastUsedFrame = frameIndex;
+    sl.lastUsedFence = mCurrentFence;
     mSlices[key]     = sl;
     mActiveQuads    += sl.quadCount;
     return true;
@@ -386,6 +405,7 @@ const SectionGpuSlice* LodGpuArena::FindSlice(const lod::SectionKey& key, uint64
     auto it = mSlices.find(key);
     if (it == mSlices.end()) return nullptr;
     it->second.lastUsedFrame = frameIndex;
+    it->second.lastUsedFence = mCurrentFence;
     return &it->second;
 }
 

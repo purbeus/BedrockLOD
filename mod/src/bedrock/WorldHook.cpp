@@ -388,7 +388,7 @@ void ExtractAndPublishCamera(const char* srcTag, void* lrc, const void* fallback
 
     BedrockLodFrameInputV1 in{};
     in.structSize = sizeof(BedrockLodFrameInputV1);
-    in.abiVersion = BEDROCK_MOD_INTEROP_ABI_V1;
+    in.abiVersion = BEDROCK_MOD_INTEROP_ABI_V2;
     std::memcpy(in.viewMatrix, ce.view, sizeof(ce.view));
     std::memcpy(in.projMatrixUnjittered, ce.proj, sizeof(ce.proj));
     std::memcpy(in.cameraPos, ce.pos, sizeof(ce.pos));
@@ -412,6 +412,10 @@ void ExtractAndPublishCamera(const char* srcTag, void* lrc, const void* fallback
     in.detectedNativeRenderDistBlocks = std::clamp(g_SmoothedNativeChunks.load(std::memory_order_relaxed) * 16.0f, 96.0f, in.farPlane);
     in.frameIndex      = g_FrameIdx.fetch_add(1u, std::memory_order_relaxed);
     in.preExposure     = 0.25f;
+    in.lodRadianceScale    = 0.25f;
+    in.nightRadianceScale  = 0.25f;
+    in.waterReflExposure   = 0.25f;
+    in.cloudAltitudeBlocks = 192.0f;
     render::HorizonRenderer::Instance().UpdateFrameInput(in);
 }
 

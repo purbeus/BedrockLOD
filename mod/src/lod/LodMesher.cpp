@@ -1,4 +1,5 @@
 #include "lod/LodMesher.h"
+#include "core/BlockColorTable.h"
 
 #include <algorithm>
 #include <cstring>
@@ -279,19 +280,18 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                     continue;
                 }
                 const int32_t spH   = yTop - yBot + 1;
-                // Sanitize legacy/merged coarse emissive flags: never let thick grounded stone mountains
-                // or low-blocklight DL1..DL5 spans turn into giant glowing billboards when fallback tiles draw!
+                // Sanitize legacy/merged coarse emissive flags using concrete blockLight4 & span height (zero RGB guesses!)
                 uint8_t safeFlags = sp.Flags();
                 if ((safeFlags & kSpanFlagEmissive) != 0u && detailLevel >= 1u) {
-                    const bool isFieryLava = (sp.R() >= 175u && sp.R() > static_cast<uint32_t>(sp.B()) * 2u);
+                    const bool isMaxEmitter  = (sp.BlockLight() >= 15u);
                     const bool isThickGround = (yBot <= kWorldMinY + 8) || (spH > 10);
                     const bool isCoarseWeak  = (detailLevel >= 2u) && (sp.BlockLight() < 12u);
-                    if (!isFieryLava && (isThickGround || isCoarseWeak)) {
+                    if ((!isMaxEmitter && isThickGround) || isCoarseWeak) {
                         safeFlags = static_cast<uint8_t>(safeFlags & ~kSpanFlagEmissive);
                     }
                 }
                 const uint8_t sideFlags = ((safeFlags & kSpanFlagEmissive) != 0u && detailLevel >= 1u &&
-                                           spH > 8 && !(sp.R() >= 175u && sp.R() > static_cast<uint32_t>(sp.B()) * 2u))
+                                           spH > 8 && sp.BlockLight() < 15u)
                     ? static_cast<uint8_t>(safeFlags & ~kSpanFlagEmissive)
                     : safeFlags;
 
@@ -362,10 +362,11 @@ void LodMesher::BuildSectionMesh(const LodSection& sec,
                 // Pure Interval-Subtraction Vertical Side Culling (+X, -X, +Z, -Z) -> fed into 2D greedy merger!
                 uint8_t sideR = sp.R(), sideG = sp.G(), sideB = sp.B();
                 if ((sp.Meta() & kSpanMetaPayloadMask) == 1u && !isWater) {
-                    // Grass-block side blends gently toward earthy dirt-brown
-                    sideR = static_cast<uint8_t>((int(sideR) + 134 * 2) / 3);
-                    sideG = static_cast<uint8_t>((int(sideG) + 96 * 2) / 3);
-                    sideB = static_cast<uint8_t>((int(sideB) + 67 * 2) / 3);
+                    uint8_t gsR = 134u, gsG = 96u, gsB = 67u;
+                    core::GetActiveGrassSideRgb(gsR, gsG, gsB);
+                    sideR = static_cast<uint8_t>((int(sideR) + int(gsR) * 2) / 3);
+                    sideG = static_cast<uint8_t>((int(sideG) + int(gsG) * 2) / 3);
+                    sideB = static_cast<uint8_t>((int(sideB) + int(gsB) * 2) / 3);
                 }
 
                 const bool isGroundedFoundation = (!isWater && yBot <= kWorldMinY + 8);
