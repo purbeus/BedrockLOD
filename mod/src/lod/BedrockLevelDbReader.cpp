@@ -1,9 +1,6 @@
 #include "lod/BedrockLevelDbReader.h"
+#include "platform/PlatformFs.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <Windows.h>
 #include <miniz.h>
 
 #include <algorithm>
@@ -22,43 +19,7 @@ constexpr size_t   kLevelDbFooterSize = 48u;
 constexpr size_t   kLevelDbLogBlockSz = 32768u;
 constexpr size_t   kLevelDbLogHdrSz   = 7u;
 
-// Win32 live-safe file read (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-bool ReadFileShared(const std::filesystem::path& p, std::vector<uint8_t>& out) {
-    HANDLE h = ::CreateFileW(
-        p.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr
-    );
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    if (!::GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (512ll * 1024ll * 1024ll)) {
-        ::CloseHandle(h);
-        return false;
-    }
-    out.resize(static_cast<size_t>(sz.QuadPart));
-    size_t total = 0u;
-    while (total < out.size()) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - total, 16u * 1024u * 1024u));
-        DWORD got = 0u;
-        if (!::ReadFile(h, out.data() + total, chunk, &got, nullptr) || got == 0u) break;
-        total += got;
-    }
-    ::CloseHandle(h);
-    out.resize(total);
-    return !out.empty();
-}
-
-bool ReadFileRangeWithHandle(HANDLE h, uint64_t offset, uint32_t length, std::vector<uint8_t>& out) {
-    if (h == INVALID_HANDLE_VALUE) return false;
-    if (length == 0u) { out.clear(); return true; }
-    LARGE_INTEGER li{};
-    li.QuadPart = static_cast<LONGLONG>(offset);
-    if (!::SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
-    out.resize(length);
-    DWORD got = 0u;
-    const BOOL ok = ::ReadFile(h, out.data(), length, &got, nullptr);
-    return ok && got >= length;
-}
+using platform::ReadFileShared;
 
 bool DecompressLevelDbBlock(const uint8_t* raw, size_t blockSizeWithTrailer, std::vector<uint8_t>& out);
 
@@ -74,12 +35,9 @@ struct ThreadBlockCache {
     Entry        entries[kSlots]{};
     uint64_t     tick = 0ull;
     uint64_t     cachedEpoch = 0ull;
-    std::unordered_map<uint32_t, HANDLE> handles;
+    std::unordered_map<uint32_t, platform::SharedFileHandle> handles;
 
     void ClearHandles() {
-        for (auto& [_, h] : handles) {
-            if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
-        }
         handles.clear();
         for (auto& e : entries) { e.tag = 0xFFFFFFFFFFFFFFFFull; e.decomp.clear(); }
         cachedEpoch = 0ull;
@@ -99,28 +57,19 @@ struct ThreadBlockCache {
                 return &entries[i].decomp;
             }
         }
-        HANDLE h = INVALID_HANDLE_VALUE;
         auto hit = handles.find(fileIdx);
-        if (hit != handles.end()) {
-            h = hit->second;
-        } else {
-            h = ::CreateFileW(
-                path.c_str(), GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
-            );
-            if (h == INVALID_HANDLE_VALUE) {
+        if (hit == handles.end()) {
+            platform::SharedFileHandle fh;
+            if (!fh.OpenReadOnlyShared(path, true)) {
                 return nullptr;
             }
             if (handles.size() >= 64u) {
-                auto first = handles.begin();
-                if (first->second != INVALID_HANDLE_VALUE) ::CloseHandle(first->second);
-                handles.erase(first);
+                handles.erase(handles.begin());
             }
-            handles[fileIdx] = h;
+            hit = handles.emplace(fileIdx, std::move(fh)).first;
         }
         std::vector<uint8_t> rawBlock;
-        if (!ReadFileRangeWithHandle(h, blockOff, blockSz + 5u, rawBlock)) return nullptr;
+        if (!hit->second.ReadRange(blockOff, blockSz + 5u, rawBlock)) return nullptr;
         size_t victim = 0u;
         for (size_t i = 1u; i < kSlots; ++i) {
             if (entries[i].lruTick < entries[victim].lruTick) victim = i;

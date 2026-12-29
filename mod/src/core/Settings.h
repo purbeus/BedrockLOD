@@ -12,6 +12,24 @@ enum class VramTier : uint32_t {
     LowVram4GB     = 1u,
 };
 
+enum class StandalonePipelineMode : uint32_t {
+    None           = 0u,
+    VibrantVisuals = 1u,
+    SimpleFancy    = 2u,
+};
+
+struct StandaloneModeInfo {
+    StandalonePipelineMode pipelineMode      = StandalonePipelineMode::None;
+    uint32_t               colorFormat       = 0u; // DXGI_FORMAT
+    uint32_t               depthFormat       = 0u; // DXGI_FORMAT
+    uint32_t               targetW           = 0u;
+    uint32_t               targetH           = 0u;
+    bool                   runningUnderWine  = false;
+    bool                   isRadvOrDeck      = false;
+    bool                   handheldSuggested = false;
+    char                   adapterName[64]{};
+};
+
 struct BedrockLodSettings {
     bool  enabled                  = true;
     int   lodRenderDistanceChunks  = 0;     // 0=Auto (128 on 4GB tier, 256 on Desktop), else 32..512
@@ -26,6 +44,7 @@ struct BedrockLodSettings {
     int   hostGenCacheCapMb        = 0;     // 0=Auto (128MB on 4GB tier, 512MB Desktop), else 32..2048
     bool  hideNetherCeiling           = false; // F9 instant toggle: hides Nether ceiling spans (meta8 bit 6)
     bool  simulate4GbLaptopMode       = false; // Forces LowVram4GB budgets on desktop hardware
+    bool  handheld15W                 = false; // Steam Deck / 15W handheld preset (128ch, 64MB arena, 1024^2 D16 shadows)
 
     // Visuals & Atmosphere (all live-toggleable in F9, atomically persisted)
     bool  enableLodWaterRipples       = true;  // Dual-scroll animated wave normals on distant water
@@ -78,6 +97,8 @@ struct LodTelemetry {
     char     hostWorldName[64]{};
 };
 
+void ApplyHandheld15WPreset(BedrockLodSettings& s) noexcept;
+
 class SettingsManager {
 public:
     static SettingsManager& Instance() noexcept;
@@ -85,10 +106,21 @@ public:
     void Initialize() noexcept;
     [[nodiscard]] BedrockLodSettings Snapshot() const noexcept;
     void Update(const BedrockLodSettings& next, bool saveToDisk = true) noexcept;
+    void ApplyHandheld15WPreset(bool enable, bool saveToDisk = true) noexcept;
     bool Save() const noexcept;
 
     [[nodiscard]] LodTelemetry Telemetry() const noexcept;
     void SetTelemetry(const LodTelemetry& t) noexcept;
+
+    void DetectRuntimeEnvironment(const wchar_t* adapterDescOpt = nullptr) noexcept;
+    void SetStandaloneModeInfo(
+        StandalonePipelineMode mode,
+        uint32_t               colorFmt,
+        uint32_t               depthFmt,
+        uint32_t               width,
+        uint32_t               height
+    ) noexcept;
+    [[nodiscard]] StandaloneModeInfo GetStandaloneModeInfo() const noexcept;
 
     [[nodiscard]] VramTier ResolveActiveVramTier(uint64_t dedicatedVramBytes, uint32_t hostTierHint = 0u) const noexcept;
     [[nodiscard]] int EffectiveLodChunks(const BedrockLodSettings& s, VramTier tier) const noexcept;
@@ -99,6 +131,7 @@ private:
     mutable std::mutex    mMutex;
     BedrockLodSettings    mSettings{};
     LodTelemetry          mTelemetry{};
+    StandaloneModeInfo    mStandaloneInfo{};
     std::filesystem::path mSettingsPath;
 };
 

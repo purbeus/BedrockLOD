@@ -7,14 +7,44 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
 
 namespace bedrocklod::core {
 namespace {
+
+bool ProbeRunningUnderWine() noexcept {
+    HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
+    return (hNtdll != nullptr && ::GetProcAddress(hNtdll, "wine_get_version") != nullptr);
+}
+
+bool ContainsAsciiCaseInsensitive(const std::string& hay, const char* needle) noexcept {
+    if (!needle || !*needle || hay.empty()) return false;
+    const size_t nLen = std::strlen(needle);
+    if (nLen > hay.size()) return false;
+    for (size_t i = 0u; i + nLen <= hay.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0u; j < nLen; ++j) {
+            const int a = std::tolower(static_cast<unsigned char>(hay[i + j]));
+            const int b = std::tolower(static_cast<unsigned char>(needle[j]));
+            if (a != b) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool EnvVarIsOne(const wchar_t* name) noexcept {
+    wchar_t buf[16]{};
+    const DWORD n = ::GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    return (n > 0u && buf[0] == L'1');
+}
 
 bool ExtractBool(const std::string& txt, const char* key, bool& out) {
     const std::string needle = std::string("\"") + key + "\"";
@@ -85,6 +115,22 @@ void Clamp(BedrockLodSettings& s) noexcept {
 
 } // namespace
 
+void ApplyHandheld15WPreset(BedrockLodSettings& s) noexcept {
+    s.handheld15W                   = true;
+    s.enabled                       = true;
+    s.lodRenderDistanceChunks       = 128;   // 128ch LOD (2.0 km)
+    s.simulate4GbLaptopMode         = true;  // Locks LowVram4GB: 64 MB quad arena + 1024^2 D16 amortized shadows
+    s.enableDistantShadows          = true;  // Amortized 1024^2 D16 shadows
+    s.distantShadowStrength         = 0.65f;
+    s.hostGenCacheCapMb             = 128;
+    s.enableLodWaterReflections     = false; // Trim fragment ALU for <= 1.0 ms LOD GPU @ 15W
+    s.enableMicroSurfaceDetail      = false;
+    s.enableProceduralFlora         = false;
+    s.enableCloudShadows            = true;
+    s.enableBackgroundSeeder        = true;
+    s.enableHostWorldGen            = true;
+}
+
 SettingsManager& SettingsManager::Instance() noexcept {
     static SettingsManager* sInst = new SettingsManager();
     return *sInst;
@@ -111,6 +157,7 @@ void SettingsManager::Initialize() noexcept {
         ExtractInt(txt, "hostGenCacheCapMb", mSettings.hostGenCacheCapMb);
         ExtractBool(txt, "hideNetherCeiling", mSettings.hideNetherCeiling);
         ExtractBool(txt, "simulate4GbLaptopMode", mSettings.simulate4GbLaptopMode);
+        ExtractBool(txt, "handheld15W", mSettings.handheld15W);
         ExtractBool(txt, "enableLodWaterRipples", mSettings.enableLodWaterRipples);
         ExtractBool(txt, "enableLodWaterDepthAbsorption", mSettings.enableLodWaterDepthAbsorption);
         ExtractBool(txt, "enableLodWaterReflections", mSettings.enableLodWaterReflections);
@@ -124,6 +171,11 @@ void SettingsManager::Initialize() noexcept {
         ExtractFloat(txt, "planetaryCurvatureStrength", mSettings.planetaryCurvatureStrength);
         Clamp(mSettings);
     }
+    const bool underWine = ProbeRunningUnderWine();
+    const bool steamDeck = EnvVarIsOne(L"SteamDeck") || EnvVarIsOne(L"STEAM_DECK");
+    mStandaloneInfo.runningUnderWine  = underWine;
+    mStandaloneInfo.isRadvOrDeck      = steamDeck;
+    mStandaloneInfo.handheldSuggested = underWine || steamDeck;
 }
 
 BedrockLodSettings SettingsManager::Snapshot() const noexcept {
@@ -139,6 +191,16 @@ void SettingsManager::Update(const BedrockLodSettings& next, bool saveToDisk) no
         mSettings = c;
     }
     if (saveToDisk) Save();
+}
+
+void SettingsManager::ApplyHandheld15WPreset(bool enable, bool saveToDisk) noexcept {
+    BedrockLodSettings next = Snapshot();
+    if (enable) {
+        bedrocklod::core::ApplyHandheld15WPreset(next);
+    } else {
+        next.handheld15W = false;
+    }
+    Update(next, saveToDisk);
 }
 
 bool SettingsManager::Save() const noexcept {
@@ -170,6 +232,7 @@ bool SettingsManager::Save() const noexcept {
         out << "  \"hostGenCacheCapMb\": " << s.hostGenCacheCapMb << ",\n";
         out << "  \"hideNetherCeiling\": " << bStr(s.hideNetherCeiling) << ",\n";
         out << "  \"simulate4GbLaptopMode\": " << bStr(s.simulate4GbLaptopMode) << ",\n";
+        out << "  \"handheld15W\": " << bStr(s.handheld15W) << ",\n";
         out << "  \"enableLodWaterRipples\": " << bStr(s.enableLodWaterRipples) << ",\n";
         out << "  \"enableLodWaterDepthAbsorption\": " << bStr(s.enableLodWaterDepthAbsorption) << ",\n";
         out << "  \"enableLodWaterReflections\": " << bStr(s.enableLodWaterReflections) << ",\n";
@@ -206,9 +269,56 @@ void SettingsManager::SetTelemetry(const LodTelemetry& t) noexcept {
     mTelemetry = t;
 }
 
+void SettingsManager::DetectRuntimeEnvironment(const wchar_t* adapterDescOpt) noexcept {
+    const bool underWine = ProbeRunningUnderWine();
+    bool radvOrDeck = EnvVarIsOne(L"SteamDeck") || EnvVarIsOne(L"STEAM_DECK");
+    std::string adapterUtf8;
+    if (adapterDescOpt != nullptr && adapterDescOpt[0] != L'\0') {
+        const int n = ::WideCharToMultiByte(CP_UTF8, 0, adapterDescOpt, -1, nullptr, 0, nullptr, nullptr);
+        if (n > 1) {
+            adapterUtf8.resize(static_cast<size_t>(n - 1));
+            ::WideCharToMultiByte(CP_UTF8, 0, adapterDescOpt, -1, adapterUtf8.data(), n, nullptr, nullptr);
+        }
+        if (ContainsAsciiCaseInsensitive(adapterUtf8, "AMD Custom GPU 0405") ||
+            ContainsAsciiCaseInsensitive(adapterUtf8, "AMD Custom GPU 0932") ||
+            ContainsAsciiCaseInsensitive(adapterUtf8, "VanGogh") ||
+            ContainsAsciiCaseInsensitive(adapterUtf8, "Sephiroth") ||
+            ContainsAsciiCaseInsensitive(adapterUtf8, "RADV")) {
+            radvOrDeck = true;
+        }
+    }
+    std::lock_guard<std::mutex> lock(mMutex);
+    mStandaloneInfo.runningUnderWine  = underWine;
+    mStandaloneInfo.isRadvOrDeck      = mStandaloneInfo.isRadvOrDeck || radvOrDeck;
+    mStandaloneInfo.handheldSuggested = mStandaloneInfo.runningUnderWine || mStandaloneInfo.isRadvOrDeck;
+    if (!adapterUtf8.empty()) {
+        std::snprintf(mStandaloneInfo.adapterName, sizeof(mStandaloneInfo.adapterName), "%s", adapterUtf8.c_str());
+    }
+}
+
+void SettingsManager::SetStandaloneModeInfo(
+    StandalonePipelineMode mode,
+    uint32_t               colorFmt,
+    uint32_t               depthFmt,
+    uint32_t               width,
+    uint32_t               height
+) noexcept {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mStandaloneInfo.pipelineMode = mode;
+    mStandaloneInfo.colorFormat  = colorFmt;
+    mStandaloneInfo.depthFormat  = depthFmt;
+    mStandaloneInfo.targetW      = width;
+    mStandaloneInfo.targetH      = height;
+}
+
+StandaloneModeInfo SettingsManager::GetStandaloneModeInfo() const noexcept {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mStandaloneInfo;
+}
+
 VramTier SettingsManager::ResolveActiveVramTier(uint64_t dedicatedVramBytes, uint32_t hostTierHint) const noexcept {
     const auto s = Snapshot();
-    if (s.simulate4GbLaptopMode || hostTierHint != 0u) return VramTier::LowVram4GB;
+    if (s.simulate4GbLaptopMode || s.handheld15W || hostTierHint != 0u) return VramTier::LowVram4GB;
     if (dedicatedVramBytes > 0ull && dedicatedVramBytes <= (5120ull * 1024ull * 1024ull)) {
         return VramTier::LowVram4GB;
     }

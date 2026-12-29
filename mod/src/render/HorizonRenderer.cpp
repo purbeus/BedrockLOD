@@ -2048,20 +2048,64 @@ void HorizonRenderer::RecordStandaloneComposite(
 void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     if (ui == nullptr || ui->abiVersion != BEDROCK_MOD_INTEROP_ABI_V1) return;
 
-    auto s   = core::SettingsManager::Instance().Snapshot();
-    auto tel = core::SettingsManager::Instance().Telemetry();
+    auto s       = core::SettingsManager::Instance().Snapshot();
+    auto tel     = core::SettingsManager::Instance().Telemetry();
+    const auto sm = core::SettingsManager::Instance().GetStandaloneModeInfo();
     bool changed = false;
 
-    char hdrBuf[224]{};
+    auto fmtShortName = [](uint32_t fmt) noexcept -> const char* {
+        switch (static_cast<DXGI_FORMAT>(fmt)) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:          return "RGBA8_UNORM";
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:     return "RGBA8_SRGB";
+        case DXGI_FORMAT_B8G8R8A8_UNORM:          return "BGRA8_UNORM";
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:     return "BGRA8_SRGB";
+        case DXGI_FORMAT_R10G10B10A2_UNORM:       return "RGB10A2_UNORM";
+        case DXGI_FORMAT_R11G11B10_FLOAT:         return "R11G11B10_FLOAT";
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:      return "RGBA16_FLOAT";
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:          return "D24S8";
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:            return "D32F";
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:       return "D32S8";
+        default:                                  return "AUTO";
+        }
+    };
+
+    const char* modeLabel = "Standalone Vibrant Visuals";
+    if (tel.interopWithVibrantPt) {
+        modeLabel = "VibrantPT C-ABI Interop";
+    } else if (sm.pipelineMode == core::StandalonePipelineMode::SimpleFancy) {
+        modeLabel = "Standalone Simple/Fancy Forward";
+    } else if (sm.pipelineMode == core::StandalonePipelineMode::VibrantVisuals) {
+        modeLabel = "Standalone Vibrant Visuals";
+    } else {
+        modeLabel = "Standalone (Detecting Pipeline)";
+    }
+    const char* tierLabel = s.handheld15W
+        ? "Handheld15W (64MB / 1024 D16)"
+        : (tel.vramTier ? "LowVram4GB (RTX 3050)" : "Desktop 8GB+");
+
+    char hdrBuf[256]{};
     std::snprintf(hdrBuf, sizeof(hdrBuf), "Mode: %s  |  Tier: %s  |  Dim: %d",
-                  tel.interopWithVibrantPt ? "VibrantPT C-ABI Interop" : "Standalone Vibrant Visuals",
-                  tel.vramTier ? "LowVram4GB (RTX 3050)" : "Desktop 8GB+",
-                  tel.activeDimensionId);
+                  modeLabel, tierLabel, tel.activeDimensionId);
     ui->TextColored(0.45f, 0.85f, 1.0f, 1.0f, hdrBuf);
+    if (!tel.interopWithVibrantPt && sm.pipelineMode != core::StandalonePipelineMode::None) {
+        char pipeBuf[256]{};
+        std::snprintf(pipeBuf, sizeof(pipeBuf), "Splice Target: %s + %s (%ux%u)%s",
+                      fmtShortName(sm.colorFormat), fmtShortName(sm.depthFormat),
+                      sm.targetW, sm.targetH,
+                      sm.runningUnderWine ? "  [WineGDK / vkd3d-proton]" : "");
+        ui->TextDisabled(pipeBuf);
+    }
+    if (sm.handheldSuggested && !s.handheld15W) {
+        ui->TextColored(1.0f, 0.82f, 0.30f, 1.0f,
+                        "Wine/RADV Handheld detected: enable Handheld15W Preset below for 15W/60fps budget.");
+    }
     if (!tel.interopWithVibrantPt && tel.swapW > 0u && tel.mrtW > 0u && (tel.mrtW < tel.swapW || tel.mrtH < tel.swapH)) {
         char resWarn[224]{};
         std::snprintf(resWarn, sizeof(resWarn),
-                      "Output: %ux%u -> %ux%u (Set Bedrock VV Resolution to 100%% for Native %s)",
+                      "Output: %ux%u -> %ux%u (Set Bedrock Resolution to 100%% for Native %s)",
                       tel.mrtW, tel.mrtH, tel.swapW, tel.swapH, (tel.swapH >= 2160u) ? "4K" : "Resolution");
         ui->TextColored(1.0f, 0.78f, 0.25f, 1.0f, resWarn);
     }
@@ -2162,6 +2206,20 @@ void HorizonRenderer::DrawSettingsUi(const BedrockLodUiApiV1* ui) noexcept {
     if (ui->Checkbox("4 GB Laptop Simulation Mode (RTX 3050 Tier)", &sim4)) {
         s.simulate4GbLaptopMode = (sim4 != 0);
         changed = true;
+    }
+
+    int hh15 = s.handheld15W ? 1 : 0;
+    if (ui->Checkbox("Handheld15W Steam Deck Preset (128ch, 64MB Arena, 1024 D16)", &hh15)) {
+        if (hh15 != 0) {
+            core::ApplyHandheld15WPreset(s);
+            mShadowDirty.store(true, std::memory_order_release);
+        } else {
+            s.handheld15W = false;
+        }
+        changed = true;
+    }
+    if (sm.runningUnderWine || sm.isRadvOrDeck || s.handheld15W) {
+        ui->TextDisabled("Gamepad Chord: LB + RB + Start (or Back) toggles BedrockLOD menu");
     }
 
     const bool hasCollapse = (ui->structSize >= sizeof(BedrockLodUiApiV1)) && (ui->CollapsingHeader != nullptr);
