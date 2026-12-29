@@ -37,6 +37,22 @@ typedef struct BedrockHostStageStatsV3 {
     uint64_t aoOverridesApplied;
 } BedrockHostStageStatsV3;
 
+// Bitmask flags for BedrockHostBlockTileV3::flags
+#define BEDROCK_TILE_FLAG_TOP_MERS     (1u << 0)
+#define BEDROCK_TILE_FLAG_SIDE_MERS    (1u << 1)
+#define BEDROCK_TILE_FLAG_BOTTOM_MERS  (1u << 2)
+#define BEDROCK_TILE_FLAG_TINT_TOP     (1u << 3)
+#define BEDROCK_TILE_FLAG_TINT_SIDE    (1u << 4)
+#define BEDROCK_TILE_FLAG_ALPHA_CUTOUT (1u << 5)
+
+typedef struct BedrockHostBlockTileV3 {
+    uint16_t topTileId;    // 1-based slice index into shared block texture array (0 = none)
+    uint16_t sideTileId;
+    uint16_t bottomTileId;
+    uint8_t  flags;        // BEDROCK_TILE_FLAG_*
+    uint8_t  tintMode;     // 0=none, 1=grass, 2=foliage, 3=water, 4=spruce, 5=birch
+} BedrockHostBlockTileV3;
+
 typedef struct BedrockHostApiV3 {
     uint32_t structSize;
     uint32_t abiVersion;
@@ -55,6 +71,20 @@ typedef struct BedrockHostApiV3 {
 
     // Copies lock-free suppression telemetry counters into outStats. Returns 1 on success.
     int32_t (*GetSuppressedStageStats)(BedrockHostStageStatsV3* outStats);
+
+    // Active resource-pack 16x16 RGBA8 block texture + MERS tile arrays (pinned snapshot; zero UAF on pack reload).
+    // Tile 0 is solid white albedo + neutral MERS. Returns 1 on success.
+    int32_t (*GetBlockTextureAtlasV3)(
+        const uint8_t** outAlbedoRgba,
+        const uint8_t** outMersRgba,
+        uint32_t*       outTileSize,
+        uint32_t*       outTileCount,
+        uint32_t*       outEpoch
+    );
+
+    // Resolves exact per-face (top/side/bottom) 1-based tile indices in GetBlockTextureAtlasV3
+    // from active resource-pack blocks.json + terrain_texture.json + suffix fallbacks.
+    int32_t (*QueryBlockTileIdsByNameV3)(const char* fullName, BedrockHostBlockTileV3* outTile);
 } BedrockHostApiV3;
 
 typedef const BedrockHostApiV3* (*PFN_BedrockInjector_QueryHostApiV3)(uint32_t abiVersion);
