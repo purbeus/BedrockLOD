@@ -1610,8 +1610,10 @@ void LodManager::BuildNativeChunkMask(
     //   directly from nativeOpaqueDepth + nativeTranslucentDepth every frame with 0-frame lag!
     const int32_t  dimId   = mActiveDimId.load(std::memory_order_relaxed);
     const bool     inWorld = mInWorldActive.load(std::memory_order_acquire);
-    const uint32_t scanRad = static_cast<uint32_t>(std::clamp<int32_t>(
-        static_cast<int32_t>(std::ceil(nativeRenderDistBlocks / 16.0f)) + 2, 6, 48));
+    // CSClearNativeMask and BuildNativeChunkMask strictly consume sHostLoadedGrid within +/-2 chunks (25 chunks).
+    // Avoid running 1,000+ synchronous render-thread SEH chunk probes across rNat (eliminates 2-7ms lodCpuMs spikes).
+    (void)nativeRenderDistBlocks;
+    constexpr uint32_t scanRad = 2u;
 
     static thread_local std::vector<uint32_t> sHostLoadedGrid;
     static thread_local int32_t               sCachedOriginX = 0x7FFFFFFF;
@@ -1641,7 +1643,7 @@ void LodManager::BuildNativeChunkMask(
             if (srcPtr != nullptr) {
                 std::memset(sHostLoadedGrid.data(), 0, 128u * 128u * sizeof(uint32_t));
                 int32_t found = 0;
-                const int32_t r = std::min<int32_t>(static_cast<int32_t>(scanRad), 16);
+                constexpr int32_t r = static_cast<int32_t>(scanRad);
                 for (int32_t dz = -r; dz <= r; ++dz) {
                     const int32_t lz = (camCz + dz) - outOriginChunkZ;
                     if (lz < 0 || lz >= 128) continue;
@@ -1667,7 +1669,7 @@ void LodManager::BuildNativeChunkMask(
     const bool canPruneUnloaded = sHasCachedGrid && (sCachedHostCnt > 0) &&
                                   (sCachedOriginX == outOriginChunkX) && (sCachedOriginZ == outOriginChunkZ);
 
-    // 1. Prune out-of-window / unloaded entries from mLiveNativeChunks for telemetry only (do NOT pre-mask LODs outside +/-2!)
+    // 1. Prune out-of-window / unloaded near-camera entries from mLiveNativeChunks (do NOT pre-mask LODs outside +/-2!)
     uint32_t liveMaskedCount = 0u;
     {
         std::lock_guard<std::mutex> mlk(mLiveMaskMutex);
@@ -1678,13 +1680,13 @@ void LodManager::BuildNativeChunkMask(
                 it = mLiveNativeChunks.erase(it);
                 continue;
             }
+            const int32_t dcx = std::abs(it->first.cx - camCx);
+            const int32_t dcz = std::abs(it->first.cz - camCz);
             const size_t idx = static_cast<size_t>(lz) * 128u + static_cast<size_t>(lx);
-            if (canPruneUnloaded && probeUnloadNow && (sHostLoadedGrid[idx] & 0x80000000u) == 0u) {
+            if (canPruneUnloaded && probeUnloadNow && dcx <= 2 && dcz <= 2 && (sHostLoadedGrid[idx] & 0x80000000u) == 0u) {
                 it = mLiveNativeChunks.erase(it);
                 continue;
             }
-            const int32_t dcx = std::abs(it->first.cx - camCx);
-            const int32_t dcz = std::abs(it->first.cz - camCz);
             if (dcx <= 2 && dcz <= 2 && it->second.builtByRenderer && (it->second.subchunkBits & 0x00FFFFFFu) != 0u) {
                 outMask128x128[idx] |= 0x80000000u;
                 ++liveMaskedCount;
