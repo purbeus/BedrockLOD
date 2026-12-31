@@ -181,6 +181,7 @@ void HorizonRenderer::QueryCachedDxgiVram(ID3D12Device* dev, uint64_t& outDedica
                 if (SUCCEEDED(mCachedAdapter->GetDesc1(&ad))) {
                     mDedicatedVramBytes = ad.DedicatedVideoMemory;
                     outDedicatedBytes   = mDedicatedVramBytes;
+                    core::SettingsManager::Instance().DetectRuntimeEnvironment(ad.Description);
                 }
             }
         }

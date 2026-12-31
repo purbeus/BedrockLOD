@@ -1,0 +1,113 @@
+{
+  "signatures": {},
+  "versions": {
+    "6B1C57C1_149EE000": {
+      "fileVersion": "1.26.7101.0",
+      "offsetsVerified": true,
+      "rvas": {
+        "LevelRendererCamera::$render": "0x5D25120",
+        "LevelRendererCamera::$preRenderUpdate": "0x5D23BE0",
+        "MouseDevice::feed": "0xF4A630",
+        "RenderChunkBuilder::build": "0x77DAD40",
+        "RenderChunkBuilder::build_ao": "0x77E0830",
+        "BlockSource::getBiome": "0xE689290",
+        "Dimension::$onBlockChanged": "0x3D7F410"
+      },
+      "structs": {
+        "LevelRendererPlayer": {
+          "mCameraPos": 1620,
+          "mCameraTargetPos": 1632,
+          "mDimension": 2448
+        },
+        "LevelRendererCamera": {
+          "mCameraPos": 1620,
+          "mWorldSpaceCamera": 1856,
+          "mDimension": 2448
+        },
+        "ViewRenderObject": {
+          "mViewData": 0
+        },
+        "ViewRenderData": {
+          "mCameraPos": 0,
+          "mCameraTargetPos": 12,
+          "mIsShadowPass": 135
+        },
+        "mce::Camera": {
+          "viewMatrixStack": 0,
+          "projectionMatrixStack": 128,
+          "mPosition": 292,
+          "mAspectRatio": 304,
+          "mFov": 308,
+          "mZNear": 312,
+          "mZFar": 316
+        },
+        "MatrixStack": {
+          "stack": 0
+        },
+        "Dimension": {
+          "mLevel": 192,
+          "mChunkSource": 472,
+          "mWeather": 488,
+          "mActorIDEntityIDMap": 528,
+          "getDimensionId_vidx": 3,
+          "getBlockSourceFromMainChunkSource_vidx": 13
+        },
+        "Weather": {
+          "mRainLevel": 56,
+          "mLightningLevel": 68
+        },
+        "ILevel": {
+          "getTime_vidx": 133
+        },
+        "Level": {
+          "getTime_vidx": 133
+        },
+        "BlockSource": {
+          "mChunkSource": 40
+        },
+        "RenderChunkBuilder": {
+          "mLocalSource": 40
+        },
+        "RenderChunkGeometry": {
+          "mPosition": 52
+        },
+        "ChunkSource": {
+          "getExistingChunk_vidx": 3
+        },
+        "LevelChunk": {
+          "mMin": 96,
+          "mMax": 108,
+          "mSubChunks": 552,
+          "subChunkSize": 104,
+          "mBiomeSubchunks": 1088,
+          "m2DBiomes": 576,
+          "mSubChunkSize": 104
+        },
+        "SubChunk": {
+          "mBlocksReadPtr": 48
+        },
+        "SubChunkStorage": {
+          "getElement_vidx": 3
+        },
+        "Block": {
+          "mBlockType": 104,
+          "mCachedComponentData": 112,
+          "mSerializationId": 248
+        },
+        "BlockComponentDirectData": {
+          "mIsFullBlock": 40,
+          "mIsOpaqueFullBlock": 43,
+          "mLightEmission": 44
+        },
+        "BlockType": {
+          "mNameInfo": 152,
+          "mFullNameStrOffset": 88,
+          "mFullNameOffset": 88
+        },
+        "Biome": {
+          "mNameDirect": 408
+        }
+      }
+    }
+  }
+}

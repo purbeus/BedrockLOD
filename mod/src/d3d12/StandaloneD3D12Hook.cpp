@@ -979,10 +979,19 @@ void STDMETHODCALLTYPE HookOMSetRT(
     }
 }
 
+void BindLiveDevice(ID3D12Device* dev) noexcept;
+
 void STDMETHODCALLTYPE HookExecLists(ID3D12CommandQueue* self, UINT numLists, ID3D12CommandList* const* lists) {
     if (g_InternalDepth > 0 || self->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         g_OrigExecLists(self, numLists, lists);
         return;
+    }
+    if (g_Queue == nullptr) g_Queue = self;
+    if (g_Device == nullptr) {
+        Microsoft::WRL::ComPtr<ID3D12Device> liveDev;
+        if (SUCCEEDED(self->GetDevice(IID_PPV_ARGS(&liveDev))) && liveDev) {
+            BindLiveDevice(liveDev.Get());
+        }
     }
 
     ID3D12Device* dev = nullptr;
@@ -1299,12 +1308,12 @@ void HookSwapChain(IDXGISwapChain* sc) {
     }
 }
 
-void HookCmdQueue(IUnknown* unk) {
-    if (!unk || g_QueueHooked.load()) return;
+void HookCmdQueue(IUnknown* unk, bool bindLive = true) {
+    if (!unk) return;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> q;
     if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&q))) && q && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        if (bindLive && g_Queue == nullptr) g_Queue = q.Get();
         if (!g_QueueHooked.exchange(true)) {
-            g_Queue = q.Get();
             void** vtbl = *reinterpret_cast<void***>(q.Get());
             HookOne(vtbl[10], reinterpret_cast<void*>(&HookExecLists), reinterpret_cast<void**>(&g_OrigExecLists));
         }
@@ -1328,18 +1337,24 @@ HRESULT STDMETHODCALLTYPE HookCreateCmdList(
     return hr;
 }
 
-void HookDevice(ID3D12Device* dev) {
-    if (!dev || g_DeviceHooked.exchange(true)) return;
+void BindLiveDevice(ID3D12Device* dev) noexcept {
+    if (!dev || g_Device == dev) return;
     g_Device  = dev;
     g_RtvStep = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     QueryDeviceAdapterForEnv(dev);
+}
+
+void HookDevice(ID3D12Device* dev, bool bindLive = true) {
+    if (!dev) return;
+    if (bindLive) BindLiveDevice(dev);
+    if (g_DeviceHooked.exchange(true)) return;
     void** vtbl = *reinterpret_cast<void***>(dev);
     HookOne(vtbl[12], reinterpret_cast<void*>(&HookCreateCmdList),      reinterpret_cast<void**>(&g_OrigCreateCmdList));
     HookOne(vtbl[20], reinterpret_cast<void*>(&HookCreateRtv),          reinterpret_cast<void**>(&g_OrigCreateRtv));
     HookOne(vtbl[21], reinterpret_cast<void*>(&HookCreateDsv),          reinterpret_cast<void**>(&g_OrigCreateDsv));
     HookOne(vtbl[24], reinterpret_cast<void*>(&HookCopyDescSimple),     reinterpret_cast<void**>(&g_OrigCopyDescSimple));
-    HookOne(vtbl[29], reinterpret_cast<void*>(&HookCreateCommittedRes), reinterpret_cast<void**>(&g_OrigCreateCommittedRes));
-    HookOne(vtbl[31], reinterpret_cast<void*>(&HookCreatePlacedRes),    reinterpret_cast<void**>(&g_OrigCreatePlacedRes));
+    HookOne(vtbl[27], reinterpret_cast<void*>(&HookCreateCommittedRes), reinterpret_cast<void**>(&g_OrigCreateCommittedRes));
+    HookOne(vtbl[29], reinterpret_cast<void*>(&HookCreatePlacedRes),    reinterpret_cast<void**>(&g_OrigCreatePlacedRes));
 }
 
 HRESULT STDMETHODCALLTYPE HookCreateScCore(IDXGIFactory2* self, IUnknown* pDev, IUnknown* pWin, const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pOut, IDXGISwapChain1** ppSc) {
@@ -1399,7 +1414,61 @@ bool StandaloneD3D12Hook::Install() noexcept {
     bool ok = false;
     if (d3d12) ok |= HookOne(reinterpret_cast<void*>(::GetProcAddress(d3d12, "D3D12CreateDevice")), reinterpret_cast<void*>(&HookD3D12CreateDevice), reinterpret_cast<void**>(&g_OrigCreateDevice));
     if (dxgi)  ok |= HookOne(reinterpret_cast<void*>(::GetProcAddress(dxgi, "CreateDXGIFactory2")), reinterpret_cast<void*>(&HookCreateDXGIFactory2), reinterpret_cast<void**>(&g_OrigCreateFactory2));
-    core::LogFormat("INFO", "[StandaloneD3D12Hook] Installed standalone Vibrant Visuals + Simple/Fancy D3D12 hooks (ok=%d)", ok ? 1 : 0);
+
+    // Late-injection support (e.g. Steam Deck version.dll proxy): probe live COM vtables via a temporary dummy device/swapchain
+    bool dummyOk = false;
+    {
+        ScopedInternal guard;
+        WNDCLASSEXW wc{};
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = ::DefWindowProcW;
+        wc.hInstance     = ::GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"BedrockLOD_DummyD3D12";
+        ::RegisterClassExW(&wc);
+        HWND dummyHwnd = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 16, 16, nullptr, nullptr, wc.hInstance, nullptr);
+        Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
+        Microsoft::WRL::ComPtr<ID3D12Device> dev;
+        if (SUCCEEDED(::CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac &&
+            SUCCEEDED(::D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev) {
+            HookDevice(dev.Get(), false);
+            D3D12_COMMAND_QUEUE_DESC qd{};
+            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            Microsoft::WRL::ComPtr<ID3D12CommandQueue> q;
+            if (SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q))) && q) {
+                HookCmdQueue(q.Get(), false);
+                Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+                Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cl;
+                if (SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) && alloc &&
+                    SUCCEEDED(dev->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cl))) && cl) {
+                    if (!g_ListHooked.exchange(true)) {
+                        void** cv = *reinterpret_cast<void***>(cl.Get());
+                        HookOne(cv[26], reinterpret_cast<void*>(&HookResourceBarrier), reinterpret_cast<void**>(&g_OrigResBarrier));
+                        HookOne(cv[46], reinterpret_cast<void*>(&HookOMSetRT),         reinterpret_cast<void**>(&g_OrigOMSetRT));
+                        HookOne(cv[47], reinterpret_cast<void*>(&HookClearDsv),        reinterpret_cast<void**>(&g_OrigClearDsv));
+                    }
+                    cl->Close();
+                }
+                if (dummyHwnd != nullptr) {
+                    DXGI_SWAP_CHAIN_DESC1 sd{};
+                    sd.Width = 16u; sd.Height = 16u;
+                    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    sd.SampleDesc.Count = 1u;
+                    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                    sd.BufferCount = 2u;
+                    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                    Microsoft::WRL::ComPtr<IDXGISwapChain1> sc1;
+                    if (SUCCEEDED(fac->CreateSwapChainForHwnd(q.Get(), dummyHwnd, &sd, nullptr, nullptr, &sc1)) && sc1) {
+                        HookSwapChain(sc1.Get());
+                        dummyOk = true;
+                    }
+                }
+            }
+        }
+        if (dummyHwnd != nullptr) ::DestroyWindow(dummyHwnd);
+        ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+    ok |= dummyOk;
+    core::LogFormat("INFO", "[StandaloneD3D12Hook] Installed standalone Vibrant Visuals + Simple/Fancy D3D12 hooks (ok=%d dummyVtbl=%d)", ok ? 1 : 0, dummyOk ? 1 : 0);
     return ok;
 }
 

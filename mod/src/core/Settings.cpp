@@ -319,6 +319,10 @@ StandaloneModeInfo SettingsManager::GetStandaloneModeInfo() const noexcept {
 VramTier SettingsManager::ResolveActiveVramTier(uint64_t dedicatedVramBytes, uint32_t hostTierHint) const noexcept {
     const auto s = Snapshot();
     if (s.simulate4GbLaptopMode || s.handheld15W || hostTierHint != 0u) return VramTier::LowVram4GB;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mStandaloneInfo.isRadvOrDeck) return VramTier::LowVram4GB;
+    }
     if (dedicatedVramBytes > 0ull && dedicatedVramBytes <= (5120ull * 1024ull * 1024ull)) {
         return VramTier::LowVram4GB;
     }
@@ -329,6 +333,12 @@ int SettingsManager::EffectiveLodChunks(const BedrockLodSettings& s, VramTier ti
     if (s.lodRenderDistanceChunks > 0) {
         return std::clamp(s.lodRenderDistanceChunks, 32, (tier == VramTier::LowVram4GB) ? 256 : 512);
     }
+    bool isDeckHandheld = s.handheld15W;
+    if (!isDeckHandheld) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        isDeckHandheld = mStandaloneInfo.isRadvOrDeck;
+    }
+    if (isDeckHandheld) return 96;
     return (tier == VramTier::LowVram4GB) ? 128 : 256;
 }
 
