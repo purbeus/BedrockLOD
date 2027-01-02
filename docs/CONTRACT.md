@@ -1,4 +1,4 @@
-# BedrockLOD C++/HLSL & Cross-Mod Interop Contract (`v1.1.12`)
+# BedrockLOD C++/HLSL & Cross-Mod Interop Contract (`v2.0.0-dev`)
 
 ## 1. Automated ABI Enforcement (`tools/check_abi.py`)
 Verified automatically before every build (`[BedrockLOD ABI OK]`):
@@ -11,8 +11,9 @@ Verified automatically before every build (`[BedrockLOD ABI OK]`):
 ## 2. `BedrockModInteropV1` & `BedrockHostApiV1` Contract
 - **Deterministic Load Order:** `5 -> 10 -> 20` (`BedrockInjector.dll -> VibrantPT.dll -> BedrockLOD.dll`).
 - **Host Exports:**
-  - `BedrockHost_QueryApiV1(uint32_t requestedAbiVersion)` (`BedrockInjector.dll`)
+  - `BedrockHost_QueryApiV1(uint32_t requestedAbiVersion)` & `BedrockInjector_QueryHostApiV3(uint32_t)` (`BedrockInjector.dll`)
   - `VibrantPT_QueryInteropV1(uint32_t requestedAbiVersion)` (`VibrantPT.dll`)
+- **Standalone & WineGDK / Handheld15W Support:** `StandaloneD3D12Hook` supports both Vibrant Visuals and Simple/Fancy forward compositing, late-injection COM vtable probing for Steam Deck `version.dll` proxy loading, and `LowVram4GB` / `Handheld15W` VRAM capping (`<= 96 MB`).
 - **`RecordLodPasses` Output Resource States:**
   - `out->lodColor`: `R11G11B10_FLOAT` (`LowVram4GB`) or `R16G16B16A16_FLOAT` (`Desktop`), guaranteed in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
   - `out->lodLinearDepth`: `R32_FLOAT` linear camera distance in blocks (`0.0f` = no hit), guaranteed in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.

@@ -1131,6 +1131,7 @@ void LodManager::ApplyDetectedWorld(const bedrock::ActiveWorldInfo& detected) no
                 mLastRingNative = 0.0f;
                 mLastRingTarget = 0.0f;
                 mCachedSectionCount.store(0u, std::memory_order_relaxed);
+                mCachedGenSectionCount.store(0u, std::memory_order_relaxed);
                 mSeederQueueDepth.store(0u, std::memory_order_relaxed);
                 mIncrementalSeedNeeded.store(false, std::memory_order_relaxed);
             }
@@ -1354,6 +1355,7 @@ void LodManager::OnWorldOrDimensionChanged(int32_t newDimensionId) noexcept {
         mLastRingNative = 0.0f;
         mLastRingTarget = 0.0f;
         mCachedSectionCount.store(0u, std::memory_order_relaxed);
+        mCachedGenSectionCount.store(0u, std::memory_order_relaxed);
         mSeederQueueDepth.store(0u, std::memory_order_relaxed);
         mIncrementalSeedNeeded.store(false, std::memory_order_relaxed);
     }
@@ -1375,17 +1377,17 @@ void LodManager::RebuildDesiredRingSetLocked(const float camPos[3], float native
     // Taper DL0 annulus width as nativeBlocks grows (e.g. 26+ RD) so total DL0 area stays safely inside
     // LodGpuArena with zero DL1/DL2 eviction thrash when changing render distance mid-session!
     const float  dl0Width    = lowVram
-        ? std::clamp(192.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.35f, 128.0f, 192.0f)
+        ? std::clamp(128.0f - std::max(0.0f, nativeBlocks - 192.0f) * 0.30f, 96.0f, 128.0f)
         : std::clamp(320.0f - std::max(0.0f, nativeBlocks - 256.0f) * 0.55f, 160.0f, 320.0f);
     // Keep DL0 tiles resident all the way to the camera (dl0Inner = 0) so ANY asymmetrically unloaded
     // Realms chunk (even 6-8 chunks ahead during fast Elytra flight!) has an instant DL0 tile ready,
     // while HorizonRenderer skips drawing any DL0 section whose 4x4 chunks are 100% masked by live native chunks!
     const float  dl0Inner    = 0.0f;
     const float  dl0Outer    = std::min(maxR, nativeBlocks + dl0Width);
-    const float  dl1Outer    = std::min(maxR, std::max(768.0f,  dl0Outer + 256.0f));
-    const float  dl2Outer    = std::min(maxR, std::max(1536.0f, dl1Outer + 512.0f));
-    const float  dl3Outer    = std::min(maxR, std::max(2560.0f, dl2Outer + 1024.0f));
-    const size_t maxSections = lowVram ? 640u : 2048u;
+    const float  dl1Outer    = std::min(maxR, std::max(lowVram ? 512.0f  : 768.0f,  dl0Outer + (lowVram ? 192.0f : 256.0f)));
+    const float  dl2Outer    = std::min(maxR, std::max(lowVram ? 1024.0f : 1536.0f, dl1Outer + (lowVram ? 384.0f : 512.0f)));
+    const float  dl3Outer    = std::min(maxR, std::max(lowVram ? 2048.0f : 2560.0f, dl2Outer + (lowVram ? 768.0f : 1024.0f)));
+    const size_t maxSections = lowVram ? 480u : 2048u;
 
     const float ringInner[6] = { dl0Inner, dl0Outer, dl1Outer, dl2Outer, 0.0f, 0.0f };
     const float ringOuter[6] = { dl0Outer, dl1Outer, dl2Outer, dl3Outer, maxR, maxR };

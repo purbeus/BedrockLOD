@@ -20,3 +20,5 @@ build/generated/
 docs/audits/
 tools/collect_audit.py
 audit/
+__pycache__/
+*.pyc

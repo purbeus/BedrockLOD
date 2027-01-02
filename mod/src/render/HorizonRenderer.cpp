@@ -1361,6 +1361,8 @@ bool HorizonRenderer::RecordLodPasses(
         mShadowDirty.store(true, std::memory_order_release);
         mHeightClipDirty         = true;
         mHeightClipOriginShifted = true;
+        mLastMaskUploadFrame     = 0ull;
+        mGpuMaskBuiltThisFrame   = false;
     }
 
     // Extract horizontal camera forward vector (-Z_view row-major column 2 -> (-view[2], -view[10])) for view-cone priority
